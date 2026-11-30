@@ -1,14 +1,26 @@
 //! Resources of the Web process and its server, independent of managed Cores.
 
-use std::sync::Arc;
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
-use axum::{Extension, Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Extension, Json, Router,
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::get,
+};
+use axum_login::{AuthUser, AuthnBackend};
 use easytier::{
     instance::host_resources,
     proto::api::instance::{HostDiskResources, HostResources},
 };
 use easytier_core::instance::host_resources::HostResourcesSnapshot;
 use serde::Serialize;
+use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
+use tower_sessions::SessionStore;
 
 use crate::{
     central_network::service::CentralNetworkService,
@@ -20,7 +32,7 @@ use super::{
     users::AuthSession,
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ServerResourcesResponse {
     host_resources_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,24 +83,141 @@ fn resource_message(snapshot: HostResourcesSnapshot) -> HostResources {
     }
 }
 
+struct ResourceCache {
+    receiver: watch::Receiver<Arc<ServerResourcesResponse>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl ResourceCache {
+    fn start() -> Arc<Self> {
+        let (sender, receiver) = watch::channel(Arc::new(ServerResourcesResponse {
+            host_resources_supported: host_resources::supported(),
+            host_resources: None,
+        }));
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(snapshot) =
+                    tokio::time::timeout(Duration::from_secs(8), host_resources::snapshot()).await
+                {
+                    if sender
+                        .send(Arc::new(ServerResourcesResponse {
+                            host_resources_supported: host_resources::supported(),
+                            host_resources: snapshot.map(resource_message),
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        Arc::new(Self {
+            receiver,
+            _task: AbortOnDropHandle::new(task),
+        })
+    }
+}
+
 async fn resources(
     auth: AuthSession,
     Extension(service): Extension<Arc<CentralNetworkService>>,
-) -> Result<Json<ServerResourcesResponse>, HttpHandleError> {
-    let user_id = authed_user_id(&auth)?;
-    ensure_admin(&service.db, user_id).await?;
-    let snapshot = host_resources::snapshot().await;
-    // Role removal while filesystem sampling was in flight must not release
-    // observations to a session that no longer has administrative access.
-    ensure_admin(&service.db, user_id).await?;
-    Ok(Json(ServerResourcesResponse {
-        host_resources_supported: host_resources::supported(),
-        host_resources: snapshot.map(resource_message),
-    }))
+    Extension(cache): Extension<Arc<ResourceCache>>,
+) -> Result<impl IntoResponse, HttpHandleError> {
+    ensure_admin(&service.db, authed_user_id(&auth)?).await?;
+    let value = cache.receiver.borrow().clone();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json((*value).clone()),
+    ))
+}
+
+async fn stream_authorized(auth: &AuthSession, db: &Db) -> Result<bool, ()> {
+    let Some(user) = auth.user.as_ref() else {
+        return Ok(false);
+    };
+    let Some(id) = auth.session.id() else {
+        return Ok(false);
+    };
+    let store = tower_sessions_sqlx_store::SqliteStore::new(db.inner());
+    let Some(record) = store.load(&id).await.map_err(|_| ())? else {
+        return Ok(false);
+    };
+    if record
+        .data
+        .get("axum-login.data")
+        .and_then(|value| value.get("user_id"))
+        .and_then(|value| value.as_i64())
+        != Some(i64::from(user.id()))
+    {
+        return Ok(false);
+    }
+    let Some(current) = auth.backend.get_user(&user.id()).await.map_err(|_| ())? else {
+        return Ok(false);
+    };
+    Ok(current.session_auth_hash() == user.session_auth_hash()
+        && is_admin(db, user.id()).await.map_err(|_| ())?)
+}
+
+async fn events(
+    auth: AuthSession,
+    Extension(service): Extension<Arc<CentralNetworkService>>,
+    Extension(cache): Extension<Arc<ResourceCache>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, HttpHandleError> {
+    ensure_admin(&service.db, authed_user_id(&auth)?).await?;
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value == "cross-site")
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(other_error("cross-site stream denied")),
+        ));
+    }
+    let receiver = cache.receiver.clone();
+    let stream = futures::stream::unfold(
+        (receiver, true, false, auth, service, cache),
+        |(mut rx, first, ended, auth, service, cache)| async move {
+            if ended {
+                return None;
+            }
+            if !first && rx.changed().await.is_err() {
+                return None;
+            }
+            if !stream_authorized(&auth, &service.db).await.ok()? {
+                return Some((
+                    Ok::<_, Infallible>(Event::default().event("authorization_lost").data("{}")),
+                    (rx, false, true, auth, service, cache),
+                ));
+            }
+            let snapshot = rx.borrow_and_update().clone();
+            let event = Event::default()
+                .event("resources")
+                .json_data(&*snapshot)
+                .ok()?;
+            Some((
+                Ok::<_, Infallible>(event),
+                (rx, false, false, auth, service, cache),
+            ))
+        },
+    );
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))),
+    ))
 }
 
 pub(super) fn router() -> Router<AppStateInner> {
-    Router::new().route("/api/v1/server/resources", get(resources))
+    Router::new()
+        .route("/api/v1/server/resources", get(resources))
+        .route("/api/v1/server/resources/events", get(events))
+        .layer(Extension(ResourceCache::start()))
 }
 
 #[cfg(test)]
@@ -379,8 +508,112 @@ mod tests {
             manager.list_all_sessions().await.is_empty(),
             "server observations must not require or create a managed Core"
         );
-        remove_admin_group(&db, admin.id).await;
-        let response = app.oneshot(request(Some(&admin_cookie))).await.unwrap();
+        for cookie in [None, Some(viewer_cookie.as_str())] {
+            let mut req = Request::builder().uri("/api/v1/server/resources/events");
+            if let Some(cookie) = cookie {
+                req = req.header(header::COOKIE, cookie);
+            }
+            let response = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                response.status() == StatusCode::UNAUTHORIZED
+                    || response.status() == StatusCode::FORBIDDEN
+                    || response.status().is_redirection()
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/server/resources/events")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/server/resources/events")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        use futures::StreamExt;
+        let mut stream = response.into_body().into_data_stream();
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&frame)
+                .unwrap()
+                .contains("event: resources")
+        );
+        remove_admin_group(&db, admin.id).await;
+        let frame = tokio::time::timeout(Duration::from_secs(7), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&frame)
+                .unwrap()
+                .contains("event: authorization_lost")
+        );
+        assert!(stream.next().await.is_none());
+        let response = app
+            .clone()
+            .oneshot(request(Some(&admin_cookie)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        add_admin_group(&db, admin.id).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/server/resources/events")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let _ = stream.next().await.unwrap().unwrap();
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/logout")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(7), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&frame)
+                .unwrap()
+                .contains("event: authorization_lost")
+        );
+        assert!(stream.next().await.is_none());
     }
 }

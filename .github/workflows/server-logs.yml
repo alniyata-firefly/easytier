@@ -33,7 +33,7 @@ jobs:
         run: pnpm --dir easytier-web/frontend exec playwright install --with-deps chromium
       - name: Verify server logs queries and administrator browser flows
         working-directory: easytier-web/frontend
-        run: node --test --test-concurrency=1 tests/server-logs-api.test.mjs tests/server-logs-browser.test.mjs
+        run: node --test --test-concurrency=1 tests/server-logs-api.test.mjs tests/server-logs-browser.test.mjs tests/resource-stream-browser.test.mjs
 
   runtime:
     name: Logger, server logs and administrator authorization

@@ -726,11 +726,24 @@ export class ApiClient {
     public async get_node_stats(machine_id: string, inst_id: string): Promise<MetricSnapshot[]> {
         return (await this.get_node_stats_snapshot(machine_id, inst_id)).metrics;
     }
-    public async get_server_resources(): Promise<ServerResourcesSnapshot> {
-        const response = await this.client.get<any, ServerResourcesSnapshot>('/server/resources', { timeout: 10000 });
+    private normalize_server_resources(response: ServerResourcesSnapshot): ServerResourcesSnapshot {
         if (typeof response.host_resources_supported !== 'boolean') throw new Error('Invalid server resources response');
         return { host_resources_supported: response.host_resources_supported,
             host_resources: ObservabilityDisplay.normalizeHostResources(response.host_resources) };
+    }
+    public async get_server_resources(): Promise<ServerResourcesSnapshot> {
+        const response = await this.client.get<any, ServerResourcesSnapshot>('/server/resources', { timeout: 10000 });
+        return this.normalize_server_resources(response);
+    }
+    public subscribe_server_resources(onSnapshot: (snapshot: ServerResourcesSnapshot) => void, onError: () => void, onForbidden: () => void): EventSource {
+        const stream = new EventSource(this.client.defaults.baseURL + '/server/resources/events', { withCredentials: true });
+        stream.addEventListener('resources', event => {
+            try { onSnapshot(this.normalize_server_resources(JSON.parse((event as MessageEvent).data))); }
+            catch { onError(); }
+        });
+        stream.addEventListener('authorization_lost', () => { stream.close(); onForbidden(); });
+        stream.onerror = () => onError();
+        return stream;
     }
     public async get_node_stats_snapshot(machine_id: string, inst_id: string): Promise<NodeStatsSnapshot> {
         const response = await this.client.post<any, Partial<NodeStatsSnapshot>>(`/machines/${machine_id}/proxy-rpc`, {
