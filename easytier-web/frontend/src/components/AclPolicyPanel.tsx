@@ -40,6 +40,14 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
     useEffect(() => { if (resource.data && !dirty && resource.updatedAt > loadedAt.current) { loadedAt.current = resource.updatedAt; setPolicy(clone(resource.data.policy)); } }, [resource.data, resource.updatedAt, dirty]);
     useEffect(() => { setDirty(false); setError(null); setEditor(null); }, [networkId]);
     const mutate = (next: AclPolicy) => { setPolicy(next); setDirty(true); setError(null); };
+    const setMemberDefault = (memberId: string, action: string) => {
+        const defaults = { ...policy.member_defaults };
+        if (action === 'inherit') delete defaults[memberId];
+        else defaults[memberId] = action as 'allow' | 'deny';
+        const next: AclPolicy = { ...policy, member_defaults: defaults };
+        if (!Object.keys(defaults).length) delete next.member_defaults;
+        mutate(next);
+    };
     const move = (index: number, direction: number) => { const rules = [...policy.rules]; const [rule] = rules.splice(index, 1); rules.splice(index + direction, 0, rule); mutate({ ...policy, rules }); };
     const open = (rule?: AclPolicyRule) => { setEditor(rule ? clone(rule) : blankRule()); setEditingId(rule?.id ?? null); setEditorError(null); };
     const saveRule = (event: FormEvent) => {
@@ -79,6 +87,14 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
             {(error !== null || resource.error) && <Alert tone="error">{error !== null ? errorMessage(error) : resource.error}<Button tone="ghost" onClick={() => resource.refresh()}>{t('actions.retryRead')}</Button></Alert>}
             {resource.loading && !resource.data ? <p role="status" className="loading-lines">{t('acl.loading')}</p> : resource.data ? <>
                 <div className="list-toolbar"><Field label={t('acl.defaultAction')}><select aria-label={t('acl.defaultAction')} value={policy.default_action} disabled={busy} onChange={event => mutate({ ...policy, default_action: event.target.value as 'allow' | 'deny' })}><option value="allow">{t('acl.allowAccess')}</option><option value="deny">{t('acl.denyAccess')}</option></select></Field><Button icon="plus" onClick={() => open()} disabled={busy}>{t('acl.add')}</Button></div>
+                {members.length > 0 && <section className="form-stack" aria-label={t('acl.deviceDefaults')}>
+                    <h3>{t('acl.deviceDefaults')}</h3>
+                    <div className="form-grid">{members.map(member => <Field key={member.member_id} label={memberName(member)}>
+                        <select aria-label={t('acl.deviceDefaultLabel', { name: memberName(member) })} value={policy.member_defaults?.[member.member_id] ?? 'inherit'} disabled={busy} onChange={event => setMemberDefault(member.member_id, event.target.value)}>
+                            <option value="inherit">{t('acl.inheritDefault')}</option><option value="allow">{t('acl.defaultAllow')}</option><option value="deny">{t('acl.defaultDeny')}</option>
+                        </select>
+                    </Field>)}</div>
+                </section>}
                 {policy.rules.length === 0 ? <Empty title={t('acl.emptyTitle')} action={<Button onClick={() => open()}>{t('acl.add')}</Button>} /> : <ol className="acl-list">{policy.rules.map((rule, index) => <li className="acl-row" key={rule.id}>
                     <div className="acl-order"><span>{String(index + 1).padStart(2, '0')}</span><div className="actions"><Button icon="up" tone="ghost" aria-label={t('acl.moveUp', { name: rule.name })} disabled={index === 0 || busy} onClick={() => move(index, -1)}/><Button icon="down" tone="ghost" aria-label={t('acl.moveDown', { name: rule.name })} disabled={index === policy.rules.length - 1 || busy} onClick={() => move(index, 1)}/></div></div>
                     <div className="acl-rule-content"><div className="actions"><strong>{rule.name}</strong><Status state={!rule.enabled ? 'disabled' : rule.action === 'allow' ? 'applied' : 'failed'} label={t(!rule.enabled ? 'acl.disabled' : rule.action === 'allow' ? 'acl.allow' : 'acl.deny')} /></div><p>{rule.sources.map(selectorLabel).join(t('values.listSeparator'))} <span aria-label={t('acl.accessTarget')}>→</span> {rule.destinations.map(selectorLabel).join(t('values.listSeparator'))}</p><small className="mono muted">{rule.protocols.map(protocol => `${protocol.protocol.toUpperCase()} ${protocol.ports.length ? protocol.ports.join(', ') : t('acl.allPorts')}${protocol.stateful ? ` · ${t('acl.statefulSummary')}` : ''}`).join(' / ')}</small></div>

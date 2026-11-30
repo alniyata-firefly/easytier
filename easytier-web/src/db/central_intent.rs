@@ -1105,6 +1105,12 @@ mod tests {
         }];
         candidate.acl_policy = Some(AclPolicy {
             default_action: AclAction::Deny,
+            member_defaults: [
+                (retained_member_id, AclAction::Allow),
+                (deleted_member_id, AclAction::Deny),
+            ]
+            .into_iter()
+            .collect(),
             rules: vec![
                 AclRule {
                     id: "deleted-only".to_owned(),
@@ -1156,7 +1162,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let rules = &loaded.acl_policy.unwrap().rules;
+        let policy = loaded.acl_policy.unwrap();
+        assert_eq!(policy.member_defaults.len(), 1);
+        assert_eq!(
+            policy.member_defaults.get(&retained_member_id),
+            Some(&AclAction::Allow)
+        );
+        assert!(!policy.member_defaults.contains_key(&deleted_member_id));
+        let rules = &policy.rules;
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "mixed");
         assert_eq!(

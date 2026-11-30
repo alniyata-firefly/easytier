@@ -38,6 +38,7 @@ test('ACL editor validates and saves client-specific IPv4/IPv6 and port restrict
     const page = await browser.newPage(); page.setDefaultTimeout(7000);
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByLabel('Client 默认策略', { exact: true }).selectOption('deny');
     await page.getByRole('button', { name: '添加规则', exact: true }).first().click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('规则名称', { exact: true }).fill('Client access');
@@ -58,6 +59,7 @@ test('ACL editor validates and saves client-specific IPv4/IPv6 and port restrict
     await page.waitForFunction(() => window.__SAVES__.length === 1);
     const saved = await page.evaluate(() => window.__SAVES__[0]);
     assert.equal(saved.default_action, 'allow');
+    assert.deepEqual(saved.member_defaults, { '00000000-0000-4000-8000-000000000001': 'deny' });
     assert.equal(saved.rules[0].sources[0].type, 'member');
     assert.equal(saved.rules[0].destinations[0].type, 'address');
     assert.equal(saved.rules[0].destinations[0].cidrs[0], '192.168.1.10/32');
@@ -66,5 +68,11 @@ test('ACL editor validates and saves client-specific IPv4/IPv6 and port restrict
     assert.deepEqual(saved.rules[0].protocols[0].ports, ['443', '8000-8010']);
     await page.getByRole('button', { name: '编辑', exact: true }).click();
     assert.match(await dialog.getByLabel('目标 1 目标网段').inputValue(), /192\.168\.1\.10\/32/);
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(await page.getByLabel('Client 默认策略', { exact: true }).inputValue(), 'deny');
+    await page.getByLabel('Client 默认策略', { exact: true }).selectOption('inherit');
+    await page.getByRole('button', { name: '保存并下发', exact: true }).click();
+    await page.waitForFunction(() => window.__SAVES__.length === 2);
+    assert.equal(await page.evaluate(() => window.__SAVES__[1].member_defaults), undefined);
     assert.deepEqual(errors, []);
 });

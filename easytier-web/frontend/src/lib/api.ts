@@ -337,6 +337,7 @@ export interface AclPolicyRule {
 
 export interface AclPolicy {
     default_action: 'allow' | 'deny';
+    member_defaults?: Record<string, 'allow' | 'deny'>;
     rules: AclPolicyRule[];
 }
 

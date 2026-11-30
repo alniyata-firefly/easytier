@@ -543,6 +543,11 @@ fn validate_acl(
         .iter()
         .flat_map(|credential| credential.grant.acl_groups.iter().map(String::as_str))
         .collect();
+    for id in policy.member_defaults.keys() {
+        if !member_ids.contains(id) {
+            return Err(CompileError::UnknownAclMember(*id));
+        }
+    }
     let mut rule_ids = HashSet::new();
 
     for rule in &policy.rules {
@@ -699,7 +704,7 @@ fn compile_acl(
         };
         source_groups.sort();
         source_groups.dedup();
-        let priority = ((enabled.len() - position) * 100) as u32;
+        let priority = ((enabled.len() - position) * 100 + policy.member_defaults.len()) as u32;
 
         for destination in &policy_rule.destinations {
             let targets: Vec<(Uuid, bool, Vec<String>)> = match destination {
@@ -762,6 +767,21 @@ fn compile_acl(
                     });
                 }
             }
+        }
+    }
+
+    for (position, (source_id, action)) in policy.member_defaults.iter().enumerate() {
+        let rule = Rule {
+            name: format!("member-default:{source_id}"),
+            priority: (position + 1) as u32,
+            enabled: true,
+            protocol: Protocol::Any as i32,
+            action: core_action(*action) as i32,
+            source_groups: vec![member_group_name(*source_id)],
+            ..Default::default()
+        };
+        for rules in inbound.values_mut().chain(forward.values_mut()) {
+            rules.push(rule.clone());
         }
     }
 
@@ -910,6 +930,7 @@ mod tests {
             ],
             acl_policy: Some(AclPolicy {
                 default_action: AclAction::Deny,
+                member_defaults: Default::default(),
                 rules: vec![AclRule {
                     id: "allow-temporary".to_owned(),
                     name: "allow temporary member".to_owned(),
@@ -1317,6 +1338,73 @@ mod tests {
                 assert_eq!(chain.default_action(), Action::Drop);
             }
         }
+    }
+
+    #[test]
+    fn device_defaults_follow_explicit_rules_and_do_not_change_network_defaults() {
+        for global in [AclAction::Allow, AclAction::Deny] {
+            let mut intent = intent();
+            let policy = intent.acl_policy.as_mut().unwrap();
+            policy.default_action = global;
+            policy
+                .member_defaults
+                .insert(Uuid::from_u128(1), AclAction::Allow);
+            policy
+                .member_defaults
+                .insert(Uuid::from_u128(2), AclAction::Deny);
+            for member in compile(&intent).unwrap().members {
+                for chain in member.network_config.acl.unwrap().acl_v1.unwrap().chains {
+                    assert_eq!(chain.default_action(), core_action(global));
+                    let defaults: Vec<_> = chain
+                        .rules
+                        .iter()
+                        .filter(|rule| rule.name.starts_with("member-default:"))
+                        .collect();
+                    assert_eq!(defaults.len(), 2);
+                    assert_eq!(defaults[0].action(), Action::Allow);
+                    assert_eq!(defaults[1].action(), Action::Drop);
+                    assert_eq!(
+                        defaults[0].source_groups,
+                        [member_group_name(Uuid::from_u128(1))]
+                    );
+                    assert_eq!(
+                        defaults[1].source_groups,
+                        [member_group_name(Uuid::from_u128(2))]
+                    );
+                    assert_ne!(defaults[0].priority, defaults[1].priority);
+                    for rule in defaults {
+                        assert_eq!(rule.protocol(), Protocol::Any);
+                        assert!(rule.destination_ips.is_empty() && rule.ports.is_empty());
+                        for explicit in chain
+                            .rules
+                            .iter()
+                            .filter(|rule| !rule.name.starts_with("member-default:"))
+                        {
+                            assert!(explicit.priority > rule.priority);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn device_defaults_reject_other_network_members_and_legacy_policy_still_roundtrips() {
+        let old = r#"{"default_action":"allow","rules":[]}"#;
+        let policy: AclPolicy = serde_json::from_str(old).unwrap();
+        assert!(policy.member_defaults.is_empty());
+        assert_eq!(serde_json::to_string(&policy).unwrap(), old);
+        let mut intent = intent();
+        intent
+            .acl_policy
+            .as_mut()
+            .unwrap()
+            .member_defaults
+            .insert(Uuid::from_u128(999), AclAction::Deny);
+        assert!(matches!(
+            compile(&intent),
+            Err(CompileError::UnknownAclMember(_))
+        ));
     }
 
     #[test]

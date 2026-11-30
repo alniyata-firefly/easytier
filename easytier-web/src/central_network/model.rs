@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 use easytier::common::config::{Flags, NetworkConfig};
@@ -188,6 +188,9 @@ impl CentralNetworkIntent {
             .collect();
 
         if let Some(policy) = &mut self.acl_policy {
+            policy
+                .member_defaults
+                .retain(|id, _| !removed_member_ids.contains(id));
             policy.rules.retain_mut(|rule| {
                 rule.sources.retain(|source| match source {
                     AclSource::Member { member_id } => !removed_member_ids.contains(member_id),
@@ -253,6 +256,8 @@ pub struct CredentialGrant {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclPolicy {
     pub default_action: AclAction,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_defaults: BTreeMap<Uuid, AclAction>,
     pub rules: Vec<AclRule>,
 }
 

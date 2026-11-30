@@ -216,6 +216,33 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
             }
             assert.ok((await Promise.all(ids.map(nodeIdentity))).every(id => Number(id) > 0));
         });
+        await step('device defaults persist and reach both chains without changing the network default', async () => {
+            const members = (await api.get(`networks/${networkId}/members`)).members;
+            const a = members.find(member => member.device_id === ids[0]).member_id;
+            const b = members.find(member => member.device_id === ids[1]).member_id;
+            const policy = { default_action: 'allow', member_defaults: { [a]: 'deny', [b]: 'allow' }, rules: [] };
+            assert.deepEqual((await api.put(`networks/${networkId}/acl-policy`, policy)).policy, policy);
+            assert.deepEqual((await api.get(`networks/${networkId}/acl-policy`)).policy, policy);
+            await waitFor(applied, 'device defaults applied', 30000);
+            for (const id of ids) {
+                const config = await runtimeConfig(id);
+                const chains = field(field(field(config, 'acl'), 'acl_v1'), 'chains');
+                for (const chain of chains) {
+                    const rules = field(chain, 'rules');
+                    const deny = rules.find(rule => field(rule, 'name') === `member-default:${a}`);
+                    const allow = rules.find(rule => field(rule, 'name') === `member-default:${b}`);
+                    assert.deepEqual(field(deny, 'source_groups'), [`member:${a}`]);
+                    assert.deepEqual(field(allow, 'source_groups'), [`member:${b}`]);
+                    assert.ok(field(deny, 'action') === 'Drop' || field(deny, 'action') === 2);
+                    assert.ok(field(allow, 'action') === 'Allow' || field(allow, 'action') === 1);
+                }
+            }
+            const invalid = { ...policy, member_defaults: { [randomUUID()]: 'deny' } };
+            assert.equal((await api.raw('PUT', `networks/${networkId}/acl-policy`, invalid)).status, 400);
+            assert.deepEqual((await api.get(`networks/${networkId}/acl-policy`)).policy, policy);
+            await api.put(`networks/${networkId}/acl-policy`, { default_action: 'allow', rules: [] });
+            await waitFor(applied, 'inherited defaults restored', 30000);
+        });
         await step('real native stats and authenticated Prometheus HTTP export', async () => {
             for (const id of ids) {
                 const stats = await rpc(id, 'api.instance.StatsRpcService', 'get_stats');

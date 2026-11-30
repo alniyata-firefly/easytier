@@ -381,7 +381,12 @@
       "port": "端口无效：{{port}}。请输入 1–65535 内的端口或范围。",
       "address": "请输入有效的 IPv4、IPv6 地址或网段。"
     },
-    "address": "IP / 网段"
+    "address": "IP / 网段",
+    "deviceDefaults": "设备默认策略",
+    "deviceDefaultLabel": "{{name}} 默认策略",
+    "inheritDefault": "继承网络默认",
+    "defaultAllow": "默认允许",
+    "defaultDeny": "默认拒绝"
   },
   "transport": {
     "title": "传输设置",

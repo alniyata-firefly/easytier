@@ -381,7 +381,12 @@
       "port": "Invalid port: {{port}}. Enter a port or range between 1 and 65535.",
       "address": "Enter a valid IPv4 or IPv6 address or subnet."
     },
-    "address": "IP / subnet"
+    "address": "IP / subnet",
+    "deviceDefaults": "Device defaults",
+    "deviceDefaultLabel": "{{name}} default policy",
+    "inheritDefault": "Inherit network default",
+    "defaultAllow": "Allow by default",
+    "defaultDeny": "Deny by default"
   },
   "transport": {
     "title": "Transport settings",
