@@ -386,7 +386,8 @@
     "deviceDefaultLabel": "{{name}} 默认策略",
     "inheritDefault": "继承网络默认",
     "defaultAllow": "默认允许",
-    "defaultDeny": "默认拒绝"
+    "defaultDeny": "默认拒绝",
+    "customRules": "自定义规则"
   },
   "transport": {
     "title": "传输设置",

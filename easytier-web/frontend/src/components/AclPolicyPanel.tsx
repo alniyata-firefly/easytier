@@ -81,30 +81,30 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
     const selectorLabel = (selector: AclSelector) => selector.type === 'address' ? selector.cidrs.join(', ') : selector.type === 'all' ? t('acl.allMembers') : selector.type === 'group' ? t('acl.groupLabel', { name: selector.name }) : `${members.find(member => member.member_id === selector.member_id) ? memberName(members.find(member => member.member_id === selector.member_id)!) : selector.member_id.slice(0, 8)}${selector.type === 'subnet' ? ` · ${selector.cidrs.join(', ')}` : ''}`;
     const updateProtocol = (index: number, update: Partial<AclProtocolTarget>) => setEditor(previous => previous ? { ...previous, protocols: previous.protocols.map((item, at) => at === index ? { ...item, ...update } : item) } : previous);
     return <>
-        <Panel title={t('acl.title')} action={<div className="actions"><Button tone="ghost" onClick={() => dirty ? setDiscard(true) : resource.refresh()} busy={resource.loading}>{t('actions.reload')}</Button><Button busy={busy} disabled={!dirty || !resource.data} onClick={save}>{t('acl.save')}</Button></div>}>
+        <Panel className="acl-panel" title={t('acl.title')} action={<div className="actions"><Button tone="ghost" onClick={() => dirty ? setDiscard(true) : resource.refresh()} busy={resource.loading}>{t('actions.reload')}</Button><Button busy={busy} disabled={!dirty || !resource.data} onClick={save}>{t('acl.save')}</Button></div>}>
             
             {dirty && <Alert tone="info">{t('acl.unsaved')}</Alert>}
             {(error !== null || resource.error) && <Alert tone="error">{error !== null ? errorMessage(error) : resource.error}<Button tone="ghost" onClick={() => resource.refresh()}>{t('actions.retryRead')}</Button></Alert>}
             {resource.loading && !resource.data ? <p role="status" className="loading-lines">{t('acl.loading')}</p> : resource.data ? <>
-                <div className="list-toolbar"><Field label={t('acl.defaultAction')}><select aria-label={t('acl.defaultAction')} value={policy.default_action} disabled={busy} onChange={event => mutate({ ...policy, default_action: event.target.value as 'allow' | 'deny' })}><option value="allow">{t('acl.allowAccess')}</option><option value="deny">{t('acl.denyAccess')}</option></select></Field><Button icon="plus" onClick={() => open()} disabled={busy}>{t('acl.add')}</Button></div>
-                {members.length > 0 && <section className="form-stack" aria-label={t('acl.deviceDefaults')}>
+                <div className="acl-default-action"><Field label={t('acl.defaultAction')}><select aria-label={t('acl.defaultAction')} value={policy.default_action} disabled={busy} onChange={event => mutate({ ...policy, default_action: event.target.value as 'allow' | 'deny' })}><option value="allow">{t('acl.allowAccess')}</option><option value="deny">{t('acl.denyAccess')}</option></select></Field></div>
+                <div className="acl-workspace">{members.length > 0 && <section className="acl-section acl-devices" aria-label={t('acl.deviceDefaults')}>
                     <h3>{t('acl.deviceDefaults')}</h3>
-                    <div className="form-grid">{members.map(member => <Field key={member.member_id} label={memberName(member)}>
+                    <div className="acl-device-grid">{members.map(member => <div className="acl-device-row" key={member.member_id}><span className="entity-name" title={memberName(member)}>{memberName(member)}</span>
                         <select aria-label={t('acl.deviceDefaultLabel', { name: memberName(member) })} value={policy.member_defaults?.[member.member_id] ?? 'inherit'} disabled={busy} onChange={event => setMemberDefault(member.member_id, event.target.value)}>
                             <option value="inherit">{t('acl.inheritDefault')}</option><option value="allow">{t('acl.defaultAllow')}</option><option value="deny">{t('acl.defaultDeny')}</option>
                         </select>
-                    </Field>)}</div>
+                    </div>)}</div>
                 </section>}
-                {policy.rules.length === 0 ? <Empty title={t('acl.emptyTitle')} action={<Button onClick={() => open()}>{t('acl.add')}</Button>} /> : <ol className="acl-list">{policy.rules.map((rule, index) => <li className="acl-row" key={rule.id}>
+                <section className="acl-section acl-rules"><header className="acl-section-heading"><h3>{t('acl.customRules')}</h3><Button icon="plus" onClick={() => open()} disabled={busy}>{t('acl.add')}</Button></header>{policy.rules.length === 0 ? <Empty title={t('acl.emptyTitle')} /> : <ol className="acl-list">{policy.rules.map((rule, index) => <li className="acl-row" key={rule.id}>
                     <div className="acl-order"><span>{String(index + 1).padStart(2, '0')}</span><div className="actions"><Button icon="up" tone="ghost" aria-label={t('acl.moveUp', { name: rule.name })} disabled={index === 0 || busy} onClick={() => move(index, -1)}/><Button icon="down" tone="ghost" aria-label={t('acl.moveDown', { name: rule.name })} disabled={index === policy.rules.length - 1 || busy} onClick={() => move(index, 1)}/></div></div>
                     <div className="acl-rule-content"><div className="actions"><strong>{rule.name}</strong><Status state={!rule.enabled ? 'disabled' : rule.action === 'allow' ? 'applied' : 'failed'} label={t(!rule.enabled ? 'acl.disabled' : rule.action === 'allow' ? 'acl.allow' : 'acl.deny')} /></div><p>{rule.sources.map(selectorLabel).join(t('values.listSeparator'))} <span aria-label={t('acl.accessTarget')}>→</span> {rule.destinations.map(selectorLabel).join(t('values.listSeparator'))}</p><small className="mono muted">{rule.protocols.map(protocol => `${protocol.protocol.toUpperCase()} ${protocol.ports.length ? protocol.ports.join(', ') : t('acl.allPorts')}${protocol.stateful ? ` · ${t('acl.statefulSummary')}` : ''}`).join(' / ')}</small></div>
                     <div className="row-actions"><Button tone="ghost" disabled={busy} onClick={() => mutate({ ...policy, rules: policy.rules.map(item => item.id === rule.id ? { ...item, enabled: !item.enabled } : item) })}>{t(rule.enabled ? 'acl.disable' : 'acl.enable')}</Button><Button tone="ghost" disabled={busy} onClick={() => open(rule)}>{t('actions.edit')}</Button><Button tone="danger" disabled={busy} onClick={() => setDeleteRule(rule)}>{t('actions.delete')}</Button></div>
-                </li>)}</ol>}
+                </li>)}</ol>}</section></div>
             </> : <Empty title={t('acl.unavailable')} action={<Button onClick={resource.refresh}>{t('actions.reload')}</Button>} />}
         </Panel>
         <Dialog open={!!editor} title={t(editingId ? 'acl.editTitle' : 'acl.addTitle')} onClose={() => setEditor(null)} wide>
-            {editor && <form className="form-stack" onSubmit={saveRule}>
-                {editorError !== null && <Alert tone="error">{errorMessage(editorError)}</Alert>}
+            {editor && <form className="form-stack acl-rule-form" onSubmit={saveRule}>
+                <div className="acl-rule-fields">{editorError !== null && <Alert tone="error">{errorMessage(editorError)}</Alert>}
                 <div className="form-grid"><Field label={t('acl.ruleName')}><input aria-label={t('acl.ruleName')} value={editor.name} onChange={event => setEditor({ ...editor, name: event.target.value })} required /></Field><Field label={t('acl.action')}><select aria-label={t('acl.action')} value={editor.action} onChange={event => setEditor({ ...editor, action: event.target.value as 'allow' | 'deny' })}><option value="allow">{t('acl.allow')}</option><option value="deny">{t('acl.deny')}</option></select></Field></div>
                 <label className="check-row"><input type="checkbox" checked={editor.enabled} onChange={event => setEditor({ ...editor, enabled: event.target.checked })} /><span>{t('acl.enabled')}</span></label>
                 <SelectorEditor label={t('acl.source')} values={editor.sources} members={members} onChange={sources => setEditor({ ...editor, sources })} />
@@ -115,7 +115,7 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
                     {protocol.protocol === 'tcp' && <label className="check-row"><input type="checkbox" checked={protocol.stateful} onChange={event => updateProtocol(index, { stateful: event.target.checked })} /><span>{t('acl.stateful')}</span></label>}
                     <Button tone="ghost" icon="close" aria-label={t('acl.removeProtocol', { index: index + 1 })} disabled={editor.protocols.length === 1} onClick={() => setEditor({ ...editor, protocols: editor.protocols.filter((_, at) => at !== index) })} />
                 </div>)}<Button tone="ghost" icon="plus" onClick={() => setEditor({ ...editor, protocols: [...editor.protocols, { protocol: 'tcp', ports: [], stateful: true }] })}>{t('acl.addProtocol')}</Button></fieldset>
-                <div className="form-actions"><Button tone="ghost" type="button" onClick={() => setEditor(null)}>{t('actions.cancel')}</Button><Button type="submit">{t('acl.saveRule')}</Button></div>
+                </div><div className="form-actions"><Button tone="ghost" type="button" onClick={() => setEditor(null)}>{t('actions.cancel')}</Button><Button type="submit">{t('acl.saveRule')}</Button></div>
             </form>}
         </Dialog>
         <Dialog open={discard} title={t('acl.reloadTitle')} onClose={() => setDiscard(false)} footer={<><Button tone="ghost" onClick={() => setDiscard(false)}>{t('acl.continueEdit')}</Button><Button tone="danger" onClick={() => { setDirty(false); resource.refresh(); setDiscard(false); }}>{t('acl.discardAndRead')}</Button></>}><p>{t('acl.discardPrompt')}</p></Dialog>

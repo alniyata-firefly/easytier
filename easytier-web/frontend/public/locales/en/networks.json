@@ -386,7 +386,8 @@
     "deviceDefaultLabel": "{{name}} default policy",
     "inheritDefault": "Inherit network default",
     "defaultAllow": "Allow by default",
-    "defaultDeny": "Deny by default"
+    "defaultDeny": "Deny by default",
+    "customRules": "Custom rules"
   },
   "transport": {
     "title": "Transport settings",
