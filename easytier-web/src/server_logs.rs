@@ -458,6 +458,7 @@ fn text_field(name: &str) -> bool {
             | "web_instance_id"
             | "version"
             | "config_protocol"
+            | "error_code"
             | "protocol"
     )
 }
@@ -468,6 +469,17 @@ impl SafeVisitor {
             "machine_id" | "device_id" | "instance_id" | "network_id" | "web_instance_id" => {
                 uuid::Uuid::parse_str(value).is_ok()
             }
+            "error_code" => matches!(
+                value,
+                "none"
+                    | "rpc_timeout"
+                    | "client_execution"
+                    | "rpc_transport"
+                    | "rpc_shutdown"
+                    | "rpc_unsupported"
+                    | "rpc_protocol"
+                    | "runtime_validation"
+            ),
             "config_protocol" | "protocol" => {
                 matches!(value, "udp" | "tcp" | "ws" | "wss" | "quic")
             }
@@ -621,6 +633,31 @@ pub(crate) mod tests {
         assert!(!serialized.contains("network_secret"));
         assert!(!serialized.contains("root_key"));
         assert!(!serialized.contains("\"config\""));
+    }
+
+    #[test]
+    fn reconciliation_error_codes_are_visible_but_arbitrary_errors_are_not() {
+        let logs = Arc::new(ServerLogs::new());
+        capture(logs.clone(), || {
+            tracing::info!(target: "easytier_web::client_manager", error_code = "rpc_timeout", success = false, "Reconcile running web-source network instance: hidden");
+            tracing::info!(target: "easytier_web::client_manager", error_code = "SECRET-error-details", "Reconcile running web-source network instance: hidden");
+        });
+        let page = logs.page(&ServerLogQuery::default()).unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .filter(|entry| entry
+                    .fields
+                    .get("error_code")
+                    .is_some_and(|code| code == "rpc_timeout"))
+                .count(),
+            1
+        );
+        assert!(
+            !serde_json::to_string(&page)
+                .unwrap()
+                .contains("SECRET-error-details")
+        );
     }
 
     #[test]

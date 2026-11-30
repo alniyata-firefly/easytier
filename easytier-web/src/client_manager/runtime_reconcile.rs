@@ -27,6 +27,46 @@ use easytier::{
 
 use super::session::{SessionConfigClient, SessionRpcClient};
 
+const MANAGED_MUTATION_TIMEOUT_MS: i32 = 30_000;
+const MANAGED_READ_TIMEOUT_MS: i32 = 15_000;
+
+pub(super) fn managed_mutation_controller() -> BaseController {
+    BaseController {
+        timeout_ms: MANAGED_MUTATION_TIMEOUT_MS,
+        ..Default::default()
+    }
+}
+
+fn managed_read_controller() -> BaseController {
+    BaseController {
+        timeout_ms: MANAGED_READ_TIMEOUT_MS,
+        ..Default::default()
+    }
+}
+
+pub(super) fn rpc_error_code(error: &RpcError) -> &'static str {
+    match error {
+        RpcError::Timeout(_) => "rpc_timeout",
+        RpcError::ExecutionError(_) => "client_execution",
+        RpcError::TunnelError(_) => "rpc_transport",
+        RpcError::Shutdown => "rpc_shutdown",
+        RpcError::InvalidMethodIndex(..) | RpcError::InvalidServiceKey(..) => "rpc_unsupported",
+        RpcError::DecodeError | RpcError::EncodeError | RpcError::MalformatRpcPacket(_) => {
+            "rpc_protocol"
+        }
+    }
+}
+
+pub(super) fn reconcile_error_code(error: Option<&anyhow::Error>) -> &'static str {
+    match error {
+        None => "none",
+        Some(error) => error
+            .downcast_ref::<RpcError>()
+            .map(rpc_error_code)
+            .unwrap_or("runtime_validation"),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("This client Core does not support IPv6 preference; update the client before enabling it")]
 pub(super) struct UnsupportedIpv6Preference;
@@ -572,7 +612,7 @@ async fn run_web_source_instance(
 ) -> anyhow::Result<()> {
     rpc_client
         .run_network_instance(
-            BaseController::default(),
+            managed_mutation_controller(),
             RunNetworkInstanceRequest {
                 inst_id: Some(inst_id.to_string().into()),
                 config: Some(config),
@@ -590,7 +630,7 @@ pub(super) async fn get_runtime_config(
 ) -> anyhow::Result<NetworkConfig> {
     rpc_client
         .get_network_instance_config(
-            BaseController::default(),
+            managed_read_controller(),
             GetNetworkInstanceConfigRequest {
                 inst_id: Some(inst_id.to_string().into()),
                 prefer_persisted: false,
@@ -677,7 +717,7 @@ pub(super) async fn apply_web_source_runtime_reconcile(
             let hostname_applied = patch.hostname.is_some();
             config_client
                 .patch_config(
-                    BaseController::default(),
+                    managed_mutation_controller(),
                     PatchConfigRequest {
                         instance: Some(instance_identifier(inst_id)?),
                         patch: Some(*patch),
@@ -694,6 +734,129 @@ pub(super) async fn apply_web_source_runtime_reconcile(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone)]
+    struct SlowManagedRpc {
+        config: std::sync::Arc<std::sync::Mutex<super::NetworkConfig>>,
+        mutations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn slow_config_mutation(
+        controller: &super::BaseController,
+    ) -> Result<(), super::RpcError> {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(controller.timeout_ms as u64),
+            tokio::time::sleep(std::time::Duration::from_millis(5100)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[async_trait::async_trait]
+    impl easytier::proto::rpc_types::handler::Handler for SlowManagedRpc {
+        type Descriptor = <easytier::proto::api::manage::WebClientServiceClientFactory<
+            super::BaseController,
+        > as easytier::proto::rpc_types::__rt::RpcClientFactory>::Descriptor;
+        type Controller = super::BaseController;
+        async fn call(
+            &self,
+            controller: Self::Controller,
+            method: <Self::Descriptor as easytier::proto::rpc_types::descriptor::ServiceDescriptor>::Method,
+            input: axum::body::Bytes,
+        ) -> Result<axum::body::Bytes, super::RpcError> {
+            use easytier::proto::{
+                api::manage::*,
+                rpc_types::{__rt, descriptor::MethodDescriptor as _},
+            };
+            if method.input_type() == std::any::TypeId::of::<RunNetworkInstanceRequest>() {
+                let request: RunNetworkInstanceRequest = __rt::decode(input)?;
+                self.mutations
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                slow_config_mutation(&controller).await?;
+                *self.config.lock().unwrap() = request.config.unwrap();
+                __rt::encode(RunNetworkInstanceResponse::default())
+            } else {
+                assert_eq!(
+                    method.input_type(),
+                    std::any::TypeId::of::<GetNetworkInstanceConfigRequest>()
+                );
+                assert_eq!(controller.timeout_ms, super::MANAGED_READ_TIMEOUT_MS);
+                __rt::encode(GetNetworkInstanceConfigResponse {
+                    config: Some(self.config.lock().unwrap().clone()),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct SlowConfigRpc(SlowManagedRpc);
+
+    #[async_trait::async_trait]
+    impl easytier::proto::rpc_types::handler::Handler for SlowConfigRpc {
+        type Descriptor = <easytier::proto::api::config::ConfigRpcClientFactory<
+            super::BaseController,
+        > as easytier::proto::rpc_types::__rt::RpcClientFactory>::Descriptor;
+        type Controller = super::BaseController;
+        async fn call(
+            &self,
+            controller: Self::Controller,
+            _method: <Self::Descriptor as easytier::proto::rpc_types::descriptor::ServiceDescriptor>::Method,
+            input: axum::body::Bytes,
+        ) -> Result<axum::body::Bytes, super::RpcError> {
+            use easytier::proto::{api::config::*, rpc_types::__rt};
+            let request: PatchConfigRequest = __rt::decode(input)?;
+            self.0
+                .mutations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            slow_config_mutation(&controller).await?;
+            self.0.config.lock().unwrap().hostname = request.patch.unwrap().hostname;
+            __rt::encode(PatchConfigResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_run_and_patch_can_complete_after_the_generic_five_second_deadline() {
+        use easytier::proto::{
+            api::{config::ConfigRpcClientFactory, manage::WebClientServiceClientFactory},
+            rpc_types::__rt::RpcClientFactory as _,
+        };
+        for patch in [false, true] {
+            let initial = config_with_port_forwards(vec![]);
+            let mut desired = initial.clone();
+            desired.hostname = Some("updated-host".into());
+            let rpc = SlowManagedRpc {
+                config: std::sync::Arc::new(std::sync::Mutex::new(initial)),
+                mutations: Default::default(),
+            };
+            let mut client: super::SessionRpcClient =
+                WebClientServiceClientFactory::<super::BaseController>::new(rpc.clone());
+            let mut config_client: super::SessionConfigClient =
+                ConfigRpcClientFactory::<super::BaseController>::new(SlowConfigRpc(rpc.clone()));
+            let action = if patch {
+                super::RuntimeReconcileAction::Patch(Box::new(super::InstanceConfigPatch {
+                    hostname: desired.hostname.clone(),
+                    ..Default::default()
+                }))
+            } else {
+                super::RuntimeReconcileAction::Run {
+                    config: Box::new(desired.clone()),
+                    overwrite: true,
+                }
+            };
+            let observed = super::apply_web_source_runtime_reconcile(
+                &mut client,
+                &mut config_client,
+                "11111111-1111-1111-1111-111111111111",
+                desired.clone(),
+                action,
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed.hostname, desired.hostname);
+            assert_eq!(rpc.mutations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
     #[derive(Clone)]
     struct UplinkCapabilityRpc {
         response: Option<super::GetNetworkInterfacesResponse>,

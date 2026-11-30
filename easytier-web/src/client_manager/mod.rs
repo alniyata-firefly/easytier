@@ -1691,7 +1691,7 @@ mod tests {
                     .client_sessions
                     .iter()
                     .any(|entry| !first_session_urls.iter().any(|url| url == entry.key()));
-                if reconnected {
+                if reconnected && client.is_connected() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

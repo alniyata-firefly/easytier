@@ -770,7 +770,7 @@ async fn cleanup_stale_web_source_instances(
         let operation_started_at = std::time::Instant::now();
         let ret = rpc_client
             .delete_network_instance(
-                BaseController::default(),
+                runtime_reconcile::managed_mutation_controller(),
                 DeleteNetworkInstanceRequest {
                     inst_ids: should_delete_ids,
                 },
@@ -853,7 +853,7 @@ async fn cleanup_patch_deleted_instances(
     let operation_started_at = std::time::Instant::now();
     let ret = rpc_client
         .delete_network_instance(
-            BaseController::default(),
+            runtime_reconcile::managed_mutation_controller(),
             DeleteNetworkInstanceRequest {
                 inst_ids: managed_config::parse_instance_ids(
                     running_web_instance_ids.iter().cloned(),
@@ -1173,6 +1173,7 @@ async fn reconcile_running_web_config(
         instance_id = %config.network_instance_id,
         elapsed_ms = operation_started_at.elapsed().as_millis(),
         success = ret.is_ok(),
+        error_code = runtime_reconcile::reconcile_error_code(ret.as_ref().err()),
         "Reconcile running web-source network instance: {:?}",
         ret
     );
@@ -1265,7 +1266,7 @@ async fn run_missing_network_config(
     let operation_started_at = std::time::Instant::now();
     let ret = rpc_client
         .run_network_instance(
-            BaseController::default(),
+            runtime_reconcile::managed_mutation_controller(),
             RunNetworkInstanceRequest {
                 inst_id: Some(config.network_instance_id.clone().into()),
                 config: Some(desired_config),
@@ -1280,6 +1281,7 @@ async fn run_missing_network_config(
         instance_id = %config.network_instance_id,
         elapsed_ms = operation_started_at.elapsed().as_millis(),
         success = ret.is_ok(),
+        error_code = ret.as_ref().err().map(runtime_reconcile::rpc_error_code).unwrap_or("none"),
         "Run network instance: {:?}",
         ret
     );
