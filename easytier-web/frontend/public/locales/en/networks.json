@@ -378,8 +378,10 @@
       "member": "Select a valid network member.",
       "group": "Enter a permission group name.",
       "cidr": "Enter a target subnet CIDR.",
-      "port": "Invalid port: {{port}}. Enter a port or range between 1 and 65535."
-    }
+      "port": "Invalid port: {{port}}. Enter a port or range between 1 and 65535.",
+      "address": "Enter a valid IPv4 or IPv6 address or subnet."
+    },
+    "address": "IP / subnet"
   },
   "transport": {
     "title": "Transport settings",

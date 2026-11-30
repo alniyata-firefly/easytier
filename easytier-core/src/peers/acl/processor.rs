@@ -1170,6 +1170,57 @@ mod tests {
         assert_eq!(result.matched_rule, Some(RuleId::Default));
     }
 
+    #[tokio::test]
+    async fn address_and_port_restrictions_cover_both_families_and_chains() {
+        for chain_type in [ChainType::Inbound, ChainType::Forward] {
+            let rule = Rule {
+                name: "client-address-port".into(),
+                enabled: true,
+                priority: 100,
+                protocol: Protocol::Tcp as i32,
+                action: Action::Drop as i32,
+                destination_ips: vec!["10.90.0.0/24".into(), "fd00:90::/64".into()],
+                ports: vec!["443".into(), "8000-8010".into()],
+                source_groups: vec!["restricted-client".into()],
+                ..Default::default()
+            };
+            let config = Acl {
+                acl_v1: Some(AclV1 {
+                    chains: vec![Chain {
+                        enabled: true,
+                        chain_type: chain_type as i32,
+                        default_action: Action::Allow as i32,
+                        rules: vec![rule],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            };
+            let processor = AclProcessor::new(config);
+            for (address, port, protocol, action) in [
+                ("10.90.0.8", 443, Protocol::Tcp, Action::Drop),
+                ("10.90.0.8", 8005, Protocol::Tcp, Action::Drop),
+                ("10.90.0.8", 8011, Protocol::Tcp, Action::Allow),
+                ("10.91.0.8", 443, Protocol::Tcp, Action::Allow),
+                ("10.90.0.8", 443, Protocol::Udp, Action::Allow),
+                ("fd00:90::8", 443, Protocol::Tcp, Action::Drop),
+                ("fd00:91::8", 443, Protocol::Tcp, Action::Allow),
+            ] {
+                let mut packet = create_test_packet_info();
+                packet.dst_ip = address.parse().unwrap();
+                packet.dst_port = Some(port);
+                packet.protocol = protocol;
+                packet.src_groups = Arc::new(vec!["restricted-client".into()]);
+                assert_eq!(processor.process_packet(&packet, chain_type).action, action);
+                packet.src_groups = Arc::new(vec!["other-client".into()]);
+                assert_eq!(
+                    processor.process_packet(&packet, chain_type).action,
+                    Action::Allow
+                );
+            }
+        }
+    }
+
     fn create_test_acl_config() -> Acl {
         let mut acl_config = Acl::default();
 

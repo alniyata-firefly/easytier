@@ -313,6 +313,7 @@ export interface ConsoleInfo {
 }
 
 export type AclSelector =
+    | { type: 'address'; cidrs: string[] }
     | { type: 'all' }
     | { type: 'member'; member_id: string }
     | { type: 'subnet'; member_id: string; cidrs: string[] }

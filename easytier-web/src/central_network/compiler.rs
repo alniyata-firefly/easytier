@@ -575,6 +575,18 @@ fn validate_acl(
         for destination in &rule.destinations {
             let member_id = match destination {
                 AclDestination::All => continue,
+                AclDestination::Address { cidrs } => {
+                    if cidrs.is_empty() {
+                        return Err(CompileError::InvalidAclRule {
+                            rule_id: rule.id.clone(),
+                            reason: "address destination must not be empty".to_owned(),
+                        });
+                    }
+                    for cidr in cidrs {
+                        validate_cidr(cidr)?;
+                    }
+                    continue;
+                }
                 AclDestination::Member { member_id } | AclDestination::Subnet { member_id, .. } => {
                     member_id
                 }
@@ -693,8 +705,27 @@ fn compile_acl(
             let targets: Vec<(Uuid, bool, Vec<String>)> = match destination {
                 AclDestination::All => members
                     .iter()
-                    .map(|member| (member.id, false, Vec::new()))
+                    .flat_map(|member| {
+                        [
+                            (member.id, false, Vec::new()),
+                            (member.id, true, Vec::new()),
+                        ]
+                    })
                     .collect(),
+                AclDestination::Address { cidrs } => {
+                    let mut cidrs = cidrs.clone();
+                    cidrs.sort();
+                    cidrs.dedup();
+                    members
+                        .iter()
+                        .flat_map(|member| {
+                            [
+                                (member.id, false, cidrs.clone()),
+                                (member.id, true, cidrs.clone()),
+                            ]
+                        })
+                        .collect()
+                }
                 AclDestination::Member { member_id } => {
                     vec![(*member_id, false, Vec::new())]
                 }
@@ -1251,6 +1282,68 @@ mod tests {
             .unwrap();
         assert!(forward.rules.is_empty());
         assert_eq!(forward.default_action, Action::Drop as i32);
+    }
+
+    #[test]
+    fn acl_addresses_compile_member_protocol_ports_and_rule_order_on_both_chains() {
+        let mut intent = intent();
+        let policy = intent.acl_policy.as_mut().unwrap();
+        let mut deny = policy.rules[0].clone();
+        deny.id = "deny-host".into();
+        deny.action = AclAction::Deny;
+        deny.destinations = vec![AclDestination::Address {
+            cidrs: vec!["10.90.0.9/32".into(), "fd00:90::9/128".into()],
+        }];
+        deny.protocols[0].stateful = false;
+        let mut allow = policy.rules[0].clone();
+        allow.destinations = vec![AclDestination::Address {
+            cidrs: vec!["10.90.0.0/24".into(), "fd00:90::/64".into()],
+        }];
+        allow.protocols[0].ports = vec!["443".into(), "8000-8010".into()];
+        policy.rules = vec![deny, allow];
+        for member in compile(&intent).unwrap().members {
+            for chain in member.network_config.acl.unwrap().acl_v1.unwrap().chains {
+                assert_eq!(chain.rules.len(), 2);
+                let deny = &chain.rules[0];
+                let allow = &chain.rules[1];
+                assert_eq!(deny.action(), Action::Drop);
+                assert_eq!(allow.action(), Action::Allow);
+                assert!(deny.priority > allow.priority);
+                assert_eq!(allow.protocol(), Protocol::Tcp);
+                assert_eq!(allow.ports, ["443", "8000-8010"]);
+                assert_eq!(allow.destination_ips, ["10.90.0.0/24", "fd00:90::/64"]);
+                assert_eq!(deny.destination_ips, ["10.90.0.9/32", "fd00:90::9/128"]);
+                assert_eq!(allow.source_groups, [member_group_name(Uuid::from_u128(2))]);
+                assert_eq!(chain.default_action(), Action::Drop);
+            }
+        }
+    }
+
+    #[test]
+    fn acl_all_destinations_cover_nodes_and_subnet_gateways() {
+        let mut intent = intent();
+        intent.acl_policy.as_mut().unwrap().rules[0].destinations = vec![AclDestination::All];
+        for member in compile(&intent).unwrap().members {
+            for chain in member.network_config.acl.unwrap().acl_v1.unwrap().chains {
+                assert_eq!(chain.rules.len(), 1);
+                assert!(chain.rules[0].destination_ips.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn acl_rejects_invalid_or_empty_address_targets() {
+        for cidrs in [
+            vec![],
+            vec!["10.0.0.0/33".into()],
+            vec!["fd00::/129".into()],
+            vec!["not-an-ip".into()],
+        ] {
+            let mut intent = intent();
+            intent.acl_policy.as_mut().unwrap().rules[0].destinations =
+                vec![AclDestination::Address { cidrs }];
+            assert!(compile(&intent).is_err());
+        }
     }
 
     #[test]

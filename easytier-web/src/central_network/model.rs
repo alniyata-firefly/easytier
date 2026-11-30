@@ -199,7 +199,7 @@ impl CentralNetworkIntent {
                     | AclDestination::Subnet { member_id, .. } => {
                         !removed_member_ids.contains(member_id)
                     }
-                    AclDestination::All => true,
+                    AclDestination::All | AclDestination::Address { .. } => true,
                 });
                 !rule.sources.is_empty() && !rule.destinations.is_empty()
             });
@@ -287,6 +287,7 @@ pub enum AclSource {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AclDestination {
     All,
+    Address { cidrs: Vec<String> },
     Member { member_id: Uuid },
     Subnet { member_id: Uuid, cidrs: Vec<String> },
 }

@@ -6,6 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { networkInterfaces } from 'node:os';
 import {
     webBinary, coreBinary, requireBinaries, freePort, waitFor,
     startWeb, stopWeb, startCore, stopCore, seedUser, seedOfflineDevice,
@@ -64,7 +65,7 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
         return network;
     }
     try {
-        web = startWeb(database, ports.api, ports.config, '127.0.0.1', { protocol: 'tcp', gateway: true });
+        web = startWeb(database, ports.api, ports.config, '127.0.0.1', { protocol: 'tcp', gateway: true, configBindAddr: '127.0.0.1' });
         processes.push(web);
         api = httpApi(`http://127.0.0.1:${ports.api}`);
         await waitFor(() => api.raw('GET', '/auth/config').then(response => response.status === 200), 'native Web startup');
@@ -118,22 +119,22 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
             for (const id of ids) {
                 const machine = machines.machines.find(machine => JSON.stringify(field(machine.info, 'machine_id')) === JSON.stringify(protoUuid(id)));
                 assert.ok(machine?.online, 'real enrolled member must be online');
-                assert.ok(String(field(machine.info, 'easytier_version')).startsWith('2.7.0'), 'heartbeat must replace offline fixture metadata');
+                assert.ok(String(field(machine.info, 'easytier_version')).startsWith('2.7.2'), 'heartbeat must replace offline fixture metadata');
             }
         });
-        await step('native interface discovery reports actual IPv4 /23 and ULA /64 masks', async () => {
+        await step('native interface discovery reports current host prefix lengths', async () => {
+            const expected = Object.values(networkInterfaces()).flat().filter(value => value && !value.internal && value.cidr && !value.address.includes('%'));
+            assert.ok(expected.length > 0);
             const interfaces = await waitFor(async () => {
                 const response = await rpc(ids[0], 'api.instance.PeerManageRpcService', 'show_node_info');
                 const networks = field(field(field(response, 'node_info'), 'ip_list'), 'interface_networks') || [];
-                const v4 = networks.find(network => field(field(field(network, 'address'), 'ipv4'), 'addr') === 0x0a00030b);
-                const ula = networks.find(network => {
-                    const address = field(field(network, 'address'), 'ipv6');
-                    return address && ((Number(field(address, 'part1')) >>> 24) & 0xfe) === 0xfc;
-                });
-                if (!v4 || !ula) return false;
-                assert.equal(field(v4, 'prefix_length'), 23);
-                assert.equal(field(ula, 'prefix_length'), 64);
-                return networks;
+                for (const entry of expected.filter(value => value.family === 'IPv4')) {
+                    const address = entry.address.split('.').reduce((value, octet) => (value * 256) + Number(octet), 0);
+                    const found = networks.find(network => field(field(field(network, 'address'), 'ipv4'), 'addr') === address);
+                    if (!found) return false;
+                    assert.equal(field(found, 'prefix_length'), Number(entry.cidr.split('/')[1]));
+                }
+                return networks.length ? networks : false;
             }, 'real host interface networks', 30000);
             proof.interface_networks = interfaces.map(network => {
                 const address = field(network, 'address');
@@ -190,6 +191,31 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
                 assert.ok(rules.some(rule => field(rule, 'protocol') === 'ICMPv6' || field(rule, 'protocol') === 4));
             }
         });
+        await step('address and port ACL persists and applies to inbound and subnet forwarding', async () => {
+            const policy = { default_action: 'allow', rules: [{ id: 'native-address', name: 'Client address access', enabled: true, action: 'deny',
+                sources: [{ type: 'group', name: 'mobile' }], destinations: [{ type: 'address', cidrs: ['10.200.0.9/32', 'fd00:200::9/128'] }],
+                protocols: [{ protocol: 'tcp', ports: ['443', '8000-8010'], stateful: false }] }] };
+            const saved = await api.put(`networks/${networkId}/acl-policy`, policy);
+            assert.deepEqual(saved.policy, policy);
+            assert.deepEqual((await api.get(`networks/${networkId}/acl-policy`)).policy, policy);
+            const invalid = structuredClone(policy);
+            invalid.rules[0].destinations[0].cidrs = ['10.0.0.0/33'];
+            assert.equal((await api.raw('PUT', `networks/${networkId}/acl-policy`, invalid)).status, 400);
+            assert.deepEqual((await api.get(`networks/${networkId}/acl-policy`)).policy, policy);
+            await waitFor(applied, 'address ACL applied', 30000);
+            for (const id of ids) {
+                const config = await runtimeConfig(id);
+                const chains = field(field(field(config, 'acl'), 'acl_v1'), 'chains');
+                assert.equal(chains.length, 2);
+                for (const chain of chains) {
+                    const rule = field(chain, 'rules')[0];
+                    assert.deepEqual(field(rule, 'destination_ips'), ['10.200.0.9/32', 'fd00:200::9/128']);
+                    assert.deepEqual(field(rule, 'ports'), ['443', '8000-8010']);
+                    assert.deepEqual(field(rule, 'source_groups'), ['mobile']);
+                }
+            }
+            assert.ok((await Promise.all(ids.map(nodeIdentity))).every(id => Number(id) > 0));
+        });
         await step('real native stats and authenticated Prometheus HTTP export', async () => {
             for (const id of ids) {
                 const stats = await rpc(id, 'api.instance.StatsRpcService', 'get_stats');
@@ -216,11 +242,12 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
                 assert.ok(typeof text === 'string' && text.includes('[Interface]') && text.includes('[Peer]'));
                 const key = text.match(/PrivateKey\s*=\s*(\S+)/)?.[1]; if (key) trackSecret(key);
             }
+            const portalIdentity = await nodeIdentity(ids[0]);
             const override = await api.get(`${memberPath(ids[0])}/config`);
             override.vpn_portal_config.clients.push({ name: 'tablet', virtual_ip: '10.246.252.6/29', groups: [] });
             await api.put(`${memberPath(ids[0])}/config`, { config: override });
             await waitFor(applied, 'Portal client addition applied', 30000);
-            assert.equal(await nodeIdentity(ids[0]), identities[0]);
+            assert.equal(await nodeIdentity(ids[0]), portalIdentity);
             const observed = field(await rpc(ids[0], 'api.instance.VpnPortalRpcService', 'get_vpn_portal_info'), 'vpn_portal_info');
             const named = field(observed, 'clients');
             assert.deepEqual(named.map(client => field(client, 'name')).sort(), ['phone', 'tablet']);

@@ -6,6 +6,7 @@ import { Alert, Button, Dialog, Empty, Field, Panel, Status, useNotice } from '.
 import { errorMessage, NetworkValidationError, splitList } from './NetworkSettingsForm';
 import { memberName } from './MemberEditor';
 import { v4 as uuidv4 } from 'uuid';
+import { normalizeAclAddress } from '../lib/acl-address';
 
 const blankRule = (): AclPolicyRule => ({ id: uuidv4(), name: '', enabled: true, action: 'allow', sources: [{ type: 'all' }], destinations: [{ type: 'all' }], protocols: [{ protocol: 'any', ports: [], stateful: false }] });
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -16,11 +17,11 @@ function SelectorEditor({ label, values, destination, members, onChange }: { lab
         {values.map((value, index) => <div className="selector-row" key={index}>
             <Field label={t('acl.selectorType', { label, index: index + 1 })}><select aria-label={t('acl.selectorType', { label, index: index + 1 })} value={value.type} onChange={event => {
                 const kind = event.target.value;
-                update(index, kind === 'all' ? { type: 'all' } : kind === 'group' ? { type: 'group', name: '' } : kind === 'subnet' ? { type: 'subnet', member_id: members[0]?.member_id ?? '', cidrs: [] } : { type: 'member', member_id: members[0]?.member_id ?? '' });
-            }}><option value="all">{t('acl.allMembers')}</option><option value="member" disabled={!members.length}>{t('acl.member')}</option>{destination ? <option value="subnet" disabled={!members.length}>{t('acl.subnet')}</option> : <option value="group">{t('acl.groupSelector')}</option>}</select></Field>
+                update(index, kind === 'address' ? { type: 'address', cidrs: [] } : kind === 'all' ? { type: 'all' } : kind === 'group' ? { type: 'group', name: '' } : kind === 'subnet' ? { type: 'subnet', member_id: members[0]?.member_id ?? '', cidrs: [] } : { type: 'member', member_id: members[0]?.member_id ?? '' });
+            }}><option value="all">{t('acl.allMembers')}</option><option value="member" disabled={!members.length}>{t('acl.member')}</option>{destination ? <><option value="address">{t('acl.address')}</option><option value="subnet" disabled={!members.length}>{t('acl.subnet')}</option></> : <option value="group">{t('acl.groupSelector')}</option>}</select></Field>
             {(value.type === 'member' || value.type === 'subnet') && <Field label={t('acl.selectorMember', { label, index: index + 1 })}><select aria-label={t('acl.selectorMember', { label, index: index + 1 })} value={value.member_id} onChange={event => update(index, { ...value, member_id: event.target.value })}><option value="" disabled>{t('acl.chooseMember')}</option>{members.map(member => <option key={member.member_id} value={member.member_id}>{memberName(member)}</option>)}</select></Field>}
             {value.type === 'group' && <Field label={t('acl.groupName')}><input aria-label={t('acl.selectorGroup', { label, index: index + 1 })} value={value.name} onChange={event => update(index, { ...value, name: event.target.value })} required /></Field>}
-            {value.type === 'subnet' && <Field label={t('acl.cidrs')}><input aria-label={t('acl.selectorCidrs', { label, index: index + 1 })} className="mono" value={value.cidrs.join(', ')} onChange={event => update(index, { ...value, cidrs: event.target.value.split(',').map(item => item.trim()) })} required /></Field>}
+            {(value.type === 'subnet' || value.type === 'address') && <Field label={t('acl.cidrs')}><input aria-label={t('acl.selectorCidrs', { label, index: index + 1 })} className="mono" value={value.cidrs.join(', ')} onChange={event => update(index, { ...value, cidrs: event.target.value.split(',').map(item => item.trim()) })} required /></Field>}
             <Button tone="ghost" aria-label={t('acl.removeSelector', { label, index: index + 1 })} icon="close" disabled={values.length === 1} onClick={() => onChange(values.filter((_, at) => at !== index))} />
         </div>)}
         <Button tone="ghost" icon="plus" onClick={() => onChange([...values, { type: 'all' }])}>{t('acl.addSelector', { label })}</Button>
@@ -47,15 +48,20 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
         for (const selector of [...editor.sources, ...editor.destinations]) {
             if ((selector.type === 'member' || selector.type === 'subnet') && !selector.member_id) { setEditorError(new NetworkValidationError('acl.validation.member')); return; }
             if (selector.type === 'group' && !selector.name.trim()) { setEditorError(new NetworkValidationError('acl.validation.group')); return; }
-            if (selector.type === 'subnet' && !selector.cidrs.some(value => value.trim())) { setEditorError(new NetworkValidationError('acl.validation.cidr')); return; }
+            if ((selector.type === 'subnet' || selector.type === 'address') && !selector.cidrs.some(value => value.trim())) { setEditorError(new NetworkValidationError('acl.validation.cidr')); return; }
         }
+        try {
+            for (const selector of editor.destinations) {
+                if (selector.type === 'address') selector.cidrs.filter(value => value.trim()).forEach(normalizeAclAddress);
+            }
+        } catch { setEditorError(new NetworkValidationError('acl.validation.address')); return; }
         for (const protocol of editor.protocols) {
             for (const port of splitList(protocol.ports.join(','))) {
                 const [start, end = start] = port.split('-').map(Number);
                 if (!/^\d+(?:-\d+)?$/.test(port) || !Number.isInteger(start) || start <= 0 || end < start || end > 65535) { setEditorError(new NetworkValidationError('acl.validation.port', { port })); return; }
             }
         }
-        const normalized: AclPolicyRule = { ...editor, name: editor.name.trim(), sources: editor.sources.map(selector => selector.type === 'group' ? { ...selector, name: selector.name.trim() } : selector), destinations: editor.destinations.map(selector => selector.type === 'subnet' ? { ...selector, cidrs: selector.cidrs.map(value => value.trim()).filter(Boolean) } : selector), protocols: editor.protocols.map(protocol => ({ ...protocol, ports: splitList(protocol.ports.join(',')) })) };
+        const normalized: AclPolicyRule = { ...editor, name: editor.name.trim(), sources: editor.sources.map(selector => selector.type === 'group' ? { ...selector, name: selector.name.trim() } : selector), destinations: editor.destinations.map(selector => selector.type === 'address' ? { ...selector, cidrs: [...new Set(selector.cidrs.filter(value => value.trim()).map(normalizeAclAddress))] } : selector.type === 'subnet' ? { ...selector, cidrs: selector.cidrs.map(value => value.trim()).filter(Boolean) } : selector), protocols: editor.protocols.map(protocol => ({ ...protocol, ports: splitList(protocol.ports.join(',')) })) };
         mutate({ ...policy, rules: editingId ? policy.rules.map(rule => rule.id === editingId ? normalized : rule) : [...policy.rules, normalized] }); setEditor(null);
     };
     const save = async () => {
@@ -64,7 +70,7 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
         catch (failure) { setError(failure); }
         finally { setBusy(false); }
     };
-    const selectorLabel = (selector: AclSelector) => selector.type === 'all' ? t('acl.allMembers') : selector.type === 'group' ? t('acl.groupLabel', { name: selector.name }) : `${members.find(member => member.member_id === selector.member_id) ? memberName(members.find(member => member.member_id === selector.member_id)!) : selector.member_id.slice(0, 8)}${selector.type === 'subnet' ? ` · ${selector.cidrs.join(', ')}` : ''}`;
+    const selectorLabel = (selector: AclSelector) => selector.type === 'address' ? selector.cidrs.join(', ') : selector.type === 'all' ? t('acl.allMembers') : selector.type === 'group' ? t('acl.groupLabel', { name: selector.name }) : `${members.find(member => member.member_id === selector.member_id) ? memberName(members.find(member => member.member_id === selector.member_id)!) : selector.member_id.slice(0, 8)}${selector.type === 'subnet' ? ` · ${selector.cidrs.join(', ')}` : ''}`;
     const updateProtocol = (index: number, update: Partial<AclProtocolTarget>) => setEditor(previous => previous ? { ...previous, protocols: previous.protocols.map((item, at) => at === index ? { ...item, ...update } : item) } : previous);
     return <>
         <Panel title={t('acl.title')} action={<div className="actions"><Button tone="ghost" onClick={() => dirty ? setDiscard(true) : resource.refresh()} busy={resource.loading}>{t('actions.reload')}</Button><Button busy={busy} disabled={!dirty || !resource.data} onClick={save}>{t('acl.save')}</Button></div>}>
