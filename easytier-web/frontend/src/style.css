@@ -390,7 +390,6 @@ progress::-moz-progress-bar { background: #73a8eb; border-radius: 2px; }
 .connection-log-table { max-height: 460px; overflow: auto; }
 
 .logs-page .tabs { margin-bottom: 0; }
-.log-help,.log-meta { color: var(--muted); font-size: 13px; line-height: 1.7; margin: 0 0 14px; max-width: none; }
 .log-meta { font-size: 12px; }
 .server-log-panel > .alert { margin-bottom: 16px; }
 .server-log-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
@@ -398,7 +397,6 @@ progress::-moz-progress-bar { background: #73a8eb; border-radius: 2px; }
 .server-log-filters .field:first-child { flex: 0 1 180px; }
 .server-log-filters .button { margin-bottom: 1px; }
 .server-log-actions { flex-wrap: wrap; }
-.log-live-state { font-size: 12px; color: var(--muted); margin-left: auto; }
 .server-log-table { max-height: 620px; overflow: auto; }
 .server-log-table table { table-layout: fixed; width: 100%; min-width: 680px; }
 .server-log-table th:first-child { width: 175px; }
@@ -415,7 +413,6 @@ progress::-moz-progress-bar { background: #73a8eb; border-radius: 2px; }
 .server-log-pagination { margin-top: 18px; }
 @media (max-width: 760px) {
   .server-log-filters .field,.server-log-filters .field:first-child { flex: 1 1 100%; }
-  .server-log-actions .log-live-state { flex: 1 1 100%; margin-left: 0; }
   .logs-page .tabs { flex-wrap: wrap; }
 }
 
@@ -445,7 +442,6 @@ progress::-moz-progress-bar { background: #73a8eb; border-radius: 2px; }
 .form-stack { gap: 20px; }
 .dialog > .panel-heading { margin-bottom: 20px; }
 .detail-list { gap: 14px 20px; }
-.server-log-filters { padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--border); }
 .server-log-actions { justify-content: flex-start; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .log-message { overflow-wrap: anywhere; }
 .logs-page .data-table td { vertical-align: top; }
@@ -456,5 +452,4 @@ progress::-moz-progress-bar { background: #73a8eb; border-radius: 2px; }
 .member-row .entity-name strong { font-weight: 500; }
 .member-row .entity-facts { margin-left: auto; }
 .member-row .row-actions { margin-left: 20px; }
-.server-log-panel .log-help,.server-log-panel .log-meta { font-size: 12px; margin-bottom: 10px; }
 @media (max-width: 760px) { .list-header-actions input[type=search] { width: 100%; flex: 1 0 100%; } .member-row .entity-facts { margin-left: 0; } .member-row .row-actions { margin-left: 0; } }

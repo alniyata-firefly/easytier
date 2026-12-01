@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import ApiClient, { type MetricSnapshot } from '../lib/api';
 import { useResource } from '../lib/hooks';
 import { ObservabilityDisplay, RuntimeDisplay } from '../lib/shared';
-import { formatDate } from '../lib/i18n';
 import { Alert, Button, Empty } from './ui';
 import { HostResources } from './HostResources';
 import { MetricChart } from './MetricChart';
@@ -47,7 +46,7 @@ export function NodeMetrics({ api, machineId, instanceId, online = true, nodeNam
     const currentLive = resource.data ? live : [];
     const liveSeries = [{ name: t('metricNames.traffic_rx_rate'), values: currentLive.map(sample => [sample.time, sample.rx] as ObservabilityDisplay.HistoryPoint) }, { name: t('metricNames.traffic_tx_rate'), values: currentLive.map(sample => [sample.time, sample.tx] as ObservabilityDisplay.HistoryPoint) }];
     return <div className="node-metrics stack" aria-label={nodeName ? t('node.namedMetrics', { name: nodeName }) : t('node.title')}>
-        <div className="resource-subheading"><h3>{t('node.live')}</h3><div className="actions"><small className="muted">{resource.updatedAt ? formatDate(resource.updatedAt, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : t('node.waiting')}</small><Button tone="ghost" icon="refresh" busy={resource.loading} onClick={resource.refresh}>{t('common:refresh')}</Button><Button tone="ghost" icon="download" busy={downloading} onClick={downloadMetrics}>{t('node.export')}</Button></div></div>
+        <div className="resource-subheading"><h3>{t('node.live')}</h3><div className="actions"><Button tone="ghost" icon="refresh" busy={resource.loading} onClick={resource.refresh}>{t('common:refresh')}</Button><Button tone="ghost" icon="download" busy={downloading} onClick={downloadMetrics}>{t('node.export')}</Button></div></div>
         {resource.error && <Alert tone="warning">{t('node.readFailed', { error: resource.error })}<Button tone="ghost" onClick={resource.refresh}>{t('common:retry')}</Button></Alert>}
         {downloadError && <Alert tone="error">{t(downloadError)}</Alert>}
         <dl className="traffic-values"><div><dt>{t('node.received')}</dt><dd>{metricFormat.quantity(sum(metrics, 'traffic_bytes_rx'), true)}</dd></div><div><dt>{t('node.sent')}</dt><dd>{metricFormat.quantity(sum(metrics, 'traffic_bytes_tx'), true)}</dd></div><div><dt>{t('node.receiveRate')}</dt><dd>{metricFormat.history(resource.error ? undefined : currentLive.at(-1)?.rx, 'bytes_per_second')}</dd></div><div><dt>{t('node.sendRate')}</dt><dd>{metricFormat.history(resource.error ? undefined : currentLive.at(-1)?.tx, 'bytes_per_second')}</dd></div></dl>

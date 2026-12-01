@@ -73,7 +73,7 @@ test('Logs navigation provides usable runtime logs with filters, live controls, 
         assert.equal(await page.evaluate(() => window.__INJECTED__), undefined);
         await rows().first().getByText('查看字段', { exact: true }).click();
         assert.ok((await rows().first().textContent()).includes('error_code'));
-        assert.ok((await page.locator('.log-meta').textContent()).includes('重启后清空'));
+        assert.equal(await page.locator('.log-help, .log-meta, .log-live-state').count(), 0);
         if (proofDirectory) await page.screenshot({ path: join(proofDirectory, 'server-logs-desktop.png'), fullPage: true });
     });
     await step('Auto-refresh polls latest, pauses on request and manual refresh remains available', async () => {

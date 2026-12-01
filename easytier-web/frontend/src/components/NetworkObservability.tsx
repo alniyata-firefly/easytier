@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import ApiClient, { type CentralNetworkMember, type NetworkDeployment, type NodePeerConn, type NodeRouteInfo, type NodePeerInfo } from '../lib/api';
 import { errorDescriptor, useResource, type ErrorDescriptor } from '../lib/hooks';
 import { RuntimeDisplay, Utils } from '../lib/shared';
-import { formatDate } from '../lib/i18n';
 import { Alert, Button, Empty, Field, Panel, Status } from './ui';
 import { ManagementStatus } from './ManagementStatus';
 import { NodeMetrics } from './NodeMetrics';
@@ -32,7 +31,7 @@ export function NetworkObservability({ api, networkId, members, gateway, managem
     const observationErrors = (item: LocalObservation) => item.errors.map(failure => t('network.requestFailed', { part: t(`network.parts.${failure.part}`), error: t(failure.error.key, { ...failure.error.values, ns: failure.error.ns }) })).join(t('errorSeparator'));
     return <div className="network-observability stack">
         {resource.error && <Alert tone="warning">{t('network.readFailed', { error: resource.error })}<Button tone="ghost" onClick={resource.refresh}>{t('common:retry')}</Button></Alert>}
-        {selected ? <Panel title={t('network.nodeObservation', { name: name(selected) })} className="node-observation-panel" action={<div className="actions">{available && <small className="muted">{resource.updatedAt ? t('network.updated', { time: formatDate(resource.updatedAt, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) }) : t('network.loading')}</small>}<Button icon="refresh" tone="ghost" busy={resource.loading} onClick={resource.refresh}>{t('common:refresh')}</Button></div>}>
+        {selected ? <Panel title={t('network.nodeObservation', { name: name(selected) })} className="node-observation-panel" action={<div className="actions"><Button icon="refresh" tone="ghost" busy={resource.loading} onClick={resource.refresh}>{t('common:refresh')}</Button></div>}>
             <div className="node-observation-toolbar"><Field label={t('network.selectNode')}><select aria-label={t('network.selectNode')} value={selected.device_id} onChange={event => setSelection(event.target.value)}>{members.map(member => <option key={member.device_id} value={member.device_id}>{name(member)}{member.online || managementUnknown ? '' : t('network.offlineSuffix')}</option>)}</select></Field><ManagementStatus online={selected.online} unknown={managementUnknown} /><Status state={managementUnknown ? 'unknown' : selected.running === true ? 'running' : selected.running === false ? 'stopped' : 'unknown'} /></div>
             {selected.running === false && selected.online ? <Empty title={t('network.stopped')} /> : <>
                 <NodeMetrics key={`${networkId}:${selected.device_id}`} api={api} machineId={selected.device_id} instanceId={networkId} online={selected.online} nodeName={name(selected)} />

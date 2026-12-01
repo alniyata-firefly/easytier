@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type ApiClient from '../lib/api';
 import type { ConsoleInfo, ServerLogLevel, ServerLogQuery } from '../lib/api';
 import { useResource } from '../lib/hooks';
-import { currentLocale, formatDate } from '../lib/i18n';
+import { formatDate } from '../lib/i18n';
 import { navigate } from '../lib/router';
 import { Utils } from '../lib/shared';
 import { serializeServerLogs } from '../lib/server-logs';
@@ -16,7 +16,6 @@ function DeviceConnectionLogs({ api }: { api: ApiClient }) {
     const { t } = useTranslation('logs');
     const devices = useResource(() => api.list_machines().then(rows => rows.map(Utils.buildDeviceInfo)), 'log-devices');
     return <Panel title={t('connections')}>
-        <p className="log-help">{t('connectionScope')}</p>
         {devices.error && <Alert tone="warning">{t('deviceNamesUnavailable')}</Alert>}
         <ConnectionLogs api={api} embedded devices={(devices.data ?? []).map(device => ({ id: device.machine_id, name: device.alias || device.hostname || device.machine_id }))}/>
     </Panel>;
@@ -59,8 +58,6 @@ function RuntimeLogs({ api }: { api: ApiClient }) {
     };
     const rows = changedInstance ? undefined : data?.entries;
     return <Panel title={t('server')} className="server-log-panel">
-        <p className="log-help">{t('scope')}</p>
-        {data && <p className="log-meta">{t('retention', { started: logDate(data.started_at), capacity: data.capacity.toLocaleString(currentLocale()), dropped: data.dropped_entries.toLocaleString(currentLocale()) })}</p>}
         {restarted && <Alert tone="info">{t('restarted')}</Alert>}
         <form className="server-log-filters" onSubmit={apply}>
             <Field label={t('level')}><select value={level} onChange={event => setLevel(event.target.value as ServerLogLevel)}>
@@ -75,7 +72,6 @@ function RuntimeLogs({ api }: { api: ApiClient }) {
             <Button icon={live ? 'pause' : 'play'} tone="ghost" aria-pressed={live} onClick={() => setLive(value => !value)}>{t(live ? 'pause' : 'resume')}</Button>
             <Button tone="ghost" disabled={cursor === undefined || resource.loading} onClick={() => setCursors([undefined])}>{t('latest')}</Button>
             <Button icon="download" tone="ghost" disabled={!rows?.length || resource.loading || !!resource.error} onClick={download}>{t('export')}</Button>
-            <span className="log-live-state" role="status">{t(cursor !== undefined ? 'historical' : live ? 'live' : 'paused')}</span>
         </div>
         {resource.error && <Alert tone="error">{resource.error} {t('loadFailed')}</Alert>}
         {!rows ? resource.loading ? <p role="status">{t('loading')}</p> : null : rows.length ? <div className="table-wrap server-log-table"><table className="data-table">
