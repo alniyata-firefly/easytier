@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 const frontend=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const require=createRequire(import.meta.url);const esbuild=createRequire(require.resolve('vite'))('esbuild');
-test('resource stream tolerates clock skew, expires real stale samples, reconnects and stops after revocation', {timeout:60000}, async context=>{
+test('resource stream tolerates clock skew, retains readings during stalls, reconnects and stops after revocation', {timeout:60000}, async context=>{
  const dir=await mkdtemp(join(tmpdir(),'et-resource-stream-'));context.after(()=>rm(dir,{recursive:true,force:true}));
  await esbuild.build({stdin:{contents:`import React from'react';import{createRoot}from'react-dom/client';import{ServerResources}from'./src/components/HostResources';import ApiClient from'./src/lib/api';import{i18nReady}from'./src/lib/i18n';i18nReady.then(()=>createRoot(document.getElementById('root')).render(<ServerResources api={new ApiClient('')}/>));`,resolveDir:frontend,loader:'tsx'},outfile:join(dir,'app.js'),bundle:true,platform:'browser',format:'esm',jsx:'automatic',loader:{'.svg':'dataurl'},logLevel:'silent'});
  const bundle=await readFile(join(dir,'app.js'));let reads=0,connections=0,revoked=false;const clients=new Set();
@@ -35,10 +35,16 @@ test('resource stream tolerates clock skew, expires real stale samples, reconnec
  const send=value=>{for(const client of clients)client.write('event: resources\ndata: '+JSON.stringify(value)+'\n\n');};
  send(sample(78));await page.getByTestId('host-cpu').getByText('78.0%',{exact:true}).waitFor();
  const stale=sample(79);stale.host_resources.sampled_at_unix_ms=String(Date.now()-16000);
- send(stale);await page.getByTestId('host-cpu').getByText('—',{exact:true}).waitFor();
+ send(stale);await page.getByTestId('host-cpu').getByText('79.0%',{exact:true}).waitFor();
+ assert.equal(await page.getByTestId('host-resources').getAttribute('data-stale'),'true');
+ assert.equal(await page.locator('.server-resources .alert.warning').count(),1);
  send(sample(80));await page.getByTestId('host-cpu').getByText('80.0%',{exact:true}).waitFor();
- await page.waitForTimeout(16200);await page.getByTestId('host-cpu').getByText('—',{exact:true}).waitFor();
+ await page.waitForTimeout(16200);assert.match(await page.getByTestId('host-cpu').textContent(),/80\.0%/);
+ assert.equal(await page.getByTestId('host-resources').getAttribute('data-stale'),'true');
+ await page.getByTestId('host-cpu').getByText('77.0%',{exact:true}).waitFor({timeout:10000});
+ assert.equal(reads,1,'watchdog reconnects SSE without additional resource GETs');assert.equal(connections,3,'silent stream is replaced once');
+ assert.equal(await page.getByTestId('host-resources').getAttribute('data-stale'),null);
+ assert.equal(await page.locator('.server-resources .alert.warning').count(),0);
  send(sample(81));await page.getByTestId('host-cpu').getByText('81.0%',{exact:true}).waitFor();
- assert.equal(reads,1);assert.equal(connections,2);
- revoked=true;for(const client of clients)client.write('event: authorization_lost\ndata: {}\n\n');await page.locator('.server-resources').waitFor({state:'detached'});await page.waitForTimeout(1000);assert.equal(connections,2);assert.deepEqual(errors,[]);
+ revoked=true;for(const client of clients)client.write('event: authorization_lost\ndata: {}\n\n');await page.locator('.server-resources').waitFor({state:'detached'});await page.waitForTimeout(1000);assert.equal(connections,3);assert.deepEqual(errors,[]);
 });

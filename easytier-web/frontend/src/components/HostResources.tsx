@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import ApiClient from '../lib/api';
-import { errorMessage } from '../lib/hooks';
+import { errorDescriptor, type ErrorDescriptor } from '../lib/hooks';
 import type { ServerResourcesSnapshot } from '../lib/api';
 import { ObservabilityDisplay } from '../lib/shared';
 import { useMetricFormat } from './MetricFormat';
@@ -19,20 +19,20 @@ function useSampleClock(serverClock?: ServerClock) {
         ? serverClock.unixMs + Math.max(0, Math.max(elapsed, performance.now()) - serverClock.receivedAt)
         : Date.now();
 }
-export function HostResources({ resources, supported, loading = false, error, processLabel, serverClock }: {
-    resources?: ObservabilityDisplay.HostResources; supported?: boolean; loading?: boolean; error?: string; processLabel?: string; serverClock?: ServerClock;
+export function HostResources({ resources, supported, loading = false, error, processLabel, serverClock, retainLastSample = false }: {
+    resources?: ObservabilityDisplay.HostResources; supported?: boolean; loading?: boolean; error?: string; processLabel?: string; serverClock?: ServerClock; retainLastSample?: boolean;
 }) {
     const { t } = useTranslation('metrics'), metricFormat = useMetricFormat(), now = useSampleClock(serverClock);
     const memoryLabel = processLabel ?? t('resources.coreMemory');
     const stale = !!resources && ObservabilityDisplay.staleSample(resources.sampled_at_unix_ms, now, 15000);
     const disksStale = !!resources?.disks?.length && ObservabilityDisplay.staleSample(resources.disks_sampled_at_unix_ms, now, 90000);
-    const unknown = (component: string, expired = stale) => expired || resources?.collection_errors?.includes(component);
+    const unknown = (component: string, expired = stale) => (!retainLastSample && expired) || resources?.collection_errors?.includes(component);
     const cpu = unknown('cpu') ? undefined : ObservabilityDisplay.percentage(resources?.cpu_usage_percent);
     const memory = unknown('memory') ? undefined : ObservabilityDisplay.usedMemory(resources?.memory_total_bytes, resources?.memory_available_bytes);
     const rss = unknown('process_rss') ? undefined : resources?.process_rss_bytes;
     const labels: Record<string, string> = { cpu: t('resources.cpu'), memory: t('resources.memory'), process_rss: memoryLabel, disks: t('resources.disks') };
-    return <div className="host-resources" data-testid="host-resources" aria-busy={loading}>
-        {error && (!resources || stale) && <Alert tone="warning">{t('resources.readFailed', { error })}</Alert>}
+    return <div className="host-resources" data-testid="host-resources" data-stale={stale || disksStale || undefined} aria-busy={loading}>
+        {(error || (retainLastSample && (stale || disksStale))) && (!resources || stale || disksStale) && <Alert tone="warning">{error ? t('resources.readFailed', { error }) : t('resources.unavailable')}</Alert>}
         {!loading && !resources && !error && <Alert tone="info">{t(supported === false ? 'resources.unsupported' : supported === true ? 'resources.unavailable' : 'resources.unreported')}</Alert>}
         <dl className="resource-values">
             <div className="resource-value" data-testid="host-cpu"><dt>{t('resources.cpuUsage')}</dt><dd>{metricFormat.percent(cpu)}</dd><progress aria-label={t('resources.cpuUsage')} max={100} value={cpu ?? 0} aria-valuetext={cpu === undefined ? t('unknown') : metricFormat.percent(cpu)} /></div>
@@ -50,15 +50,17 @@ export function HostResources({ resources, supported, loading = false, error, pr
 
 export function ServerResources({ api }: { api: ApiClient }) {
     const { t } = useTranslation('metrics');
-    const [data, setData] = useState<ServerResourcesSnapshot & { clock?: ServerClock }>(), [error, setError] = useState<string>(), [loading, setLoading] = useState(true), [hidden, setHidden] = useState(false);
+    const [data, setData] = useState<ServerResourcesSnapshot & { clock?: ServerClock }>(), [error, setError] = useState<ErrorDescriptor>(), [loading, setLoading] = useState(true), [hidden, setHidden] = useState(false);
     const refreshRef = useRef<() => void>(() => {});
     useEffect(() => {
         let active = true, busy = false, forbidden = false;
         let stream: EventSource | undefined;
+        let lastEventAt = performance.now();
         setData(undefined); setError(undefined); setHidden(false); setLoading(true);
         const hide = () => { forbidden = true; if (active) { stream?.close(); setHidden(true); } };
         const accept = (snapshot: ServerResourcesSnapshot) => {
             if (!active) return;
+            lastEventAt = performance.now();
             const serverTime = ObservabilityDisplay.sampleTimestamp(snapshot.server_time_unix_ms);
             setData({ ...snapshot, clock: serverTime === undefined ? undefined : { unixMs: serverTime, receivedAt: performance.now() } });
             setError(undefined); setLoading(false);
@@ -70,20 +72,29 @@ export function ServerResources({ api }: { api: ApiClient }) {
             catch (failure) {
                 if (active) {
                     if ((failure as { response?: { status?: number } })?.response?.status === 403) hide();
-                    else setError(errorMessage(failure));
+                    else setError(errorDescriptor(failure));
                 }
             } finally { busy = false; if (active) setLoading(false); }
         };
         refreshRef.current = () => { void refresh(); };
-        void refresh().then(() => {
+        const networkError = () => { if (active) setError({ key: 'errors.network', ns: 'common' }); };
+        const connect = () => {
             if (!active || forbidden) return;
-            stream = api.subscribe_server_resources(accept, () => { if (active) setError(t('common:errors.network')); }, hide);
-        });
-        return () => { active = false; stream?.close(); refreshRef.current = () => {}; };
-    }, [api, t]);
+            stream?.close();
+            lastEventAt = performance.now();
+            stream = api.subscribe_server_resources(accept, networkError, hide);
+        };
+        void refresh().then(connect);
+        const watchdog = setInterval(() => {
+            if (active && !forbidden && stream && performance.now() - lastEventAt >= 20000) {
+                networkError(); connect();
+            }
+        }, 5000);
+        return () => { active = false; clearInterval(watchdog); stream?.close(); refreshRef.current = () => {}; };
+    }, [api]);
     if (hidden) return null;
     return <Panel title={t('resources.serverTitle')} className="server-resources" action={<Button tone="ghost" icon="refresh" busy={loading} onClick={() => refreshRef.current()}>{t('common:refresh')}</Button>}>
-        <HostResources resources={data?.host_resources} supported={data?.host_resources_supported} loading={loading} error={error} processLabel={t('resources.webMemory')} serverClock={data?.clock} />
+        <HostResources resources={data?.host_resources} supported={data?.host_resources_supported} loading={loading} error={error ? t(error.key, { ns: error.ns, ...error.values }) : undefined} processLabel={t('resources.webMemory')} serverClock={data?.clock} retainLastSample />
     </Panel>;
 }
 
