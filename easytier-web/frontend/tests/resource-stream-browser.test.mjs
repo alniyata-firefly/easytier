@@ -37,9 +37,10 @@ test('resource stream tolerates clock skew, retains readings during stalls, reco
  const stale=sample(79);stale.host_resources.sampled_at_unix_ms=String(Date.now()-16000);
  send(stale);await page.getByTestId('host-cpu').getByText('79.0%',{exact:true}).waitFor();
  assert.equal(await page.getByTestId('host-resources').getAttribute('data-stale'),'true');
- assert.equal(await page.locator('.server-resources .alert.warning').count(),1);
+ assert.equal(await page.locator('.server-resources .alert.warning').count(),0);
  send(sample(80));await page.getByTestId('host-cpu').getByText('80.0%',{exact:true}).waitFor();
  await page.waitForTimeout(16200);assert.match(await page.getByTestId('host-cpu').textContent(),/80\.0%/);
+ assert.equal(await page.locator('.server-resources .alert.warning').count(),0);
  assert.equal(await page.getByTestId('host-resources').getAttribute('data-stale'),'true');
  await page.getByTestId('host-cpu').getByText('77.0%',{exact:true}).waitFor({timeout:10000});
  assert.equal(reads,1,'watchdog reconnects SSE without additional resource GETs');assert.equal(connections,3,'silent stream is replaced once');

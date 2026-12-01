@@ -32,7 +32,7 @@ export function HostResources({ resources, supported, loading = false, error, pr
     const rss = unknown('process_rss') ? undefined : resources?.process_rss_bytes;
     const labels: Record<string, string> = { cpu: t('resources.cpu'), memory: t('resources.memory'), process_rss: memoryLabel, disks: t('resources.disks') };
     return <div className="host-resources" data-testid="host-resources" data-stale={stale || disksStale || undefined} aria-busy={loading}>
-        {(error || (retainLastSample && (stale || disksStale))) && (!resources || stale || disksStale) && <Alert tone="warning">{error ? t('resources.readFailed', { error }) : t('resources.unavailable')}</Alert>}
+        {!retainLastSample && error && (!resources || stale) && <Alert tone="warning">{t('resources.readFailed', { error })}</Alert>}
         {!loading && !resources && !error && <Alert tone="info">{t(supported === false ? 'resources.unsupported' : supported === true ? 'resources.unavailable' : 'resources.unreported')}</Alert>}
         <dl className="resource-values">
             <div className="resource-value" data-testid="host-cpu"><dt>{t('resources.cpuUsage')}</dt><dd>{metricFormat.percent(cpu)}</dd><progress aria-label={t('resources.cpuUsage')} max={100} value={cpu ?? 0} aria-valuetext={cpu === undefined ? t('unknown') : metricFormat.percent(cpu)} /></div>
