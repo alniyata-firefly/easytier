@@ -50,7 +50,7 @@ export function UplinkInterfaces({ value, onChange, load, busy = false, error }:
             onClick={() => setOpen(current => !current)} onKeyDown={event => {
                 if (event.key === 'ArrowDown') { event.preventDefault(); setOpen(true); }
             }}>
-            <span id={`${id}-selection`}>{value.length ? value.join(', ') : t('uplink.choose')}</span><Icon name="arrow" size={16}/>
+            <span id={`${id}-selection`}>{value.length ? value.join(', ') : t('uplink.choose')}</span><Icon name="chevronDown" size={14}/>
         </button>
         {open && <div id={`${id}-options`} role="dialog" aria-label={label} className="uplink-picker-popover">
             <div className="uplink-picker-toolbar">

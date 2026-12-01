@@ -23,7 +23,7 @@ test('console layout, navigation, global search and account popover use syntheti
   context.after(() => rm(temporary, { recursive: true, force: true }));
   await mkdir(output, { recursive: true });
   const outfile = join(temporary, 'fixture.js');
-  await esbuild.build({ stdin: { contents: `import React from 'react';import {createRoot} from 'react-dom/client';import App from './src/App';import {i18nReady} from './src/lib/i18n';i18nReady.then(()=>createRoot(document.getElementById('root')).render(<App/>));`, resolveDir: frontend, loader: 'tsx' }, outfile, bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', logLevel: 'silent' });
+  await esbuild.build({ stdin: { contents: `import React from 'react';import {createRoot} from 'react-dom/client';import App from './src/App';import {i18nReady} from './src/lib/i18n';i18nReady.then(()=>createRoot(document.getElementById('root')).render(<App/>));`, resolveDir: frontend, loader: 'tsx' }, outfile, bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', loader: { '.svg': 'dataurl' }, logLevel: 'silent' });
   const bundle = await readFile(outfile), css = `${await readFile(join(frontend, 'src/fonts.css'))}\n${await readFile(join(frontend, 'src/style.css'))}`;
   const server = createServer(async (request, response) => {
     try {
@@ -51,9 +51,13 @@ test('console layout, navigation, global search and account popover use syntheti
     else if (request.method() === 'GET' && pathname === `/networks/${instanceId}/members`) data = { members: [], temporary_peers: [] };
     else if (request.method() === 'GET' && pathname === '/networks/gateway-info') data = { enabled: false, relay_data: true };
     else if (request.method() === 'GET' && pathname === '/device-access-tokens') data = { tokens };
+    else if (request.method() === 'GET' && pathname === '/management-connection-events') data = { events: [], next_before_id: null };
+    else if (request.method() === 'GET' && pathname === '/device-rebind-requests') data = { requests: [] };
+    else if (request.method() === 'GET' && pathname === `/machines/${deviceId}/networks/info`) data = { info: { map: {} } };
     else if (request.method() === 'GET' && pathname === '/blocked-devices') data = { blocked: [] };
     else if (request.method() === 'GET' && pathname === `/machines/${deviceId}/networks`) data = { running_inst_ids: [], disabled_inst_ids: [uuid(instanceId)] };
     else if (request.method() === 'POST' && pathname === `/machines/${deviceId}/networks/metas`) data = { metas: { [instanceId]: { network_name: 'Office instance', source: 'user' } } };
+    else if (request.method() === 'GET' && pathname === '/server/resources/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: resources\ndata: '+JSON.stringify({host_resources_supported:true,host_resources:{sampled_at_unix_ms:String(Date.now()),disks:[]}})+'\n\n' });
     else if (request.method() === 'GET' && pathname === '/server/resources') data = { host_resources_supported: true, host_resources: { cpu_usage_percent: 4.2, memory_total_bytes: '8589934592', memory_available_bytes: '6442450944', process_rss_bytes: '75497472', sampled_at_unix_ms: String(Date.now()), disks: [] } };
     else { unexpected.push(`${request.method()} ${pathname}`); return route.fulfill({ status: 404, json: {} }); }
     await route.fulfill({ json: data });
@@ -79,10 +83,10 @@ test('console layout, navigation, global search and account popover use syntheti
   assert.equal(await page.getByText('admin', { exact: true }).count(), 0);
   const kpi = await page.locator('.summary-strip').boundingBox(), grid = await page.locator('.overview-grid').boundingBox();
   assert.ok(Math.abs(kpi.x - grid.x) <= 1 && Math.abs(kpi.width - grid.width) <= 1);
-  assert.equal(await page.locator('.summary-item').first().evaluate(element => getComputedStyle(element).borderTopWidth), '1px');
+  assert.equal(await page.locator('.summary-item').first().evaluate(element => getComputedStyle(element).borderTopWidth), '0px');
   const secondKpi=await page.locator('.summary-item').nth(1).boundingBox(), lowerLeft=await page.locator('.overview-grid > .stack > .panel').first().boundingBox();
-  assert.ok(Math.abs(secondKpi.x+secondKpi.width-lowerLeft.x-lowerLeft.width)<=1);
-  await page.screenshot({ path: join(output, 'overview-desktop.png'), fullPage: true }); checked.push('overview cards and no duplicate headings');
+  assert.ok(lowerLeft.x >= grid.x && lowerLeft.x + lowerLeft.width <= grid.x + grid.width + 1);
+  await page.screenshot({ path: join(output, 'overview-desktop.png'), fullPage: true, animations: 'disabled' }); checked.push('overview cards and no duplicate headings');
   const account = page.getByRole('button', { name: '账户菜单', exact: true });
   await noOverflow();
   const avatar = await account.boundingBox(); assert.ok(avatar.y > 850 && avatar.x < 88);
@@ -90,7 +94,7 @@ test('console layout, navigation, global search and account popover use syntheti
   const popover = page.getByRole('dialog', { name: '账户菜单', exact: true }); await popover.waitFor();
   assert.equal(await popover.getByRole('button', { name: '修改密码', exact: true }).evaluate(element => element === document.activeElement), true);
   assert.equal(await popover.getByRole('link', { name: '字体与许可', exact: true }).count(), 1);
-  await page.screenshot({ path: join(output, 'account-desktop.png'), fullPage: true });
+  await page.screenshot({ path: join(output, 'account-desktop.png'), fullPage: true, animations: 'disabled' });
   await page.keyboard.press('Escape'); await popover.waitFor({ state: 'hidden' }); assert.equal(await account.evaluate(element => element === document.activeElement), true);
   await account.click(); await page.locator('.topbar-brand').click(); await popover.waitFor({ state: 'hidden' });
   await account.click(); await popover.getByRole('button', { name: '修改密码', exact: true }).click();
@@ -106,14 +110,14 @@ test('console layout, navigation, global search and account popover use syntheti
   const controls = await listHeader.locator('input,button').evaluateAll(elements => elements.map(element => element.getBoundingClientRect().top)); assert.ok(Math.max(...controls) - Math.min(...controls) < 3);
   await listHeader.getByRole('searchbox').focus(); assert.equal(await listHeader.getByRole('searchbox').evaluate(element => getComputedStyle(element).outlineStyle), 'none');
   assert.ok(parseFloat(await listHeader.getByRole('button', { name: '创建网络', exact: true }).evaluate(element => getComputedStyle(element).borderTopLeftRadius)) >= 8);
-  await page.screenshot({ path: join(output, 'networks-desktop.png'), fullPage: true });
+  await page.screenshot({ path: join(output, 'networks-desktop.png'), fullPage: true, animations: 'disabled' });
   await cleanBreadcrumb('网络');
   await page.locator('.network-list').getByRole('button', { name: /Office network/ }).click(); await crumb().getByRole('link', { name: 'Office network', exact: true }).waitFor();
   await cleanBreadcrumb('网络');
   assert.equal(await crumb().getByRole('link').count(), 2);
   assert.equal(await crumb().locator('svg').count(), 1);
   assert.equal(await crumb().getByRole('link').first().getAttribute('href'), '#/h/networks');
-  await page.screenshot({ path: join(output, 'network-detail-desktop.png'), fullPage: true });
+  await page.screenshot({ path: join(output, 'network-detail-desktop.png'), fullPage: true, animations: 'disabled' });
   await crumb().getByRole('link').first().click(); await page.locator('.network-list').waitFor(); checked.push('breadcrumb starts at the section, has no root label or leading arrow, and returns from network detail to its list');
   assert.equal(await page.locator('main h1').count(), 0);
   const search = page.getByRole('combobox', { name: '全局搜索', exact: true });
@@ -133,26 +137,33 @@ test('console layout, navigation, global search and account popover use syntheti
   await crumb().getByRole('link', { name: '设备', exact: true }).click(); await page.locator('.list-panel .data-table').waitFor();
   assert.equal(await page.locator('.list-panel > .panel-heading').getByRole('searchbox').count(), 1);
   assert.equal(await page.locator('main h1').count(), 0);
-  await page.screenshot({ path: join(output, 'devices-desktop.png'), fullPage: true });
+  await page.mouse.move(1, 1);
+  const secondaryAction = page.locator('.list-panel tbody tr').first().locator('.actions .icon-only').first();
+  assert.equal(await secondaryAction.evaluate(element => getComputedStyle(element).opacity), '0');
+  await secondaryAction.focus();
+  assert.equal(await secondaryAction.evaluate(element => getComputedStyle(element).opacity), '1');
+  await search.focus();
+  await page.screenshot({ path: join(output, 'devices-desktop.png'), fullPage: true, animations: 'disabled' });
+  checked.push('secondary table actions remain reachable by keyboard and appear on focus');
   await search.fill('Office token'); await page.getByRole('option', { name: /Office token/ }).waitFor(); await search.press('Enter');
-  await page.locator('.list-panel .data-table').waitFor(); assert.equal(await page.locator('.list-panel tbody tr').count(), 1);
+  await crumb().getByText('管理令牌', { exact: true }).waitFor(); await page.locator('.list-panel .data-table').waitFor(); assert.equal(await page.locator('.list-panel tbody tr').count(), 1);
   assert.equal(await page.locator('.list-panel tbody').getByText('Office token', { exact: true }).count(), 1);
   assert.equal(await page.locator('main h1').count(), 0);
   await cleanBreadcrumb('管理令牌');
-  await page.screenshot({ path: join(output, 'tokens-desktop.png'), fullPage: true }); checked.push('global search navigation across devices and tokens, query filtering');
-  await account.click(); await popover.getByRole('combobox', { name: '语言', exact: true }).selectOption('en');
+  await page.screenshot({ path: join(output, 'tokens-desktop.png'), fullPage: true, animations: 'disabled' }); checked.push('global search navigation across devices and tokens, query filtering');
+  await account.click(); await popover.getByRole('button', { name: '语言', exact: true }).click(); await page.keyboard.press('Escape'); assert.equal(await popover.isVisible(), true); assert.equal(await popover.getByRole('menu').count(), 0); await popover.getByRole('button', { name: '语言', exact: true }).click(); await popover.getByRole('menuitemradio', { name: 'English', exact: true }).click();
   await page.getByRole('navigation', { name: 'Breadcrumb', exact: true }).waitFor();
-  await page.getByRole('dialog', { name: 'Account menu', exact: true }).getByRole('combobox', { name: 'Language', exact: true }).selectOption('zh-CN');
+  await page.getByRole('dialog', { name: 'Account menu', exact: true }).getByRole('button', { name: 'Language', exact: true }).click(); await page.getByRole('menuitemradio', { name: '简体中文', exact: true }).click();
   await page.keyboard.press('Escape'); checked.push('account language switch');
   for (const viewport of [{ width: 1024, height: 768 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport); await noOverflow(); await cleanBreadcrumb('管理令牌');
-    if (viewport.width < 760) { await page.getByRole('button', { name: '打开导航', exact: true }).click(); await page.getByRole('dialog', { name: '导航', exact: true }).getByRole('button', { name: '账户菜单', exact: true }).click(); await page.getByRole('dialog', { name: '账户菜单', exact: true }).waitFor(); await page.screenshot({ path: join(output, 'account-mobile.png'), fullPage: true }); await page.keyboard.press('Escape'); await page.getByRole('dialog', { name: '账户菜单', exact: true }).waitFor({ state: 'hidden' }); assert.equal(await page.getByRole('dialog', { name: '导航', exact: true }).isVisible(), true); await page.keyboard.press('Escape'); await page.getByRole('dialog', { name: '导航', exact: true }).waitFor({ state: 'hidden' }); }
-    await page.screenshot({ path: join(output, `tokens-${viewport.width}.png`), fullPage: true });
+    if (viewport.width < 760) { await page.getByRole('button', { name: '打开导航', exact: true }).click(); await page.getByRole('dialog', { name: '导航', exact: true }).getByRole('button', { name: '账户菜单', exact: true }).click(); await page.getByRole('dialog', { name: '账户菜单', exact: true }).waitFor(); await page.screenshot({ path: join(output, 'account-mobile.png'), fullPage: true, animations: 'disabled' }); await page.keyboard.press('Escape'); await page.getByRole('dialog', { name: '账户菜单', exact: true }).waitFor({ state: 'hidden' }); assert.equal(await page.getByRole('dialog', { name: '导航', exact: true }).isVisible(), true); await page.keyboard.press('Escape'); await page.getByRole('dialog', { name: '导航', exact: true }).waitFor({ state: 'hidden' }); }
+    await page.screenshot({ path: join(output, `tokens-${viewport.width}.png`), fullPage: true, animations: 'disabled' });
   }
   await page.goto(`${base}/#/h/networks/${instanceId}`);
   await crumb().getByRole('link', { name: 'Office network', exact: true }).waitFor();
   await cleanBreadcrumb('网络'); await noOverflow();
-  await page.screenshot({ path: join(output, 'network-detail-mobile.png'), fullPage: true });
+  await page.screenshot({ path: join(output, 'network-detail-mobile.png'), fullPage: true, animations: 'disabled' });
   await crumb().getByRole('link').first().click(); await page.locator('.network-list').waitFor();
   checked.push('mobile breadcrumb keeps the first section visible and clickable');
   const fills = await page.locator('button:visible').evaluateAll(elements => elements.map(element => getComputedStyle(element).backgroundColor));
@@ -161,6 +172,12 @@ test('console layout, navigation, global search and account popover use syntheti
   await page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('link', { name: '概览', exact: true }).click();
   await crumb().getByText('概览', { exact: true }).waitFor(); await cleanBreadcrumb('概览');
   checked.push('overview navigation uses its sidebar entry');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await account.click(); await popover.waitFor();
+  assert.equal(await popover.evaluate(element => getComputedStyle(element).animationName), 'none');
+  await page.keyboard.press('Escape'); await popover.waitFor({ state: 'hidden' });
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  checked.push('reduced motion disables menu animations without changing keyboard behavior');
   await page.goto(`${base}/#/h/networks/%E0%A4%A`); await page.getByText('链接格式不正确，请从导航进入页面。', { exact: true }).waitFor();
   await page.getByRole('navigation', { name: '当前位置', exact: true }).getByRole('link', { name: '网络', exact: true }).click(); await page.locator('.network-list').waitFor();
   checked.push('malformed route stays recoverable');

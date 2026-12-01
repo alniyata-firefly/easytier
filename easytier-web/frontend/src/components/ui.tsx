@@ -3,8 +3,22 @@ import { useTranslation } from 'react-i18next';
 import { isLanguage } from '../lib/i18n';
 import brandMarkUrl from '../../../../assets/brand/easytier.svg?url';
 
-export function LanguageSwitch({className=''}: {className?:string}) {
+export function LanguageSwitch({className='', appearance='select'}: {className?:string; appearance?:'select'|'menu'}) {
   const {t,i18n}=useTranslation('common');
+  const [open,setOpen]=useState(false), root=useRef<HTMLDivElement>(null), trigger=useRef<HTMLButtonElement>(null), menuId=useId();
+  useEffect(()=>{
+    if(!open)return;
+    const outside=(event:PointerEvent)=>{if(!root.current?.contains(event.target as Node))setOpen(false);};
+    document.addEventListener('pointerdown',outside);
+    root.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    return()=>document.removeEventListener('pointerdown',outside);
+  },[open]);
+  if(appearance==='menu')return <div ref={root} className={`language-switcher language-menu ${className}`} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node))setOpen(false);}} onKeyDown={event=>{
+    if(event.key==='Escape'&&open){event.preventDefault();event.stopPropagation();setOpen(false);trigger.current?.focus();}
+    if(open&&['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
+      event.preventDefault();const items=Array.from(root.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')??[]);const at=items.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowDown'?1:-1)+items.length)%items.length;items[next]?.focus();
+    }
+  }}><button ref={trigger} type="button" className="language-trigger" aria-label={t('language.label')} aria-haspopup="menu" aria-expanded={open} aria-controls={open?menuId:undefined} onClick={()=>setOpen(value=>!value)} onKeyDown={event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();setOpen(true);}}}><span>{t(i18n.resolvedLanguage==='en'?'language.en':'language.zhCN')}</span><Icon name="chevronDown" size={14}/></button>{open&&<div className="language-options" id={menuId} role="menu" aria-label={t('language.label')}>{(['zh-CN','en'] as const).map(language=><button key={language} type="button" role="menuitemradio" tabIndex={-1} aria-checked={i18n.resolvedLanguage===language} onClick={()=>{void i18n.changeLanguage(language);setOpen(false);trigger.current?.focus();}}><span>{t(language==='en'?'language.en':'language.zhCN')}</span>{i18n.resolvedLanguage===language?<Icon name="check" size={14}/>:null}</button>)}</div>}</div>;
   return <label className={`language-switcher ${className}`}><span className="sr-only">{t('language.label')}</span><select aria-label={t('language.label')} value={i18n.resolvedLanguage==='en'?'en':'zh-CN'} onChange={event=>{if(isLanguage(event.target.value))void i18n.changeLanguage(event.target.value);}}><option value="zh-CN">{t('language.zhCN')}</option><option value="en">{t('language.en')}</option></select></label>;
 }
 
@@ -37,6 +51,7 @@ export function Icon({name, size = 20}: {name: string; size?: number}) {
     menu: <path d="M4 6h16M4 12h16M4 18h16"/>,
     logout: <><path d="M9 4H4v16h5m5-16 7 8-7 8m-6-8h13"/></>,
     shield: <><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/></>,
+    chevronDown: <path d="m6 9 6 6 6-6"/>,
     arrow: <path d="m9 5 7 7-7 7"/>,
     up: <path d="M12 20V4m-6 6 6-6 6 6"/>,
     down: <path d="M12 4v16m-6-6 6 6 6-6"/>,

@@ -34,7 +34,7 @@ const decodedPart=(value:string)=>{try{return decodeURIComponent(value);}catch{r
 type NavigationEntry = {id:string;path:string;label:string;icon:string};
 function PrimaryNavigation({active,entries,onNavigate,account}: {active:string;entries:NavigationEntry[];onNavigate?:()=>void;account:ReactNode}) {
   const {t}=useTranslation('app');
-  return <><nav className="navigation-items" aria-label={t('nav.primary')}>{entries.map(item=><a key={item.id} href={`#${item.path}`} className={`navigation-link ${active===item.id?'selected':''}`} aria-current={active===item.id?'page':undefined} onClick={onNavigate}><Icon name={item.icon} size={20}/><span>{item.label}</span></a>)}</nav><footer className="navigation-footer">{account}</footer></>;
+  return <><nav className="navigation-items" aria-label={t('nav.primary')}>{entries.map(item=><a key={item.id} href={`#${item.path}`} className={`navigation-link ${active===item.id?'selected':''}`} aria-current={active===item.id?'page':undefined} onClick={onNavigate}><span className="navigation-icon"><Icon name={item.icon} size={18}/></span><span>{item.label}</span></a>)}</nav><footer className="navigation-footer">{account}</footer></>;
 }
 function Console() {
   const {t}=useTranslation('app');

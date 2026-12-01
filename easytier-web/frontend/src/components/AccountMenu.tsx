@@ -20,7 +20,7 @@ export function AccountMenu({ initial, onPassword, onLogout, busy = false }: {
     <button ref={trigger} type="button" className="account-trigger button ghost" aria-label={t('account.title')} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(value => !value)}><span className="avatar" aria-hidden="true">{initial}</span></button>
     {open && <section className="account-popover" id={id} role="dialog" aria-label={t('account.title')}>
       <button ref={first} type="button" className="account-menu-item" onClick={() => { setOpen(false); onPassword(); }}><Icon name="settings" size={17}/><span>{t('password.title')}</span></button>
-      <div className="account-language"><span>{t('account.language')}</span><LanguageSwitch/></div>
+      <div className="account-language"><span>{t('account.language')}</span><LanguageSwitch appearance="menu"/></div>
       <a className="account-menu-item" href="/fonts/font-notices.html" target="_blank" rel="noreferrer" onClick={() => setOpen(false)}><Icon name="info" size={17}/><span>{t('fontNotices')}</span></a>
       <div className="account-menu-divider"/>
       <button type="button" className="account-menu-item" disabled={busy} onClick={() => { setOpen(false); onLogout(); }}><Icon name="logout" size={17}/><span>{t('auth.logout')}</span></button>
