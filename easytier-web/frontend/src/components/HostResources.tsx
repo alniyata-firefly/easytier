@@ -7,19 +7,22 @@ import { ObservabilityDisplay } from '../lib/shared';
 import { useMetricFormat } from './MetricFormat';
 import { Alert, Button, Panel } from './ui';
 
-function useSampleClock() {
-    const [now, setNow] = useState(Date.now);
+type ServerClock = { unixMs: number; receivedAt: number };
+function useSampleClock(serverClock?: ServerClock) {
+    const [elapsed, setElapsed] = useState(() => performance.now());
     useEffect(() => {
-        const update = () => { if (!document.hidden) setNow(Date.now()); };
+        const update = () => { if (!document.hidden) setElapsed(performance.now()); };
         const clock = setInterval(update, 1000); document.addEventListener('visibilitychange', update);
         return () => { clearInterval(clock); document.removeEventListener('visibilitychange', update); };
     }, []);
-    return now;
+    return serverClock
+        ? serverClock.unixMs + Math.max(0, Math.max(elapsed, performance.now()) - serverClock.receivedAt)
+        : Date.now();
 }
-export function HostResources({ resources, supported, loading = false, error, processLabel }: {
-    resources?: ObservabilityDisplay.HostResources; supported?: boolean; loading?: boolean; error?: string; processLabel?: string;
+export function HostResources({ resources, supported, loading = false, error, processLabel, serverClock }: {
+    resources?: ObservabilityDisplay.HostResources; supported?: boolean; loading?: boolean; error?: string; processLabel?: string; serverClock?: ServerClock;
 }) {
-    const { t } = useTranslation('metrics'), metricFormat = useMetricFormat(), now = useSampleClock();
+    const { t } = useTranslation('metrics'), metricFormat = useMetricFormat(), now = useSampleClock(serverClock);
     const memoryLabel = processLabel ?? t('resources.coreMemory');
     const stale = !!resources && ObservabilityDisplay.staleSample(resources.sampled_at_unix_ms, now, 15000);
     const disksStale = !!resources?.disks?.length && ObservabilityDisplay.staleSample(resources.disks_sampled_at_unix_ms, now, 90000);
@@ -47,14 +50,19 @@ export function HostResources({ resources, supported, loading = false, error, pr
 
 export function ServerResources({ api }: { api: ApiClient }) {
     const { t } = useTranslation('metrics');
-    const [data, setData] = useState<ServerResourcesSnapshot>(), [error, setError] = useState<string>(), [loading, setLoading] = useState(true), [hidden, setHidden] = useState(false);
+    const [data, setData] = useState<ServerResourcesSnapshot & { clock?: ServerClock }>(), [error, setError] = useState<string>(), [loading, setLoading] = useState(true), [hidden, setHidden] = useState(false);
     const refreshRef = useRef<() => void>(() => {});
     useEffect(() => {
         let active = true, busy = false, forbidden = false;
         let stream: EventSource | undefined;
         setData(undefined); setError(undefined); setHidden(false); setLoading(true);
         const hide = () => { forbidden = true; if (active) { stream?.close(); setHidden(true); } };
-        const accept = (snapshot: ServerResourcesSnapshot) => { if (active) { setData(snapshot); setError(undefined); setLoading(false); } };
+        const accept = (snapshot: ServerResourcesSnapshot) => {
+            if (!active) return;
+            const serverTime = ObservabilityDisplay.sampleTimestamp(snapshot.server_time_unix_ms);
+            setData({ ...snapshot, clock: serverTime === undefined ? undefined : { unixMs: serverTime, receivedAt: performance.now() } });
+            setError(undefined); setLoading(false);
+        };
         const refresh = async () => {
             if (!active || busy) return;
             busy = true; setLoading(true);
@@ -75,7 +83,7 @@ export function ServerResources({ api }: { api: ApiClient }) {
     }, [api, t]);
     if (hidden) return null;
     return <Panel title={t('resources.serverTitle')} className="server-resources" action={<Button tone="ghost" icon="refresh" busy={loading} onClick={() => refreshRef.current()}>{t('common:refresh')}</Button>}>
-        <HostResources resources={data?.host_resources} supported={data?.host_resources_supported} loading={loading} error={error} processLabel={t('resources.webMemory')} />
+        <HostResources resources={data?.host_resources} supported={data?.host_resources_supported} loading={loading} error={error} processLabel={t('resources.webMemory')} serverClock={data?.clock} />
     </Panel>;
 }
 

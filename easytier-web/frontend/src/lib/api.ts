@@ -236,7 +236,7 @@ export interface NodeAclRuleStat {
 
 export interface MetricSnapshot { name: string; value?: number | string; labels?: Record<string, string>; }
 export interface NodeStatsSnapshot { metrics: MetricSnapshot[]; host_resources?: ObservabilityDisplay.HostResources; host_resources_supported?: boolean; }
-export interface ServerResourcesSnapshot { host_resources_supported: boolean; host_resources?: ObservabilityDisplay.HostResources; }
+export interface ServerResourcesSnapshot { host_resources_supported: boolean; host_resources?: ObservabilityDisplay.HostResources; server_time_unix_ms?: number | string; }
 export interface ObservabilityCapabilities { history_available: boolean; collector_enabled: boolean; min_step_seconds: number; max_range_seconds: number; max_points_per_series: number; metrics: Array<{ id: string; unit: string }>; }
 export interface MetricHistory { available: boolean; metric: string; unit: string; start: number; end: number; step: number; series: ObservabilityDisplay.HistorySeries[]; }
 
@@ -729,6 +729,7 @@ export class ApiClient {
     private normalize_server_resources(response: ServerResourcesSnapshot): ServerResourcesSnapshot {
         if (typeof response.host_resources_supported !== 'boolean') throw new Error('Invalid server resources response');
         return { host_resources_supported: response.host_resources_supported,
+            server_time_unix_ms: ObservabilityDisplay.sampleTimestamp(response.server_time_unix_ms),
             host_resources: ObservabilityDisplay.normalizeHostResources(response.host_resources) };
     }
     public async get_server_resources(): Promise<ServerResourcesSnapshot> {

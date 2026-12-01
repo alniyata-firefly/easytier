@@ -1,6 +1,10 @@
 //! Resources of the Web process and its server, independent of managed Cores.
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Extension, Json, Router,
@@ -37,6 +41,25 @@ struct ServerResourcesResponse {
     host_resources_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_resources: Option<HostResources>,
+}
+
+#[derive(Serialize)]
+struct TimedServerResourcesResponse {
+    server_time_unix_ms: u64,
+    #[serde(flatten)]
+    snapshot: ServerResourcesResponse,
+}
+
+fn timed_response(snapshot: ServerResourcesResponse) -> TimedServerResourcesResponse {
+    TimedServerResourcesResponse {
+        server_time_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX),
+        snapshot,
+    }
 }
 
 pub(super) async fn is_admin(db: &Db, user_id: UserIdInDb) -> Result<bool, HttpHandleError> {
@@ -130,7 +153,7 @@ async fn resources(
     let value = cache.receiver.borrow().clone();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json((*value).clone()),
+        Json(timed_response((*value).clone())),
     ))
 }
 
@@ -196,7 +219,7 @@ async fn events(
             let snapshot = rx.borrow_and_update().clone();
             let event = Event::default()
                 .event("resources")
-                .json_data(&*snapshot)
+                .json_data(timed_response((*snapshot).clone()))
                 .ok()?;
             Some((
                 Ok::<_, Infallible>(event),
@@ -244,6 +267,21 @@ mod tests {
     async fn remove_admin_group(db: &Db, user_id: UserIdInDb) {
         assert_eq!(sqlx::query("DELETE FROM users_groups WHERE user_id=? AND group_id IN (SELECT id FROM groups WHERE name='admins')")
             .bind(user_id).execute(&db.inner()).await.unwrap().rows_affected(), 1);
+    }
+
+    #[test]
+    fn response_clock_does_not_refresh_cached_sample_time() {
+        let response = timed_response(ServerResourcesResponse {
+            host_resources_supported: true,
+            host_resources: Some(resource_message(HostResourcesSnapshot {
+                sampled_at_unix_ms: 1000,
+                ..Default::default()
+            })),
+        });
+        assert!(response.server_time_unix_ms > 1000);
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["host_resources"]["sampled_at_unix_ms"], "1000");
+        assert!(json["server_time_unix_ms"].as_u64().unwrap() > 1000);
     }
 
     #[tokio::test]
@@ -464,6 +502,7 @@ mod tests {
         );
         if host_resources::supported() {
             let resources = &body["host_resources"];
+            assert!(body["server_time_unix_ms"].as_u64().unwrap() > 0);
             let sampled_at = resources["sampled_at_unix_ms"]
                 .as_str()
                 .unwrap()
