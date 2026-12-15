@@ -650,6 +650,7 @@ async fn sync_running_sources_for_round(
         return RoundStatus::Ready(None);
     }
 
+    let operation_started_at = std::time::Instant::now();
     let ret = if round.present_inst_ids.is_empty() {
         Ok(Vec::new())
     } else {
@@ -708,6 +709,10 @@ async fn sync_running_sources_for_round(
             tracing::warn!(
                 user_id = ?round.user_id,
                 %e,
+                machine_id = ?round.machine_id,
+                instance_ids = ?round.present_inst_ids,
+                stage = "list_instance_metadata",
+                elapsed_ms = operation_started_at.elapsed().as_millis(),
                 "Failed to list running network instance metadata"
             );
             RoundStatus::Ready(None)
@@ -776,6 +781,17 @@ async fn cleanup_stale_web_source_instances(
                 },
             )
             .await;
+        if let Err(error) = &ret {
+            tracing::warn!(
+                user_id = ?round.user_id,
+                machine_id = ?round.machine_id,
+                instance_ids = ?should_delete_inst_ids,
+                stage = "cleanup_stale",
+                elapsed_ms = operation_started_at.elapsed().as_millis(),
+                error = %error,
+                "Managed network operation failed; retry pending"
+            );
+        }
         tracing::info!(
             user_id = ?round.user_id,
             machine_id = ?round.machine_id,
@@ -861,6 +877,17 @@ async fn cleanup_patch_deleted_instances(
             },
         )
         .await;
+    if let Err(error) = &ret {
+        tracing::warn!(
+            user_id = ?round.user_id,
+            machine_id = ?round.machine_id,
+            instance_ids = ?running_web_instance_ids,
+            stage = "delete_managed",
+            elapsed_ms = operation_started_at.elapsed().as_millis(),
+            error = %format!("{error:#}"),
+            "Managed network operation failed; retry pending"
+        );
+    }
     tracing::info!(
         user_id = ?round.user_id,
         machine_id = ?round.machine_id,
@@ -1167,6 +1194,18 @@ async fn reconcile_running_web_config(
         Ok::<bool, anyhow::Error>(true)
     }
     .await;
+    if let Err(error) = &ret {
+        tracing::warn!(
+            user_id = ?round.user_id,
+            machine_id = ?round.machine_id,
+            instance_ids = ?config.network_instance_id,
+            stage = "reconcile_running",
+            error_code = runtime_reconcile::reconcile_error_code(Some(error)),
+            elapsed_ms = operation_started_at.elapsed().as_millis(),
+            error = %format!("{error:#}"),
+            "Managed network operation failed; retry pending"
+        );
+    }
     tracing::info!(
         user_id = ?round.user_id,
         machine_id = ?round.machine_id,
@@ -1275,6 +1314,17 @@ async fn run_missing_network_config(
             },
         )
         .await;
+    if let Err(error) = &ret {
+        tracing::warn!(
+            user_id = ?round.user_id,
+            machine_id = ?round.machine_id,
+            instance_ids = ?config.network_instance_id,
+            stage = "start_instance",
+            elapsed_ms = operation_started_at.elapsed().as_millis(),
+            error = %format!("{error:#}"),
+            "Managed network operation failed; retry pending"
+        );
+    }
     tracing::info!(
         user_id = ?round.user_id,
         machine_id = ?round.machine_id,
