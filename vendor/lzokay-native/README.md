@@ -1,0 +1,1 @@
+Vendored lzokay-native 0.2.0 from crates.io (MIT). Only the library source and manifest are included. Match3::init and Match2::init reset their fixed-size tables in place. The dictionary belongs to one thread and each packet still starts a new independent stream.

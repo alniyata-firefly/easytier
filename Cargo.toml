@@ -14,7 +14,7 @@ members = [
     "easytier-contrib/easytier-ohrs", # it needs ohrs sdk
 ]
 default-members = ["easytier", "easytier-web"]
-exclude = []
+exclude = ["vendor/lzokay-native"]
 
 [workspace.package]
 edition = "2024"
@@ -104,6 +104,7 @@ x25519-dalek = "2.0.1"
 zerocopy = "0.7.35"
 
 [patch.crates-io]
+lzokay-native = { path = "vendor/lzokay-native" }
 # openidconnect-rs#244 requires the unreleased OAuth2 5.1 API (oauth2-rs#352).
 oauth2 = { git = "https://github.com/ramosbugs/oauth2-rs", rev = "89585f4a280afd7b285eaf1c9be0068874e03d22" }
 
