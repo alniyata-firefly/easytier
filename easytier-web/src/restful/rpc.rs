@@ -384,7 +384,8 @@ pub async fn handle_proxy_rpc(
     Json(mut req): Json<ProxyRpcRequest>,
 ) -> Result<Json<serde_json::Value>, HttpHandleError> {
     let user_id = auth_session
-        .user
+        .user()
+        .await
         .as_ref()
         .ok_or((StatusCode::UNAUTHORIZED, other_error("Unauthorized").into()))?
         .id();
@@ -475,7 +476,7 @@ async fn handle_prometheus_stats(
     State(client_mgr): AppState,
     Path((machine_id, instance_id)): Path<(uuid::Uuid, uuid::Uuid)>,
 ) -> Result<Response, HttpHandleError> {
-    let user_id = super::authed_user_id(&auth_session)?;
+    let user_id = super::authed_user_id(&auth_session).await?;
     let session = client_mgr
         .get_session_by_machine_id(user_id, &machine_id)
         .ok_or((

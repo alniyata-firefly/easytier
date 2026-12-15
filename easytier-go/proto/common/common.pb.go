@@ -7,6 +7,7 @@
 package common
 
 import (
+	_ "github.com/easytier/easytier/easytier-go/proto/easytier"
 	error1 "github.com/easytier/easytier/easytier-go/proto/error"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
@@ -28,6 +29,7 @@ const (
 	CompressionAlgoPb_Invalid CompressionAlgoPb = 0
 	CompressionAlgoPb_None    CompressionAlgoPb = 1
 	CompressionAlgoPb_Zstd    CompressionAlgoPb = 2
+	CompressionAlgoPb_Lzo     CompressionAlgoPb = 3
 )
 
 // Enum value maps for CompressionAlgoPb.
@@ -36,11 +38,13 @@ var (
 		0: "Invalid",
 		1: "None",
 		2: "Zstd",
+		3: "Lzo",
 	}
 	CompressionAlgoPb_value = map[string]int32{
 		"Invalid": 0,
 		"None":    1,
 		"Zstd":    2,
+		"Lzo":     3,
 	}
 )
 
@@ -188,7 +192,7 @@ func (SocketType) EnumDescriptor() ([]byte, []int) {
 	return file_common_proto_rawDescGZIP(), []int{2}
 }
 
-type FlagsInConfig struct {
+type Flags struct {
 	state                  protoimpl.MessageState `protogen:"open.v1"`
 	DefaultProtocol        string                 `protobuf:"bytes,1,opt,name=default_protocol,json=defaultProtocol,proto3" json:"default_protocol,omitempty"`
 	DevName                string                 `protobuf:"bytes,2,opt,name=dev_name,json=devName,proto3" json:"dev_name,omitempty"`
@@ -241,6 +245,8 @@ type FlagsInConfig struct {
 	// disable symmetric nat hole punching, treat symmetric as cone when enabled
 	DisableSymHolePunching bool `protobuf:"varint,30,opt,name=disable_sym_hole_punching,json=disableSymHolePunching,proto3" json:"disable_sym_hole_punching,omitempty"`
 	// tld dns zone for magic dns
+	//
+	// Deprecated: Marked as deprecated in common.proto.
 	TldDnsZone              string `protobuf:"bytes,31,opt,name=tld_dns_zone,json=tldDnsZone,proto3" json:"tld_dns_zone,omitempty"`
 	P2POnly                 bool   `protobuf:"varint,32,opt,name=p2p_only,json=p2pOnly,proto3" json:"p2p_only,omitempty"`
 	DisableTcpHolePunching  bool   `protobuf:"varint,34,opt,name=disable_tcp_hole_punching,json=disableTcpHolePunching,proto3" json:"disable_tcp_hole_punching,omitempty"`
@@ -258,25 +264,28 @@ type FlagsInConfig struct {
 	SocketMark *uint32 `protobuf:"varint,43,opt,name=socket_mark,json=socketMark,proto3,oneof" json:"socket_mark,omitempty"`
 	// Prefer direct credential peers that already relay to a destination over
 	// advertising another direct edge to the same destination.
-	PreferPeerRelay bool `protobuf:"varint,44,opt,name=prefer_peer_relay,json=preferPeerRelay,proto3" json:"prefer_peer_relay,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	PreferPeerRelay  bool `protobuf:"varint,44,opt,name=prefer_peer_relay,json=preferPeerRelay,proto3" json:"prefer_peer_relay,omitempty"`
+	EnableUdpFec     bool `protobuf:"varint,45,opt,name=enable_udp_fec,json=enableUdpFec,proto3" json:"enable_udp_fec,omitempty"`
+	EnableUdpFecKcp  bool `protobuf:"varint,46,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3" json:"enable_udp_fec_kcp,omitempty"`
+	EnableUdpFecQuic bool `protobuf:"varint,47,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3" json:"enable_udp_fec_quic,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
-func (x *FlagsInConfig) Reset() {
-	*x = FlagsInConfig{}
+func (x *Flags) Reset() {
+	*x = Flags{}
 	mi := &file_common_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *FlagsInConfig) String() string {
+func (x *Flags) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*FlagsInConfig) ProtoMessage() {}
+func (*Flags) ProtoMessage() {}
 
-func (x *FlagsInConfig) ProtoReflect() protoreflect.Message {
+func (x *Flags) ProtoReflect() protoreflect.Message {
 	mi := &file_common_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -288,180 +297,180 @@ func (x *FlagsInConfig) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use FlagsInConfig.ProtoReflect.Descriptor instead.
-func (*FlagsInConfig) Descriptor() ([]byte, []int) {
+// Deprecated: Use Flags.ProtoReflect.Descriptor instead.
+func (*Flags) Descriptor() ([]byte, []int) {
 	return file_common_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *FlagsInConfig) GetDefaultProtocol() string {
+func (x *Flags) GetDefaultProtocol() string {
 	if x != nil {
 		return x.DefaultProtocol
 	}
 	return ""
 }
 
-func (x *FlagsInConfig) GetDevName() string {
+func (x *Flags) GetDevName() string {
 	if x != nil {
 		return x.DevName
 	}
 	return ""
 }
 
-func (x *FlagsInConfig) GetEnableEncryption() bool {
+func (x *Flags) GetEnableEncryption() bool {
 	if x != nil {
 		return x.EnableEncryption
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableIpv6() bool {
+func (x *Flags) GetEnableIpv6() bool {
 	if x != nil {
 		return x.EnableIpv6
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetMtu() uint32 {
+func (x *Flags) GetMtu() uint32 {
 	if x != nil {
 		return x.Mtu
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetLatencyFirst() bool {
+func (x *Flags) GetLatencyFirst() bool {
 	if x != nil {
 		return x.LatencyFirst
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableExitNode() bool {
+func (x *Flags) GetEnableExitNode() bool {
 	if x != nil {
 		return x.EnableExitNode
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetNoTun() bool {
+func (x *Flags) GetNoTun() bool {
 	if x != nil {
 		return x.NoTun
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetUseSmoltcp() bool {
+func (x *Flags) GetUseSmoltcp() bool {
 	if x != nil {
 		return x.UseSmoltcp
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetRelayNetworkWhitelist() string {
+func (x *Flags) GetRelayNetworkWhitelist() string {
 	if x != nil {
 		return x.RelayNetworkWhitelist
 	}
 	return ""
 }
 
-func (x *FlagsInConfig) GetDisableP2P() bool {
+func (x *Flags) GetDisableP2P() bool {
 	if x != nil {
 		return x.DisableP2P
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetRelayAllPeerRpc() bool {
+func (x *Flags) GetRelayAllPeerRpc() bool {
 	if x != nil {
 		return x.RelayAllPeerRpc
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableUdpHolePunching() bool {
+func (x *Flags) GetDisableUdpHolePunching() bool {
 	if x != nil {
 		return x.DisableUdpHolePunching
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetMultiThread() bool {
+func (x *Flags) GetMultiThread() bool {
 	if x != nil {
 		return x.MultiThread
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDataCompressAlgo() CompressionAlgoPb {
+func (x *Flags) GetDataCompressAlgo() CompressionAlgoPb {
 	if x != nil {
 		return x.DataCompressAlgo
 	}
 	return CompressionAlgoPb_Invalid
 }
 
-func (x *FlagsInConfig) GetBindDevice() bool {
+func (x *Flags) GetBindDevice() bool {
 	if x != nil {
 		return x.BindDevice
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableKcpProxy() bool {
+func (x *Flags) GetEnableKcpProxy() bool {
 	if x != nil {
 		return x.EnableKcpProxy
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableKcpInput() bool {
+func (x *Flags) GetDisableKcpInput() bool {
 	if x != nil {
 		return x.DisableKcpInput
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableRelayKcp() bool {
+func (x *Flags) GetDisableRelayKcp() bool {
 	if x != nil {
 		return x.DisableRelayKcp
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetProxyForwardBySystem() bool {
+func (x *Flags) GetProxyForwardBySystem() bool {
 	if x != nil {
 		return x.ProxyForwardBySystem
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetAcceptDns() bool {
+func (x *Flags) GetAcceptDns() bool {
 	if x != nil {
 		return x.AcceptDns
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetPrivateMode() bool {
+func (x *Flags) GetPrivateMode() bool {
 	if x != nil {
 		return x.PrivateMode
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableQuicProxy() bool {
+func (x *Flags) GetEnableQuicProxy() bool {
 	if x != nil {
 		return x.EnableQuicProxy
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableQuicInput() bool {
+func (x *Flags) GetDisableQuicInput() bool {
 	if x != nil {
 		return x.DisableQuicInput
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableRelayQuic() bool {
+func (x *Flags) GetDisableRelayQuic() bool {
 	if x != nil {
 		return x.DisableRelayQuic
 	}
@@ -469,128 +478,150 @@ func (x *FlagsInConfig) GetDisableRelayQuic() bool {
 }
 
 // Deprecated: Marked as deprecated in common.proto.
-func (x *FlagsInConfig) GetQuicListenPort() uint32 {
+func (x *Flags) GetQuicListenPort() uint32 {
 	if x != nil {
 		return x.QuicListenPort
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetForeignRelayBpsLimit() uint64 {
+func (x *Flags) GetForeignRelayBpsLimit() uint64 {
 	if x != nil {
 		return x.ForeignRelayBpsLimit
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetMultiThreadCount() uint32 {
+func (x *Flags) GetMultiThreadCount() uint32 {
 	if x != nil {
 		return x.MultiThreadCount
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetEnableRelayForeignNetworkKcp() bool {
+func (x *Flags) GetEnableRelayForeignNetworkKcp() bool {
 	if x != nil {
 		return x.EnableRelayForeignNetworkKcp
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableRelayForeignNetworkQuic() bool {
+func (x *Flags) GetEnableRelayForeignNetworkQuic() bool {
 	if x != nil {
 		return x.EnableRelayForeignNetworkQuic
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEncryptionAlgorithm() string {
+func (x *Flags) GetEncryptionAlgorithm() string {
 	if x != nil {
 		return x.EncryptionAlgorithm
 	}
 	return ""
 }
 
-func (x *FlagsInConfig) GetDisableSymHolePunching() bool {
+func (x *Flags) GetDisableSymHolePunching() bool {
 	if x != nil {
 		return x.DisableSymHolePunching
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetTldDnsZone() string {
+// Deprecated: Marked as deprecated in common.proto.
+func (x *Flags) GetTldDnsZone() string {
 	if x != nil {
 		return x.TldDnsZone
 	}
 	return ""
 }
 
-func (x *FlagsInConfig) GetP2POnly() bool {
+func (x *Flags) GetP2POnly() bool {
 	if x != nil {
 		return x.P2POnly
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableTcpHolePunching() bool {
+func (x *Flags) GetDisableTcpHolePunching() bool {
 	if x != nil {
 		return x.DisableTcpHolePunching
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetLazyP2P() bool {
+func (x *Flags) GetLazyP2P() bool {
 	if x != nil {
 		return x.LazyP2P
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetNeedP2P() bool {
+func (x *Flags) GetNeedP2P() bool {
 	if x != nil {
 		return x.NeedP2P
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetInstanceRecvBpsLimit() uint64 {
+func (x *Flags) GetInstanceRecvBpsLimit() uint64 {
 	if x != nil {
 		return x.InstanceRecvBpsLimit
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetDisableUpnp() bool {
+func (x *Flags) GetDisableUpnp() bool {
 	if x != nil {
 		return x.DisableUpnp
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetDisableRelayData() bool {
+func (x *Flags) GetDisableRelayData() bool {
 	if x != nil {
 		return x.DisableRelayData
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetEnableUdpBroadcastRelay() bool {
+func (x *Flags) GetEnableUdpBroadcastRelay() bool {
 	if x != nil {
 		return x.EnableUdpBroadcastRelay
 	}
 	return false
 }
 
-func (x *FlagsInConfig) GetSocketMark() uint32 {
+func (x *Flags) GetSocketMark() uint32 {
 	if x != nil && x.SocketMark != nil {
 		return *x.SocketMark
 	}
 	return 0
 }
 
-func (x *FlagsInConfig) GetPreferPeerRelay() bool {
+func (x *Flags) GetPreferPeerRelay() bool {
 	if x != nil {
 		return x.PreferPeerRelay
+	}
+	return false
+}
+
+func (x *Flags) GetEnableUdpFec() bool {
+	if x != nil {
+		return x.EnableUdpFec
+	}
+	return false
+}
+
+func (x *Flags) GetEnableUdpFecKcp() bool {
+	if x != nil {
+		return x.EnableUdpFecKcp
+	}
+	return false
+}
+
+func (x *Flags) GetEnableUdpFecQuic() bool {
+	if x != nil {
+		return x.EnableUdpFecQuic
 	}
 	return false
 }
@@ -1982,6 +2013,9 @@ type PortForwardConfigPb struct {
 	BindAddr      *SocketAddr            `protobuf:"bytes,1,opt,name=bind_addr,json=bindAddr,proto3" json:"bind_addr,omitempty"`
 	DstAddr       *SocketAddr            `protobuf:"bytes,2,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
 	SocketType    SocketType             `protobuf:"varint,3,opt,name=socket_type,json=socketType,proto3,enum=common.SocketType" json:"socket_type,omitempty"`
+	Comment       *string                `protobuf:"bytes,4,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
+	BindScopeId   uint32                 `protobuf:"varint,5,opt,name=bind_scope_id,json=bindScopeId,proto3" json:"bind_scope_id,omitempty"`
+	DstScopeId    uint32                 `protobuf:"varint,6,opt,name=dst_scope_id,json=dstScopeId,proto3" json:"dst_scope_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2035,6 +2069,27 @@ func (x *PortForwardConfigPb) GetSocketType() SocketType {
 		return x.SocketType
 	}
 	return SocketType_TCP
+}
+
+func (x *PortForwardConfigPb) GetComment() string {
+	if x != nil && x.Comment != nil {
+		return *x.Comment
+	}
+	return ""
+}
+
+func (x *PortForwardConfigPb) GetBindScopeId() uint32 {
+	if x != nil {
+		return x.BindScopeId
+	}
+	return 0
+}
+
+func (x *PortForwardConfigPb) GetDstScopeId() uint32 {
+	if x != nil {
+		return x.DstScopeId
+	}
+	return 0
 }
 
 type ProxyDstInfo struct {
@@ -2143,63 +2198,165 @@ func (x *SecureModeConfig) GetLocalPublicKey() string {
 	return ""
 }
 
+// Collection wrappers preserve omitted versus explicitly empty input.
+// The items field number and wire type are part of the configuration contract.
+type RepeatedString struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Items         []string               `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RepeatedString) Reset() {
+	*x = RepeatedString{}
+	mi := &file_common_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepeatedString) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepeatedString) ProtoMessage() {}
+
+func (x *RepeatedString) ProtoReflect() protoreflect.Message {
+	mi := &file_common_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepeatedString.ProtoReflect.Descriptor instead.
+func (*RepeatedString) Descriptor() ([]byte, []int) {
+	return file_common_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *RepeatedString) GetItems() []string {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
 var File_common_proto protoreflect.FileDescriptor
 
 const file_common_proto_rawDesc = "" +
 	"\n" +
-	"\fcommon.proto\x12\x06common\x1a\verror.proto\"\xf5\x0e\n" +
-	"\rFlagsInConfig\x12)\n" +
-	"\x10default_protocol\x18\x01 \x01(\tR\x0fdefaultProtocol\x12\x19\n" +
-	"\bdev_name\x18\x02 \x01(\tR\adevName\x12+\n" +
-	"\x11enable_encryption\x18\x03 \x01(\bR\x10enableEncryption\x12\x1f\n" +
-	"\venable_ipv6\x18\x04 \x01(\bR\n" +
-	"enableIpv6\x12\x10\n" +
-	"\x03mtu\x18\x05 \x01(\rR\x03mtu\x12#\n" +
-	"\rlatency_first\x18\x06 \x01(\bR\flatencyFirst\x12(\n" +
-	"\x10enable_exit_node\x18\a \x01(\bR\x0eenableExitNode\x12\x15\n" +
-	"\x06no_tun\x18\b \x01(\bR\x05noTun\x12\x1f\n" +
-	"\vuse_smoltcp\x18\t \x01(\bR\n" +
-	"useSmoltcp\x126\n" +
+	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\xb0\x15\n" +
+	"\x05Flags\x124\n" +
+	"\x10default_protocol\x18\x01 \x01(\tB\t\x8a\xb5\x18\x05\n" +
+	"\x03tcpR\x0fdefaultProtocol\x12#\n" +
+	"\bdev_name\x18\x02 \x01(\tB\b\x8a\xb5\x18\x04\n" +
+	"\x00\x18\x01R\adevName\x12O\n" +
+	"\x11enable_encryption\x18\x03 \x01(\bB\"\x8a\xb5\x18\x1e\n" +
+	"\x04true\x12\x16\n" +
+	"\x12disable_encryption\x10\x01R\x10enableEncryption\x12=\n" +
+	"\venable_ipv6\x18\x04 \x01(\bB\x1c\x8a\xb5\x18\x18\n" +
+	"\x04true\x12\x10\n" +
+	"\fdisable_ipv6\x10\x01R\n" +
+	"enableIpv6\x12\x1e\n" +
+	"\x03mtu\x18\x05 \x01(\rB\f\x8a\xb5\x18\b\n" +
+	"\x041380\x18\x01R\x03mtu\x120\n" +
+	"\rlatency_first\x18\x06 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\flatencyFirst\x125\n" +
+	"\x10enable_exit_node\x18\a \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0eenableExitNode\x12\"\n" +
+	"\x06no_tun\x18\b \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x05noTun\x12,\n" +
+	"\vuse_smoltcp\x18\t \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\n" +
+	"useSmoltcp\x12A\n" +
 	"\x17relay_network_whitelist\x18\n" +
-	" \x01(\tR\x15relayNetworkWhitelist\x12\x1f\n" +
-	"\vdisable_p2p\x18\v \x01(\bR\n" +
-	"disableP2p\x12+\n" +
-	"\x12relay_all_peer_rpc\x18\f \x01(\bR\x0frelayAllPeerRpc\x129\n" +
-	"\x19disable_udp_hole_punching\x18\r \x01(\bR\x16disableUdpHolePunching\x12!\n" +
-	"\fmulti_thread\x18\x0f \x01(\bR\vmultiThread\x12G\n" +
-	"\x12data_compress_algo\x18\x10 \x01(\x0e2\x19.common.CompressionAlgoPbR\x10dataCompressAlgo\x12\x1f\n" +
-	"\vbind_device\x18\x11 \x01(\bR\n" +
-	"bindDevice\x12(\n" +
-	"\x10enable_kcp_proxy\x18\x12 \x01(\bR\x0eenableKcpProxy\x12*\n" +
-	"\x11disable_kcp_input\x18\x13 \x01(\bR\x0fdisableKcpInput\x12*\n" +
-	"\x11disable_relay_kcp\x18\x14 \x01(\bR\x0fdisableRelayKcp\x125\n" +
-	"\x17proxy_forward_by_system\x18\x15 \x01(\bR\x14proxyForwardBySystem\x12\x1d\n" +
+	" \x01(\tB\t\x8a\xb5\x18\x05\n" +
+	"\x01*\x18\x01R\x15relayNetworkWhitelist\x12,\n" +
+	"\vdisable_p2p\x18\v \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\n" +
+	"disableP2p\x128\n" +
+	"\x12relay_all_peer_rpc\x18\f \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0frelayAllPeerRpc\x12F\n" +
+	"\x19disable_udp_hole_punching\x18\r \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x16disableUdpHolePunching\x12-\n" +
+	"\fmulti_thread\x18\x0f \x01(\bB\n" +
+	"\x8a\xb5\x18\x06\n" +
+	"\x04trueR\vmultiThread\x12U\n" +
+	"\x12data_compress_algo\x18\x10 \x01(\x0e2\x19.common.CompressionAlgoPbB\f\x8a\xb5\x18\b\n" +
+	"\x04None\x18\x01R\x10dataCompressAlgo\x12+\n" +
+	"\vbind_device\x18\x11 \x01(\bB\n" +
+	"\x8a\xb5\x18\x06\n" +
+	"\x04trueR\n" +
+	"bindDevice\x125\n" +
+	"\x10enable_kcp_proxy\x18\x12 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0eenableKcpProxy\x127\n" +
+	"\x11disable_kcp_input\x18\x13 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0fdisableKcpInput\x127\n" +
+	"\x11disable_relay_kcp\x18\x14 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0fdisableRelayKcp\x12B\n" +
+	"\x17proxy_forward_by_system\x18\x15 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x14proxyForwardBySystem\x12>\n" +
 	"\n" +
-	"accept_dns\x18\x16 \x01(\bR\tacceptDns\x12!\n" +
-	"\fprivate_mode\x18\x17 \x01(\bR\vprivateMode\x12*\n" +
-	"\x11enable_quic_proxy\x18\x18 \x01(\bR\x0fenableQuicProxy\x12,\n" +
-	"\x12disable_quic_input\x18\x19 \x01(\bR\x10disableQuicInput\x12,\n" +
-	"\x12disable_relay_quic\x18# \x01(\bR\x10disableRelayQuic\x12,\n" +
-	"\x10quic_listen_port\x18! \x01(\rB\x02\x18\x01R\x0equicListenPort\x125\n" +
-	"\x17foreign_relay_bps_limit\x18\x1a \x01(\x04R\x14foreignRelayBpsLimit\x12,\n" +
-	"\x12multi_thread_count\x18\x1b \x01(\rR\x10multiThreadCount\x12F\n" +
-	" enable_relay_foreign_network_kcp\x18\x1c \x01(\bR\x1cenableRelayForeignNetworkKcp\x12H\n" +
-	"!enable_relay_foreign_network_quic\x18$ \x01(\bR\x1denableRelayForeignNetworkQuic\x121\n" +
-	"\x14encryption_algorithm\x18\x1d \x01(\tR\x13encryptionAlgorithm\x129\n" +
-	"\x19disable_sym_hole_punching\x18\x1e \x01(\bR\x16disableSymHolePunching\x12 \n" +
-	"\ftld_dns_zone\x18\x1f \x01(\tR\n" +
-	"tldDnsZone\x12\x19\n" +
-	"\bp2p_only\x18  \x01(\bR\ap2pOnly\x129\n" +
-	"\x19disable_tcp_hole_punching\x18\" \x01(\bR\x16disableTcpHolePunching\x12\x19\n" +
-	"\blazy_p2p\x18% \x01(\bR\alazyP2p\x12\x19\n" +
-	"\bneed_p2p\x18& \x01(\bR\aneedP2p\x125\n" +
-	"\x17instance_recv_bps_limit\x18' \x01(\x04R\x14instanceRecvBpsLimit\x12!\n" +
-	"\fdisable_upnp\x18( \x01(\bR\vdisableUpnp\x12,\n" +
-	"\x12disable_relay_data\x18) \x01(\bR\x10disableRelayData\x12;\n" +
-	"\x1aenable_udp_broadcast_relay\x18* \x01(\bR\x17enableUdpBroadcastRelay\x12$\n" +
-	"\vsocket_mark\x18+ \x01(\rH\x00R\n" +
-	"socketMark\x88\x01\x01\x12*\n" +
-	"\x11prefer_peer_relay\x18, \x01(\bR\x0fpreferPeerRelayB\x0e\n" +
+	"accept_dns\x18\x16 \x01(\bB\x1f\x8a\xb5\x18\x1b\n" +
+	"\x05false\x12\x12\n" +
+	"\x10enable_magic_dnsR\tacceptDns\x12E\n" +
+	"\fprivate_mode\x18\x17 \x01(\bB\"\x8a\xb5\x18\x1e\n" +
+	"\x05false\x12\x15\n" +
+	"\x13enable_private_modeR\vprivateMode\x127\n" +
+	"\x11enable_quic_proxy\x18\x18 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0fenableQuicProxy\x129\n" +
+	"\x12disable_quic_input\x18\x19 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x10disableQuicInput\x129\n" +
+	"\x12disable_relay_quic\x18# \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x10disableRelayQuic\x12>\n" +
+	"\x10quic_listen_port\x18! \x01(\rB\x14\x8a\xb5\x18\x0e\n" +
+	"\n" +
+	"4294967295 \x01\x18\x01R\x0equicListenPort\x12Q\n" +
+	"\x17foreign_relay_bps_limit\x18\x1a \x01(\x04B\x1a\x8a\xb5\x18\x16\n" +
+	"\x1418446744073709551615R\x14foreignRelayBpsLimit\x125\n" +
+	"\x12multi_thread_count\x18\x1b \x01(\rB\a\x8a\xb5\x18\x03\n" +
+	"\x012R\x10multiThreadCount\x12S\n" +
+	" enable_relay_foreign_network_kcp\x18\x1c \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x1cenableRelayForeignNetworkKcp\x12U\n" +
+	"!enable_relay_foreign_network_quic\x18$ \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x1denableRelayForeignNetworkQuic\x12B\n" +
+	"\x14encryption_algorithm\x18\x1d \x01(\tB\x0f\x8a\xb5\x18\v\n" +
+	"\aaes-gcm\x18\x01R\x13encryptionAlgorithm\x12F\n" +
+	"\x19disable_sym_hole_punching\x18\x1e \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x16disableSymHolePunching\x12,\n" +
+	"\ftld_dns_zone\x18\x1f \x01(\tB\n" +
+	"\x8a\xb5\x18\x04\n" +
+	"\x00 \x01\x18\x01R\n" +
+	"tldDnsZone\x12&\n" +
+	"\bp2p_only\x18  \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\ap2pOnly\x12F\n" +
+	"\x19disable_tcp_hole_punching\x18\" \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x16disableTcpHolePunching\x12&\n" +
+	"\blazy_p2p\x18% \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\alazyP2p\x12&\n" +
+	"\bneed_p2p\x18& \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\aneedP2p\x12S\n" +
+	"\x17instance_recv_bps_limit\x18' \x01(\x04B\x1c\x8a\xb5\x18\x18\n" +
+	"\x1418446744073709551615\x18\x01R\x14instanceRecvBpsLimit\x12.\n" +
+	"\fdisable_upnp\x18( \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\vdisableUpnp\x129\n" +
+	"\x12disable_relay_data\x18) \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x10disableRelayData\x12H\n" +
+	"\x1aenable_udp_broadcast_relay\x18* \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x17enableUdpBroadcastRelay\x12,\n" +
+	"\vsocket_mark\x18+ \x01(\rB\x06\x8a\xb5\x18\x02\x18\x01H\x00R\n" +
+	"socketMark\x88\x01\x01\x127\n" +
+	"\x11prefer_peer_relay\x18, \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0fpreferPeerRelay\x121\n" +
+	"\x0eenable_udp_fec\x18- \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\fenableUdpFec\x128\n" +
+	"\x12enable_udp_fec_kcp\x18. \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x0fenableUdpFecKcp\x12:\n" +
+	"\x13enable_udp_fec_quic\x18/ \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x10enableUdpFecQuicB\x0e\n" +
 	"\f_socket_mark\"\x95\x01\n" +
 	"\rRpcDescriptor\x12\x1f\n" +
 	"\vdomain_name\x18\x01 \x01(\tR\n" +
@@ -2318,12 +2475,18 @@ const file_common_proto_rawDesc = "" +
 	"\vdisable_p2p\x18\n" +
 	" \x01(\bR\n" +
 	"disableP2p\x129\n" +
-	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\xaa\x01\n" +
+	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\x9b\x02\n" +
 	"\x13PortForwardConfigPb\x12/\n" +
 	"\tbind_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\bbindAddr\x12-\n" +
 	"\bdst_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\adstAddr\x123\n" +
 	"\vsocket_type\x18\x03 \x01(\x0e2\x12.common.SocketTypeR\n" +
-	"socketType\"=\n" +
+	"socketType\x12\x1d\n" +
+	"\acomment\x18\x04 \x01(\tH\x00R\acomment\x88\x01\x01\x12\"\n" +
+	"\rbind_scope_id\x18\x05 \x01(\rR\vbindScopeId\x12 \n" +
+	"\fdst_scope_id\x18\x06 \x01(\rR\n" +
+	"dstScopeIdB\n" +
+	"\n" +
+	"\b_comment\"=\n" +
 	"\fProxyDstInfo\x12-\n" +
 	"\bdst_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\adstAddr\"\xb7\x01\n" +
 	"\x10SecureModeConfig\x12\x18\n" +
@@ -2331,11 +2494,14 @@ const file_common_proto_rawDesc = "" +
 	"\x11local_private_key\x18\x02 \x01(\tH\x00R\x0flocalPrivateKey\x88\x01\x01\x12-\n" +
 	"\x10local_public_key\x18\x03 \x01(\tH\x01R\x0elocalPublicKey\x88\x01\x01B\x14\n" +
 	"\x12_local_private_keyB\x13\n" +
-	"\x11_local_public_key*4\n" +
+	"\x11_local_public_key\"&\n" +
+	"\x0eRepeatedString\x12\x14\n" +
+	"\x05items\x18\x01 \x03(\tR\x05items*=\n" +
 	"\x11CompressionAlgoPb\x12\v\n" +
 	"\aInvalid\x10\x00\x12\b\n" +
 	"\x04None\x10\x01\x12\b\n" +
-	"\x04Zstd\x10\x02*\xb4\x01\n" +
+	"\x04Zstd\x10\x02\x12\a\n" +
+	"\x03Lzo\x10\x03*\xb4\x01\n" +
 	"\aNatType\x12\v\n" +
 	"\aUnknown\x10\x00\x12\x10\n" +
 	"\fOpenInternet\x10\x01\x12\t\n" +
@@ -2366,12 +2532,12 @@ func file_common_proto_rawDescGZIP() []byte {
 }
 
 var file_common_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_common_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_common_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_common_proto_goTypes = []any{
 	(CompressionAlgoPb)(0),        // 0: common.CompressionAlgoPb
 	(NatType)(0),                  // 1: common.NatType
 	(SocketType)(0),               // 2: common.SocketType
-	(*FlagsInConfig)(nil),         // 3: common.FlagsInConfig
+	(*Flags)(nil),                 // 3: common.Flags
 	(*RpcDescriptor)(nil),         // 4: common.RpcDescriptor
 	(*RpcRequest)(nil),            // 5: common.RpcRequest
 	(*DirectRpcRequest)(nil),      // 6: common.DirectRpcRequest
@@ -2395,14 +2561,15 @@ var file_common_proto_goTypes = []any{
 	(*PortForwardConfigPb)(nil),   // 24: common.PortForwardConfigPb
 	(*ProxyDstInfo)(nil),          // 25: common.ProxyDstInfo
 	(*SecureModeConfig)(nil),      // 26: common.SecureModeConfig
-	(*error1.Error)(nil),          // 27: error.Error
+	(*RepeatedString)(nil),        // 27: common.RepeatedString
+	(*error1.Error)(nil),          // 28: error.Error
 }
 var file_common_proto_depIdxs = []int32{
-	0,  // 0: common.FlagsInConfig.data_compress_algo:type_name -> common.CompressionAlgoPb
+	0,  // 0: common.Flags.data_compress_algo:type_name -> common.CompressionAlgoPb
 	4,  // 1: common.RpcRequest.descriptor:type_name -> common.RpcDescriptor
 	6,  // 2: common.HostManagementRequest.rpc:type_name -> common.DirectRpcRequest
 	12, // 3: common.HostManagementRequest.prepared_instance_id:type_name -> common.UUID
-	27, // 4: common.RpcResponse.error:type_name -> error.Error
+	28, // 4: common.RpcResponse.error:type_name -> error.Error
 	0,  // 5: common.RpcCompressionInfo.algo:type_name -> common.CompressionAlgoPb
 	0,  // 6: common.RpcCompressionInfo.accepted_algo:type_name -> common.CompressionAlgoPb
 	4,  // 7: common.RpcPacket.descriptor:type_name -> common.RpcDescriptor
@@ -2451,6 +2618,7 @@ func file_common_proto_init() {
 		(*SocketAddr_Ipv4)(nil),
 		(*SocketAddr_Ipv6)(nil),
 	}
+	file_common_proto_msgTypes[21].OneofWrappers = []any{}
 	file_common_proto_msgTypes[23].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2458,7 +2626,7 @@ func file_common_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_common_proto_rawDesc), len(file_common_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   24,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

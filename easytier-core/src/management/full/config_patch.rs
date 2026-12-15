@@ -5,10 +5,11 @@ use easytier_proto::api::config::{
     self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
 };
+use easytier_proto::common::FlagsPatch;
+use optionize::Optionized as _;
 
 use crate::{
     config::{
-        api_input::managed_credential_from_proto,
         peers::AclRuleConfig,
         runtime::CoreInstanceRuntimeConfig,
         toml::{ConfigLoader as _, TomlConfig},
@@ -50,9 +51,25 @@ where
     // Preserve the existing ordered partial-commit contract: earlier valid
     // sub-patches remain applied if a later sub-patch fails.
     let patch_result: anyhow::Result<(bool, bool)> = async {
-        let result = patch_port_forwards(&candidate, patch.port_forwards);
-        validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
-        result?;
+        if !patch.port_forwards.is_empty() {
+            patch_port_forwards(&candidate, patch.port_forwards)?;
+            // Port forwards have fallible host resources. Reserve them before the
+            // durable write, then commit resources and readback together. A failed
+            // bind or persistence operation must leave the previous rule usable.
+            let normalized = validate_candidate(instance, &candidate)?;
+            let runtime = runtime_config_from_normalized(&normalized);
+            #[cfg(feature = "proxy-smoltcp-stack")]
+            let prepared = instance.prepare_port_forwards(&runtime).await?;
+            persist_candidate_if_changed(instance, &config, &candidate, persistence).await?;
+            instance
+                .commit_runtime_config_under_operation(
+                    runtime,
+                    #[cfg(feature = "proxy-smoltcp-stack")]
+                    prepared,
+                    || config.replace_from_snapshot(&candidate),
+                )
+                .await?;
+        }
 
         let result = patch_acl(&candidate, patch.acl);
         validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
@@ -62,7 +79,7 @@ where
         validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
         result?;
 
-        let result = patch_routes(&candidate, patch.routes);
+        let result = patch_routes(&candidate, patch.routes, patch.enable_manual_routes);
         validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
         result?;
 
@@ -85,24 +102,24 @@ where
         if let Some(hostname) = patch.hostname {
             candidate.set_hostname(Some(hostname));
         }
+        if let Some(dns) = &patch.dns {
+            patch_dns(&candidate, dns)?;
+        }
         if let Some(ipv4) = patch.ipv4
             && !candidate.get_dhcp()
         {
             candidate.set_ipv4(Some(ipv4.into()));
         }
-        if let Some(ipv6) = patch.ipv6 {
+        if let Some(ipv6) = patch.ipv6
+            && !candidate.get_dhcpv6()
+        {
             candidate.set_ipv6(Some(ipv6.into()));
         }
-        if let Some(disable_relay_data) = patch.disable_relay_data {
-            let mut flags = candidate.get_flags();
-            flags.disable_relay_data = disable_relay_data;
-            candidate.set_flags(flags);
-        }
-        if let Some(prefer_peer_relay) = patch.prefer_peer_relay {
-            let mut flags = candidate.get_flags();
-            flags.prefer_peer_relay = prefer_peer_relay;
-            candidate.set_flags(flags);
-        }
+        candidate.patch_flags(FlagsPatch {
+            disable_relay_data: patch.disable_relay_data,
+            prefer_peer_relay: patch.prefer_peer_relay,
+            ..Default::default()
+        });
         if let Some(enabled) = patch.ipv6_public_addr_provider {
             candidate.set_ipv6_public_addr_provider(enabled);
             provider_config_changed = true;
@@ -176,8 +193,8 @@ where
             let entries = managed
                 .entries
                 .iter()
-                .map(managed_credential_from_proto)
-                .collect::<Vec<_>>();
+                .map(|credential| credential.clone().upgrade())
+                .collect::<Result<Vec<_>, _>>()?;
             let replacement = credential_manager
                 .validate_managed_credentials(&entries)
                 .map_err(anyhow::Error::msg)?;
@@ -226,6 +243,26 @@ where
     }
     #[cfg(not(feature = "public-ipv6-provider"))]
     let _ = provider_config_changed;
+    Ok(())
+}
+
+fn patch_dns(
+    candidate: &TomlConfig,
+    patch: &easytier_proto::core_config::DnsConfigRaw,
+) -> anyhow::Result<()> {
+    if patch.zone.is_none() && patch.domain.is_none() {
+        return Ok(());
+    }
+
+    let mut dns = candidate.get_dns().unwrap_or_default();
+    if let Some(zones) = &patch.zone {
+        dns.zone = Some(zones.clone());
+    }
+    if let Some(domain) = &patch.domain {
+        dns.domain = Some(domain.clone());
+    }
+    crate::config::dns::compile_dns(&dns)?;
+    candidate.set_dns(Some(dns));
     Ok(())
 }
 
@@ -372,7 +409,11 @@ fn patch_port_forwards(config: &TomlConfig, patches: Vec<PortForwardPatch>) -> a
         })
         .collect::<Vec<_>>();
     trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
+    config::patch_vec_by(&mut current, patches, |a, b| {
+        a.rule.proto.eq_ignore_ascii_case(&b.rule.proto)
+            && a.rule.bind_addr == b.rule.bind_addr
+            && a.rule.dst_addr == b.rule.dst_addr
+    });
     config.set_port_forwards(current);
     Ok(())
 }
@@ -445,15 +486,25 @@ fn patch_proxy_networks(
     Ok(())
 }
 
-fn patch_routes(config: &TomlConfig, patches: Vec<RoutePatch>) -> anyhow::Result<()> {
-    if patches.is_empty() {
+fn patch_routes(
+    config: &TomlConfig,
+    patches: Vec<RoutePatch>,
+    enable_manual_routes: Option<bool>,
+) -> anyhow::Result<()> {
+    if patches.is_empty() && enable_manual_routes.is_none() {
         return Ok(());
     }
     let mut current = config.get_routes().unwrap_or_default();
     let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
     trace_patchables(&patches);
     config::patch_vec(&mut current, patches);
-    config.set_routes((!current.is_empty()).then_some(current));
+    // Mode and list form one configuration update. An explicit mode supports
+    // empty manual routes; callers omitting it retain the released semantics.
+    config.set_routes(
+        enable_manual_routes
+            .unwrap_or(!current.is_empty())
+            .then_some(current),
+    );
     Ok(())
 }
 
@@ -591,6 +642,36 @@ mod tests {
     use crate::config::toml::{VpnPortalClientConfig, VpnPortalConfig};
     use easytier_proto::api::manage::VpnPortalClientConfig as ClientPb;
 
+    #[test]
+    fn remove_port_forward_ignores_comment_but_matches_destination() {
+        use crate::config::toml::{PortForwardConfig, PortForwardRule};
+
+        let config = TomlConfig::default();
+        let mut rule = PortForwardConfig {
+            rule: PortForwardRule {
+                proto: "tcp".into(),
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                dst_addr: "10.0.0.1:80".parse().unwrap(),
+            },
+            comment: Some("Admin".into()),
+        };
+        rule.rule.proto = "TCP".into();
+        let mut other = rule.clone();
+        other.rule.dst_addr.set_port(443);
+        config.set_port_forwards(vec![rule.clone(), other.clone()]);
+        rule.rule.proto = "tcp".into();
+        rule.comment = None;
+        patch_port_forwards(
+            &config,
+            vec![PortForwardPatch {
+                action: ConfigPatchAction::Remove as i32,
+                cfg: Some(rule.into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(config.get_port_forwards(), vec![other]);
+    }
+
     fn portal_config() -> TomlConfig {
         let config = TomlConfig::default();
         config.set_vpn_portal_config(VpnPortalConfig {
@@ -688,5 +769,99 @@ mod tests {
                 .to_string()
                 .contains("invalid VPN portal client virtual CIDR")
         );
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    #[test]
+    fn dns_patch_preserves_omissions_and_replaces_complete_zone_list() {
+        use easytier_proto::core_config::DnsConfigRaw;
+
+        let absent = TomlConfig::default();
+        patch_dns(&absent, &DnsConfigRaw::default()).unwrap();
+        assert!(absent.get_dns().is_none());
+
+        let config = TomlConfig::new_from_str(
+            "[dns]\ndomain = 'mesh.test'\n[[dns.zone]]\norigin = 'records.test'\nrecords = [{name = 'host', type = 'A', value = '10.0.0.1'}]",
+        )
+        .unwrap();
+        let original = config.get_dns().unwrap();
+        patch_dns(&config, &DnsConfigRaw::default()).unwrap();
+        assert_eq!(config.get_dns(), Some(original.clone()));
+        patch_dns(
+            &config,
+            &DnsConfigRaw {
+                domain: Some("new.test".to_owned()),
+                zone: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(config.get_dns().unwrap().zone, original.zone);
+        let replacement = easytier_proto::core_config::DnsZoneConfigRaw {
+            origin: "new-origin.test".to_owned(),
+            ..Default::default()
+        };
+        patch_dns(
+            &config,
+            &DnsConfigRaw {
+                domain: None,
+                zone: Some(vec![replacement.clone()].into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(config.get_dns().unwrap().zone.unwrap().items, [replacement]);
+        patch_dns(
+            &config,
+            &DnsConfigRaw {
+                domain: None,
+                zone: Some(Default::default()),
+            },
+        )
+        .unwrap();
+        let cleared = config.get_dns().unwrap();
+        assert_eq!(cleared.domain.as_deref(), Some("new.test"));
+        assert!(cleared.zone.as_ref().unwrap().items.is_empty());
+        for domain in ["", "."] {
+            assert!(
+                patch_dns(
+                    &config,
+                    &DnsConfigRaw {
+                        domain: Some(domain.to_owned()),
+                        zone: None,
+                    }
+                )
+                .is_err()
+            );
+            assert_eq!(config.get_dns(), Some(cleared.clone()));
+        }
+        assert!(
+            patch_dns(
+                &config,
+                &DnsConfigRaw {
+                    domain: None,
+                    zone: Some(
+                        vec![easytier_proto::core_config::DnsZoneConfigRaw {
+                            origin: "bad.test".to_owned(),
+                            records: Some(
+                                vec![easytier_proto::core_config::DnsRecordRaw {
+                                    name: "host".to_owned(),
+                                    r#type: easytier_proto::core_config::DnsRecordType::A as i32,
+                                    value: Some("not-an-ip".to_owned()),
+                                    ..Default::default()
+                                }]
+                                .into(),
+                            ),
+                            ..Default::default()
+                        }]
+                        .into()
+                    ),
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(config.get_dns(), Some(cleared));
     }
 }

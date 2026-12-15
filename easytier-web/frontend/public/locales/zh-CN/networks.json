@@ -405,6 +405,9 @@
     "default_protocol": "默认连接协议",
     "tld_dns_zone_mode": "Magic DNS 域名后缀设置",
     "tld_dns_zone": "Magic DNS 域名后缀",
-    "custom": "自定义"
+    "custom": "自定义",
+    "enable_udp_fec": "UDP FEC",
+    "enable_udp_fec_kcp": "FEC / KCP",
+    "enable_udp_fec_quic": "FEC / QUIC"
   }
 }

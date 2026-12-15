@@ -51,7 +51,7 @@ async fn list(
     Ok(Json(ListResponse {
         requests: service
             .db
-            .list_device_rebind_requests(authed_user_id(&auth)?)
+            .list_device_rebind_requests(authed_user_id(&auth).await?)
             .await
             .map_err(convert_db_error)?,
     }))
@@ -65,7 +65,7 @@ async fn approve(
 ) -> Result<Json<DeviceRebindApproval>, HttpHandleError> {
     local_only(&config)?;
     service
-        .approve_device_rebind(authed_user_id(&auth)?, id)
+        .approve_device_rebind(authed_user_id(&auth).await?, id)
         .await
         .map(Json)
         .map_err(recovery_error)
@@ -80,7 +80,7 @@ async fn reject(
     local_only(&config)?;
     service
         .db
-        .reject_device_rebind_request(authed_user_id(&auth)?, id)
+        .reject_device_rebind_request(authed_user_id(&auth).await?, id)
         .await
         .map_err(recovery_error)?;
     Ok(StatusCode::NO_CONTENT)

@@ -6,6 +6,7 @@ import {
     ENCRYPTION_ALGORITHMS, NODE_PROTOCOLS, MAX_VPN_PORTAL_CLIENTS, NODE_BOOLEAN_FLAGS, isConfigRecord, nodeList, parseUint64Input,
     patchNodeRecord, patchNodeRow, validateNodeParameters, type NodeConfigRecord,
 } from '../lib/node-config';
+import { DnsParameters } from './DnsParameters';
 import { Button, Field } from './ui';
 
 function TextDraft({ value, onChange, multiline = false, busy = false, label, numeric = false }: {
@@ -120,7 +121,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
                     onChange={event => onPatch({ data_compress_algo: event.target.value === 'default' ? undefined : Number(event.target.value) })}>
                     <option value="default">{t('compression.default')}</option>
                     <option value="1">{t('compression.disabled')}</option>
-                    <option value="2">{t('compression.zstd')}</option>
+                    <option value="2">{t('compression.zstd')}</option><option value="3">LZO</option>
                 </select>
             </Field>}
             {mode === 'instance' && <div className="form-grid">{enumField('encryption_algorithm', ENCRYPTION_ALGORITHMS)}{enumField('default_protocol', NODE_PROTOCOLS)}{textField('tld_dns_zone')}</div>}
@@ -134,7 +135,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
             </Field>}
             {supportsUplinkSelection && uplinkMode === 'manual' && <UplinkInterfaces value={Array.isArray(uplink?.interfaces) ? uplink.interfaces.filter((name): name is string => typeof name === 'string') : []}
                 onChange={interfaces => onPatch({ uplink: { mode: 'manual', interfaces } })} load={loadUplinkInventory} busy={busy} error={errorAt('uplink.interfaces')}/>}
-            <div className="form-grid">{textField('dev_name')}{textField('mtu', true)}{textField('instance_name')}{textField('virtual_ipv6')}{supportsUplinkSelection && textField('socket_mark', true)}{supportsUplinkSelection && textField('netns')}</div>
+            <div className="form-grid">{textField('dev_name')}{textField('mtu', true)}{textField('instance_name')}{textField('virtual_ipv6')}{textField('dhcp_ipv4_cidr')}{textField('dhcp_ipv6_cidr')}{supportsUplinkSelection && textField('socket_mark', true)}{supportsUplinkSelection && textField('netns')}</div>
             <div className="settings-options">{check('ipv6_public_addr_provider')}</div>
             {value.ipv6_public_addr_provider === true && textField('ipv6_public_addr_prefix')}
             {rateField('instance_recv_bps_limit')}
@@ -158,6 +159,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
             <div className="settings-options">{[...RELAY_FLAGS].map(key => check(key))}</div>
             {rateField('foreign_relay_bps_limit')}
         </fieldset>
+        <DnsParameters value={value.dns} onChange={dns => onPatch({ dns })} busy={busy}/>
         <fieldset className="node-parameter-section form-stack" disabled={busy}>
             <legend>{t('sections.discovery')}</legend>
             {['stun_servers', 'tcp_stun_servers', 'stun_servers_v6'].map(optionalList)}
@@ -182,6 +184,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
                     {errorAt(path) && <p role="alert" className="field-error">{errorAt(path)}</p>}
                     <div className="form-grid">
                         <Field label={field('proto')} error={errorAt(`${path}.proto`)}><select aria-label={t('rows.field', { index: index + 1, field: field('proto') })} value={textValue(row.proto)} onChange={event => patch({ proto: event.target.value })}><option value="">—</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></Field>
+                        <Field label={field('comment')}><TextDraft label={field('comment')} value={textValue(row.comment)} busy={busy} onChange={comment => patch({ comment: comment || undefined })}/></Field>
                         {(['bind_ip', 'bind_port', 'dst_ip', 'dst_port'] as const).map(key => <Field key={key} label={field(key)} error={errorAt(`${path}.${key}`)}><TextDraft label={t('rows.field', { index: index + 1, field: field(key) })} value={textValue(row[key])} numeric={key.endsWith('_port')} busy={busy} onChange={text => patch({ [key]: key.endsWith('_port') ? integerDraft(text) : text })} /></Field>)}
                     </div>
                     <div className="actions"><Button type="button" tone="danger" icon="trash" aria-label={t('actions.removeForward', { index: index + 1 })} onClick={() => onPatch({ port_forwards: forwards.filter((_, i) => i !== index) })}>{t('actions.remove')}</Button></div>

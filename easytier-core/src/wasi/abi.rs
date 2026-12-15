@@ -54,6 +54,9 @@ pub const DATA_PLANE_UDP_CAPABILITY: u64 = 1 << 2;
 pub const DATA_PLANE_DEADLINE_READ: u32 = 1 << 0;
 /// Update the write deadline in `easytier_data_plane_resource_deadline_set`.
 pub const DATA_PLANE_DEADLINE_WRITE: u32 = 1 << 1;
+/// Version of the JSON payload returned by `take_environment_update`.
+pub const CORE_INSTANCE_UPDATE_CONFIG_VERSION: u32 = 1;
+
 /// Version of the host tunnel metadata and export contract.
 pub const HOST_TUNNEL_ABI_VERSION: u32 = 1;
 
@@ -67,9 +70,17 @@ pub const GUEST_EXPORTS: &[&str] = &[
     // WASI command initialization. This only binds the runtime; core lifecycle
     // still starts through the instance exports below.
     "_start",
+    // Module-wide logging; no instance handle is required. Levels 0..=5 are
+    // off, error, warn, info, debug, trace (matching api.logger.LogLevel).
+    // set_level(u32) -> i32 returns 0, or -3 without changing the level for
+    // invalid input. level() -> u32 defaults to info. _start is idempotent
+    // and does not reset the level. Output uses the WASI stdout sink.
+    "easytier_logger_set_level",
+    "easytier_logger_level",
     // Guest-memory buffers.
     "easytier_buffer_alloc",
     "easytier_buffer_free",
+    "easytier_validate_environment_update",
     // Instance lifecycle and external runtime driving.
     "easytier_instance_create",
     "easytier_instance_start",

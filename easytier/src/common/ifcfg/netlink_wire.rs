@@ -37,6 +37,7 @@ const RTA_DST: u16 = 1;
 const RTA_SRC: u16 = 2;
 const RTA_OIF: u16 = 4;
 const RTA_PRIORITY: u16 = 6;
+const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
 
 const NDA_DST: u16 = 1;
@@ -357,6 +358,21 @@ impl RouteMessage {
         self.src_len
     }
 
+    pub(crate) fn protocol(&self) -> u8 {
+        self.protocol
+    }
+
+    pub(crate) fn table_id(&self) -> io::Result<u32> {
+        match self
+            .attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == RTA_TABLE)
+        {
+            Some(attr) => read_u32(&attr.value),
+            None => Ok(self.table.into()),
+        }
+    }
+
     pub(crate) fn route_type(&self) -> RouteType {
         RouteType::from_raw(self.route_type)
     }
@@ -485,6 +501,13 @@ impl RouteMessageBuilder {
             RTA_PRIORITY,
             priority.to_ne_bytes().to_vec(),
         ));
+        self
+    }
+
+    pub(crate) fn preferred_source(mut self, address: IpAddr) -> Self {
+        self.message
+            .attributes
+            .push(Attribute::new(RTA_PREFSRC, ip_bytes(address)));
         self
     }
 
@@ -630,6 +653,22 @@ mod tests {
         assert_eq!(decoded.oif(), Some(7));
         assert_eq!(decoded.route_type(), RouteType::Unicast);
         assert_eq!(encode(&decoded), bytes);
+    }
+
+    #[test]
+    fn route_builder_encodes_preferred_source() {
+        let source = "10.231.1.1".parse().unwrap();
+        let message = RouteMessageBuilder::new(libc::AF_INET as u8)
+            .destination("10.99.0.0".parse().unwrap(), 24)
+            .preferred_source(source)
+            .oif(7)
+            .table(libc::RT_TABLE_MAIN.into())
+            .build();
+        let bytes = encode(&message);
+        let attributes = parse_attributes(&bytes[12..]).unwrap();
+        assert!(attributes.iter().any(|attribute| {
+            attribute.kind == RTA_PREFSRC && attribute.value == ip_bytes(source)
+        }));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 #[macro_use]
 extern crate rust_i18n;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use central_network::gateway;
@@ -32,6 +32,8 @@ use mimalloc::MiMalloc;
 
 mod central_network;
 mod client_manager;
+#[cfg(test)]
+mod config_server_listener_tests;
 mod db;
 mod migrator;
 mod restful;
@@ -104,6 +106,13 @@ struct Cli {
     /// Public configuration-server URL, without the device token. A path prefix is allowed.
     #[arg(long, env = "ET_ADVERTISED_CONFIG_SERVER_URL", value_parser = parse_advertised_config_server_url)]
     advertised_config_server_url: Option<String>,
+
+    #[arg(
+        long,
+        env = "ET_CONFIG_SERVER_HOST",
+        help = t!("cli.config_server_host").to_string(),
+    )]
+    config_server_host: Option<String>,
 
     #[arg(
         long,
@@ -298,7 +307,7 @@ pub fn get_listener_by_url(
     })
 }
 
-async fn get_dual_stack_listener(
+fn get_dual_stack_listener(
     protocol: &str,
     port: u16,
     bind_addr: Option<IpAddr>,
@@ -340,6 +349,18 @@ async fn get_dual_stack_listener(
     Ok((v6_listener, v4_listener))
 }
 
+fn get_config_server_listeners(
+    protocol: &str,
+    port: u16,
+) -> Result<Vec<Box<dyn SocketListener<Accepted = Box<dyn Tunnel>>>>, Error> {
+    let (v6, v4) = get_dual_stack_listener(protocol, port, None)?;
+    let listeners = [v6, v4].into_iter().flatten().collect::<Vec<_>>();
+    if listeners.is_empty() {
+        return Err(Error::InvalidUrl(protocol.to_owned()));
+    }
+    Ok(listeners)
+}
+
 fn parse_advertised_config_server_url(value: &str) -> Result<String, String> {
     let url = url::Url::parse(value)
         .map_err(|_| "Expected a complete configuration-server URL".to_string())?;
@@ -360,6 +381,7 @@ async fn main() {
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
     rust_i18n::set_locale(&locale);
     setup_panic_handler();
+    easytier::utils::init_crypto_provider();
 
     let cli = Cli::parse();
     let server_logs = Arc::new(server_logs::ServerLogs::new());
@@ -473,7 +495,6 @@ async fn main() {
         cli.config_server_port,
         cli.config_server_addr,
     )
-    .await
     .unwrap();
     for listener in [v6_listener, v4_listener].into_iter().flatten() {
         // add_listener owns listen(). A family that is unavailable must not
@@ -634,9 +655,7 @@ mod entry_url_tests {
 
     async fn assert_loopback_configuration_sessions(bind_addr: std::net::IpAddr) {
         for protocol in ["tcp", "udp"] {
-            let (v6, v4) = get_dual_stack_listener(protocol, 0, Some(bind_addr))
-                .await
-                .unwrap();
+            let (v6, v4) = get_dual_stack_listener(protocol, 0, Some(bind_addr)).unwrap();
             assert_eq!(v6.is_some(), bind_addr.is_ipv6());
             assert_eq!(v4.is_some(), bind_addr.is_ipv4());
             let mut listener = v6.or(v4).unwrap();
@@ -682,11 +701,11 @@ mod entry_url_tests {
     #[tokio::test]
     async fn listener_candidates_do_not_require_external_routes() {
         for protocol in ["tcp", "udp"] {
-            let (v6, v4) = get_dual_stack_listener(protocol, 0, None).await.unwrap();
+            let (v6, v4) = get_dual_stack_listener(protocol, 0, None).unwrap();
             assert!(v6.is_some());
             assert!(v4.is_some());
         }
-        let (v6, v4) = get_dual_stack_listener("ws", 0, None).await.unwrap();
+        let (v6, v4) = get_dual_stack_listener("ws", 0, None).unwrap();
         assert!(v6.is_none());
         assert!(v4.is_some());
     }

@@ -9,6 +9,8 @@ pub mod magic_dns;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod port_forward;
 pub mod proxy;
+#[cfg(feature = "proxy-packet")]
+pub(crate) mod relay;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod smoltcp;
 #[cfg(feature = "proxy-smoltcp-stack")]
@@ -27,6 +29,6 @@ pub use dataplane::{
     DataPlaneTcpListener, DataPlaneTcpStream, DataPlaneUdpSocket,
 };
 #[cfg(feature = "proxy-smoltcp-stack")]
-pub(crate) use port_forward::PortForwardAdapter;
+pub(crate) use port_forward::{PortForwardAdapter, PreparedPortForwards};
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use socks5::Socks5GatewayAdapter;

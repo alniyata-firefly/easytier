@@ -281,9 +281,11 @@ impl Db {
         // network_members follows the composite devices foreign key through
         // ON UPDATE CASCADE. These two tables intentionally have only user FKs.
         for table in ["user_running_network_configs", "managed_config_revisions"] {
-            sqlx::query(&format!(
-                "UPDATE {table} SET device_id=? WHERE user_id=? AND device_id=?"
-            ))
+            sqlx::query(match table {
+                "user_running_network_configs" => "UPDATE user_running_network_configs SET device_id=? WHERE user_id=? AND device_id=?",
+                "managed_config_revisions" => "UPDATE managed_config_revisions SET device_id=? WHERE user_id=? AND device_id=?",
+                _ => unreachable!(),
+            })
             .bind(&new)
             .bind(owner)
             .bind(&old)

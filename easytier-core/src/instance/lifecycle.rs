@@ -6,8 +6,8 @@
 
 use std::sync::{Arc, Weak};
 
-#[cfg(feature = "dhcp-ipv4")]
-use crate::gateway::dhcp::{DhcpIpv4Host, DhcpIpv4RouteSource};
+#[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+use crate::gateway::dhcp::{DhcpHost, DhcpRouteSource};
 
 use super::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 
@@ -66,30 +66,39 @@ where
         }
     }
 
-    #[cfg(feature = "dhcp-ipv4")]
-    async fn start_dhcp_ipv4(&self, host: Option<Arc<dyn DhcpIpv4Host>>) -> anyhow::Result<()> {
-        if !self.runtime_config.snapshot().services.dhcp_ipv4 {
+    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+    async fn start_dhcp(&self, host: Option<Arc<dyn DhcpHost>>) -> anyhow::Result<()> {
+        let config = self.runtime_config.snapshot();
+        if !config.services.dhcp_ipv4 && !config.services.dhcp_ipv6 {
             return Ok(());
         }
-        let host = host.ok_or_else(|| {
-            anyhow::anyhow!("DHCP IPv4 is enabled but no host adapter was provided")
-        })?;
-        let route_source: Arc<dyn DhcpIpv4RouteSource> = self.peer_manager.clone();
-        self.dhcp_ipv4
+        let host = host
+            .ok_or_else(|| anyhow::anyhow!("DHCP is enabled but no host adapter was provided"))?;
+        let route_source: Arc<dyn DhcpRouteSource> = self.peer_manager.clone();
+        self.dhcp
             .start(route_source, self.runtime_config.clone(), host)
             .await;
         Ok(())
     }
 
     #[cfg(feature = "proxy-packet")]
-    async fn start_packet_proxy(&self) -> anyhow::Result<()> {
+    pub(super) async fn start_packet_proxy(&self) -> anyhow::Result<()> {
         let config = self.runtime_config.snapshot();
         let has_proxy_networks = !config.peer.runtime.core.routes.proxy_networks.is_empty();
         if config.services.proxy.should_start(has_proxy_networks) {
-            self.packet_proxy
-                .start()
+            if let Some(runtime) = self.runtime_handle() {
+                let proxy = self.packet_proxy.clone();
+                tokio_util::task::AbortOnDropHandle::new(
+                    runtime.spawn(async move { proxy.start().await }),
+                )
                 .await
-                .map_err(anyhow::Error::new)?;
+                .map_err(|error| anyhow::anyhow!("packet proxy start task failed: {error}"))??;
+            } else {
+                self.packet_proxy
+                    .start()
+                    .await
+                    .map_err(anyhow::Error::new)?;
+            }
         }
         Ok(())
     }
@@ -125,9 +134,9 @@ where
         self.public_ipv6_provider.start().await;
 
         let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
-        #[cfg(feature = "dhcp-ipv4")]
-        self.start_dhcp_ipv4(dhcp_host).await?;
-        #[cfg(not(feature = "dhcp-ipv4"))]
+        #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+        self.start_dhcp(dhcp_host).await?;
+        #[cfg(not(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6")))]
         let _ = dhcp_host;
         #[cfg(feature = "wrapped-transport")]
         if let Some(wrapped_transport) = &self.wrapped_transport {
@@ -172,21 +181,25 @@ where
         #[cfg(feature = "vpn-portal")]
         self.vpn_portal.stop().await;
         #[cfg(feature = "public-ipv6-provider")]
-        self.public_ipv6_provider.stop().await;
-        #[cfg(feature = "dhcp-ipv4")]
-        self.dhcp_ipv4.stop().await;
+        {
+            self.public_ipv6_provider.stop().await;
+        }
+        #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+        self.dhcp.stop().await;
         #[cfg(feature = "proxy-cidr-monitor")]
         self.proxy_cidr_monitor.stop().await;
         if let Some(listener) = &self.listener {
             listener.stop().await;
         }
         if let Some(udp_hole_punch) = &self.udp_hole_punch {
-            udp_hole_punch.stop().await;
+            Box::pin(udp_hole_punch.stop()).await;
         }
         #[cfg(feature = "proxy-smoltcp-stack")]
         self.port_forward_adapter.stop().await;
         #[cfg(feature = "proxy-smoltcp-stack")]
-        self.socks5_adapter.stop().await;
+        {
+            self.socks5_adapter.stop().await;
+        }
         #[cfg(feature = "proxy-smoltcp-stack")]
         self.data_plane_session.stop();
         #[cfg(feature = "proxy-smoltcp-stack")]
@@ -211,13 +224,34 @@ where
 
         // Host packet tasks can still call the packet plane, so stop them
         // before clearing PeerManager resources.
-        self.instance_runtime.shutdown().await;
-        self.peer_manager.clear_resources().await;
+        {
+            self.instance_runtime.shutdown().await;
+        }
+        {
+            self.peer_manager.clear_resources().await;
+        }
         self.packet_egress.stop().await;
+    }
+
+    /// Returns the optional Host-owned executor for this instance.
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.instance_runtime.runtime_handle()
     }
 
     /// Starts the complete instance through one serial composition path.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
+        if let Some(runtime) = self.runtime_handle() {
+            let instance = self.clone();
+            return tokio_util::task::AbortOnDropHandle::new(
+                runtime.spawn(async move { Box::pin(instance.start_on_runtime()).await }),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("instance start task failed: {error}"))?;
+        }
+        Box::pin(self.start_on_runtime()).await
+    }
+
+    async fn start_on_runtime(self: &Arc<Self>) -> anyhow::Result<()> {
         let _operation = self.operation.lock().await;
         let state = self.state();
         if state != CoreInstanceState::Created {
@@ -231,7 +265,7 @@ where
             _ = self.cancel.cancelled() => {
                 Err(anyhow::anyhow!("core instance start cancelled"))
             }
-            result = self.start_components() => result,
+            result = Box::pin(self.start_components()) => result,
         };
         let result = match result {
             Ok(()) => {
@@ -249,7 +283,7 @@ where
             self.latest_error.write().replace(format!("{error:#}"));
             self.cancel.cancel();
             self.set_state(CoreInstanceState::Stopping);
-            self.stop_components().await;
+            Box::pin(self.stop_components()).await;
             self.set_state(CoreInstanceState::Stopped);
             recovery.disarm();
             return Err(error);
@@ -261,6 +295,21 @@ where
 
     pub async fn stop(self: &Arc<Self>) {
         self.cancel.cancel();
+        if let Some(runtime) = self.runtime_handle() {
+            let instance = self.clone();
+            // Cleanup must survive cancellation even before its first poll.
+            // Dropping a plain JoinHandle detaches rather than aborts the task.
+            runtime
+                .spawn(async move { Box::pin(instance.stop_on_runtime()).await })
+                .await
+                .expect("instance stop task failed");
+        } else {
+            Box::pin(self.stop_on_runtime()).await;
+        }
+    }
+
+    async fn stop_on_runtime(self: &Arc<Self>) {
+        self.cancel.cancel();
         let mut recovery = self.recovery_guard();
         let _operation = self.operation.lock().await;
         if self.state() == CoreInstanceState::Stopped {
@@ -269,7 +318,7 @@ where
         }
 
         self.set_state(CoreInstanceState::Stopping);
-        self.stop_components().await;
+        Box::pin(self.stop_components()).await;
         self.set_state(CoreInstanceState::Stopped);
         recovery.disarm();
     }

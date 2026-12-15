@@ -30,6 +30,7 @@ pub struct StartVpnRequest {
     pub request_id: Option<String>,
     pub instance_id: Option<String>,
     pub ipv4_addr: Option<String>,
+    pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
     pub dns: Option<String>,
     pub disallowed_applications: Option<Vec<String>>,
@@ -54,6 +55,7 @@ pub struct VpnStatus {
     pub error_msg: Option<String>,
     pub stop_reason: Option<String>,
     pub ipv4_addr: Option<String>,
+    pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
     pub dns: Option<String>,
 }

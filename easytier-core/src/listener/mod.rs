@@ -169,7 +169,6 @@ impl<Accepted> ListenerFactory<Accepted> {
 
 #[derive(Debug, Clone)]
 pub struct ListenerManagerOptions {
-    pub max_listen_retries: usize,
     pub listen_retry_delay: Duration,
     pub accept_retry_delay: Duration,
 }
@@ -177,9 +176,8 @@ pub struct ListenerManagerOptions {
 impl Default for ListenerManagerOptions {
     fn default() -> Self {
         Self {
-            max_listen_retries: 5,
-            listen_retry_delay: Duration::from_secs(1),
-            accept_retry_delay: Duration::from_secs(1),
+            listen_retry_delay: Duration::from_millis(100),
+            accept_retry_delay: Duration::from_millis(100),
         }
     }
 }
@@ -366,10 +364,11 @@ where
     Accepted: Send + 'static,
 {
     let mut listener = creator();
-    match listener.listen().await {
-        Ok(()) => Ok(listener),
-        Err(error) => Err(error),
-    }
+    listener
+        .listen()
+        .await
+        .with_context(|| format!("failed to listen on {}", listener.local_url()))?;
+    Ok(listener)
 }
 
 async fn run_listener<Accepted, H>(
@@ -384,7 +383,7 @@ async fn run_listener<Accepted, H>(
     Accepted: Send + 'static,
     H: AcceptedSocketHandler<Accepted> + ?Sized + 'static,
 {
-    let mut listen_error_count = 0;
+    let mut listen_error_count: usize = 0;
     loop {
         let registered_listener = match initial_listener.take() {
             Some(listener) => listener,
@@ -396,18 +395,15 @@ async fn run_listener<Accepted, H>(
                         RegisteredListener::new(listener, events.clone(), registry.clone())
                     }
                     Err(error) => {
-                        listen_error_count += 1;
-                        let will_retry = listen_error_count <= options.max_listen_retries;
+                        listen_error_count = listen_error_count.saturating_add(1);
                         events.emit(CoreEvent::ListenerAddFailed {
                             url: listener.local_url(),
                             error: format!("{error:?}"),
                             retry_count: listen_error_count,
-                            will_retry,
+                            will_retry: true,
                         });
                         tracing::error!(?error, ?listener, "listener listen error");
-                        if !will_retry {
-                            return;
-                        }
+                        drop(listener);
                         crate::foundation::time::sleep(options.listen_retry_delay).await;
                         continue;
                     }
@@ -415,7 +411,7 @@ async fn run_listener<Accepted, H>(
             }
         };
         let mut listener = registered_listener.listener;
-        let _registration = registered_listener.registration;
+        let registration = registered_listener.registration;
 
         loop {
             let listener_url = listener.local_url();
@@ -427,7 +423,6 @@ async fn run_listener<Accepted, H>(
                         error: format!("{error:?}"),
                     });
                     tracing::error!(?error, ?listener, "listener accept error");
-                    crate::foundation::time::sleep(options.accept_retry_delay).await;
                     break;
                 }
             };
@@ -446,6 +441,9 @@ async fn run_listener<Accepted, H>(
                 }
             });
         }
+        drop(listener);
+        drop(registration);
+        crate::foundation::time::sleep(options.accept_retry_delay).await;
     }
 }
 
@@ -615,15 +613,17 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct MockHandler {
         accepted: Mutex<Vec<usize>>,
+        accepted_notify: tokio::sync::Notify,
     }
 
     #[async_trait]
     impl AcceptedSocketHandler<usize> for MockHandler {
         async fn handle_accepted_socket(&self, accepted: usize) -> anyhow::Result<()> {
             self.accepted.lock().unwrap().push(accepted);
+            self.accepted_notify.notify_one();
             Ok(())
         }
     }
@@ -695,9 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn required_listener_reuses_successful_initial_listen() {
-        let handler = Arc::new(MockHandler {
-            accepted: Mutex::new(Vec::new()),
-        });
+        let handler = Arc::new(MockHandler::default());
         let events = Arc::new(Events::default());
         let listen_count = Arc::new(AtomicUsize::new(0));
         let drop_count = Arc::new(AtomicUsize::new(0));
@@ -708,7 +706,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 0,
             },
         );
 
@@ -729,7 +726,9 @@ mod tests {
         );
 
         manager.run().await.unwrap();
-        crate::foundation::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(1), handler.accepted_notify.notified())
+            .await
+            .expect("required listener did not handle the accepted socket");
 
         assert_eq!(listen_count.load(Ordering::Relaxed), 1);
         assert_eq!(handler.accepted.lock().unwrap().as_slice(), &[7]);
@@ -745,9 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn optional_listener_retries_until_listen_succeeds() {
-        let handler = Arc::new(MockHandler {
-            accepted: Mutex::new(Vec::new()),
-        });
+        let handler = Arc::new(MockHandler::default());
         let events = Arc::new(Events::default());
         let listen_count = Arc::new(AtomicUsize::new(0));
         let listen_results = Arc::new(Mutex::new(VecDeque::from([
@@ -761,7 +758,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 2,
             },
         );
 
@@ -782,7 +778,9 @@ mod tests {
         );
 
         manager.run().await.unwrap();
-        crate::foundation::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(1), handler.accepted_notify.notified())
+            .await
+            .expect("optional listener did not handle the accepted socket after retry");
 
         assert!(listen_count.load(Ordering::Relaxed) >= 2);
         assert_eq!(handler.accepted.lock().unwrap().as_slice(), &[3]);
@@ -797,9 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn required_listener_failure_does_not_leave_partial_tasks_running() {
-        let handler = Arc::new(MockHandler {
-            accepted: Mutex::new(Vec::new()),
-        });
+        let handler = Arc::new(MockHandler::default());
         let events = Arc::new(Events::default());
         let first_accepts = Arc::new(Mutex::new(VecDeque::from([Ok::<_, anyhow::Error>(9)])));
         let mut manager = ListenerManager::new_with_options(
@@ -808,7 +804,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 0,
             },
         );
 
@@ -840,7 +835,8 @@ mod tests {
             true,
         );
 
-        assert!(manager.run().await.is_err());
+        let error = manager.run().await.unwrap_err();
+        assert!(format!("{error:#}").contains("mock://second"));
         crate::foundation::time::sleep(Duration::from_millis(20)).await;
         assert!(handler.accepted.lock().unwrap().is_empty());
         assert!(
@@ -871,7 +867,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 0,
             },
         );
 
@@ -992,7 +987,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 0,
             },
         );
         let accepts = Arc::new(Mutex::new(VecDeque::from([Ok::<_, anyhow::Error>(
@@ -1025,9 +1019,7 @@ mod tests {
     async fn stop_interrupts_required_listener_startup() {
         let started = Arc::new(tokio::sync::Notify::new());
         let mut manager = ListenerManager::new_with_events(
-            Arc::new(MockHandler {
-                accepted: Mutex::new(Vec::new()),
-            }),
+            Arc::new(MockHandler::default()),
             Arc::new(Events::default()),
         );
         let listener_started = started.clone();
@@ -1055,12 +1047,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listen_retry_exhaustion_keeps_in_flight_handler_tasks_until_manager_drop() {
+    async fn listen_recovery_keeps_in_flight_handler_tasks_until_manager_drop() {
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
-        let listen_results = Arc::new(Mutex::new(VecDeque::from([
-            Ok(()),
-            Err(anyhow::anyhow!("bind failed")),
-        ])));
+        let listen_results = Arc::new(Mutex::new(
+            std::iter::once(Ok(()))
+                .chain((0..8).map(|_| Err(anyhow::anyhow!("bind failed"))))
+                .collect::<VecDeque<_>>(),
+        ));
         let accepts = Arc::new(Mutex::new(VecDeque::from([
             Ok::<_, anyhow::Error>(DropSignal(Some(drop_tx))),
             Err(anyhow::anyhow!("accept failed")),
@@ -1072,7 +1065,6 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
-                max_listen_retries: 0,
             },
         );
         let listener_results = listen_results.clone();
@@ -1080,7 +1072,7 @@ mod tests {
         manager.add_listener(
             move || {
                 Box::new(DropSignalListener {
-                    url: "mock://retry-exhausted".parse().unwrap(),
+                    url: "mock://retrying".parse().unwrap(),
                     listen_results: listener_results.clone(),
                     accepts: listener_accepts.clone(),
                 })
@@ -1091,15 +1083,22 @@ mod tests {
         manager.run().await.unwrap();
         crate::foundation::time::timeout(Duration::from_secs(1), async {
             loop {
-                if events.events.lock().unwrap().iter().any(|event| {
-                    matches!(
+                let recovered = {
+                    let events = events.events.lock().unwrap();
+                    assert!(events.iter().all(|event| !matches!(
                         event,
                         CoreEvent::ListenerAddFailed {
                             will_retry: false,
                             ..
                         }
-                    )
-                }) {
+                    )));
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, CoreEvent::ListenerAdded { .. }))
+                        .count()
+                        == 2
+                };
+                if recovered {
                     break;
                 }
                 crate::foundation::time::sleep(Duration::from_millis(1)).await;

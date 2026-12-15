@@ -133,6 +133,7 @@ fn dump_netlink_messages<T: NetlinkDecode>(
     receive_netlink_dump(builder)
 }
 
+#[derive(Default)]
 pub struct NetlinkIfConfiger {}
 
 impl NetlinkIfConfiger {
@@ -152,6 +153,38 @@ impl NetlinkIfConfiger {
             }
         }
         Err(Error::NotFound)
+    }
+
+    pub(crate) fn restore_missing_ipv4(
+        name: &str,
+        index: u32,
+        ip: Ipv4Inet,
+    ) -> Result<bool, Error> {
+        if Self::list_addresses(name)?.contains(&ip.into()) {
+            return Ok(false);
+        }
+        // Use the original ifindex: a replacement interface may reuse the name.
+        Self::add_ipv4_at_index(index, ip.address(), ip.network_length())?;
+        Ok(true)
+    }
+
+    fn add_ipv4_at_index(index: u32, address: Ipv4Addr, cidr_prefix: u8) -> Result<(), Error> {
+        let broadcast = if cidr_prefix == 32 {
+            address
+        } else {
+            let ip_addr = u32::from(address);
+            Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr)
+        };
+        let message =
+            AddressMessage::new(libc::AF_INET as u8, index, cidr_prefix, IpAddr::V4(address))
+                .local(IpAddr::V4(address))
+                .broadcast(broadcast);
+        let request = message_request(
+            RTM_NEWADDR,
+            NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
+            &message,
+        )?;
+        send_netlink_req_and_wait_ack(request)
     }
 
     fn remove_one_ip(name: &str, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
@@ -335,6 +368,27 @@ impl NetlinkIfConfiger {
             })
             .collect())
     }
+
+    fn ipv4_route_message(
+        ifindex: u32,
+        address: Ipv4Addr,
+        cidr_prefix: u8,
+        cost: Option<i32>,
+        source_hint: Option<Ipv4Addr>,
+    ) -> RouteMessage {
+        let mut builder = RouteMessageBuilder::new(libc::AF_INET as u8)
+            .destination(IpAddr::V4(address), cidr_prefix)
+            .oif(ifindex)
+            .priority(cost.unwrap_or(65535) as u32)
+            .table(libc::RT_TABLE_MAIN.into())
+            .static_protocol()
+            .universe_scope()
+            .route_type(RouteType::Unicast);
+        if let Some(source_hint) = source_hint {
+            builder = builder.preferred_source(IpAddr::V4(source_hint));
+        }
+        builder.build()
+    }
 }
 
 #[async_trait]
@@ -346,15 +400,25 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         cidr_prefix: u8,
         cost: Option<i32>,
     ) -> Result<(), Error> {
-        let message = RouteMessageBuilder::new(libc::AF_INET as u8)
-            .destination(IpAddr::V4(address), cidr_prefix)
-            .oif(Self::get_interface_index(name)?)
-            .priority(cost.unwrap_or(65535) as u32)
-            .table(libc::RT_TABLE_MAIN.into())
-            .static_protocol()
-            .universe_scope()
-            .route_type(RouteType::Unicast)
-            .build();
+        self.add_ipv4_route_with_source_hint(name, address, cidr_prefix, cost, None)
+            .await
+    }
+
+    async fn add_ipv4_route_with_source_hint(
+        &self,
+        name: &str,
+        address: Ipv4Addr,
+        cidr_prefix: u8,
+        cost: Option<i32>,
+        source_hint: Option<Ipv4Addr>,
+    ) -> Result<(), Error> {
+        let message = NetlinkIfConfiger::ipv4_route_message(
+            NetlinkIfConfiger::get_interface_index(name)?,
+            address,
+            cidr_prefix,
+            cost,
+            source_hint,
+        );
         let request = message_request(
             RTM_NEWROUTE,
             NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
@@ -380,6 +444,8 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
             if destination == IpAddr::V4(address)
                 && msg.dst_len() == cidr_prefix
                 && msg.oif() == Some(ifidx)
+                && msg.protocol() == libc::RTPROT_STATIC
+                && msg.table_id()? == u32::from(libc::RT_TABLE_MAIN)
             {
                 let request = message_request(RTM_DELROUTE, NLM_F_ACK | NLM_F_REQUEST, &msg)?;
                 send_netlink_req_and_wait_ack(request)?;
@@ -390,32 +456,35 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         Ok(())
     }
 
+    async fn remove_ipv4_route_with_cost_and_source_hint(
+        &self,
+        name: &str,
+        address: Ipv4Addr,
+        cidr_prefix: u8,
+        cost: Option<i32>,
+        source_hint: Option<Ipv4Addr>,
+    ) -> Result<(), Error> {
+        let message = Self::ipv4_route_message(
+            Self::get_interface_index(name)?,
+            address,
+            cidr_prefix,
+            cost,
+            source_hint,
+        );
+        let request = message_request(RTM_DELROUTE, NLM_F_ACK | NLM_F_REQUEST, &message)?;
+        match send_netlink_req_and_wait_ack(request) {
+            Err(Error::IOError(err)) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            result => result,
+        }
+    }
+
     async fn add_ipv4_ip(
         &self,
         name: &str,
         address: Ipv4Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let broadcast = if cidr_prefix == 32 {
-            address
-        } else {
-            let ip_addr = u32::from(address);
-            Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr)
-        };
-        let message = AddressMessage::new(
-            libc::AF_INET as u8,
-            Self::get_interface_index(name)?,
-            cidr_prefix,
-            IpAddr::V4(address),
-        )
-        .local(IpAddr::V4(address))
-        .broadcast(broadcast);
-        let request = message_request(
-            RTM_NEWADDR,
-            NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
-            &message,
-        )?;
-        send_netlink_req_and_wait_ack(request)
+        Self::add_ipv4_at_index(Self::get_interface_index(name)?, address, cidr_prefix)
     }
 
     async fn set_link_status(&self, name: &str, up: bool) -> Result<(), Error> {
@@ -527,6 +596,8 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
             if destination == IpAddr::V6(address)
                 && msg.dst_len() == cidr_prefix
                 && msg.oif() == Some(ifidx)
+                && msg.protocol() == libc::RTPROT_STATIC
+                && msg.table_id()? == u32::from(libc::RT_TABLE_MAIN)
             {
                 let request = message_request(RTM_DELROUTE, NLM_F_ACK | NLM_F_REQUEST, &msg)?;
                 send_netlink_req_and_wait_ack(request)?;
@@ -694,6 +765,116 @@ mod tests {
             .filter_map(|route| route.destination().copied())
             .collect::<Vec<_>>();
         assert!(!routes.contains(&IpAddr::V4("10.5.5.0".parse().unwrap())));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_ipv4_route_with_source_hint_keeps_other_metric() {
+        let iface = test_iface_name("rm");
+        let _link = ScopedDummyLink::new(&iface);
+        let ifcfg = NetlinkIfConfiger {};
+        let address = "10.231.1.1".parse().unwrap();
+        let destination = "10.99.0.0".parse().unwrap();
+
+        ifcfg.add_ipv4_ip(&iface, address, 24).await.unwrap();
+        for cost in [123, 124] {
+            ifcfg
+                .add_ipv4_route_with_source_hint(&iface, destination, 24, Some(cost), Some(address))
+                .await
+                .unwrap();
+        }
+
+        ifcfg
+            .remove_ipv4_route_with_cost_and_source_hint(
+                &iface,
+                destination,
+                24,
+                Some(123),
+                Some(address),
+            )
+            .await
+            .unwrap();
+        let routes = run_cmd(&format!("ip -4 route show 10.99.0.0/24 dev {iface}"));
+        assert!(!routes.contains("metric 123"));
+        assert!(routes.contains("metric 124"));
+
+        ifcfg
+            .remove_ipv4_route_with_cost_and_source_hint(
+                &iface,
+                destination,
+                24,
+                Some(123),
+                Some(address),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_route_keeps_policy_table_routes() {
+        let iface = test_iface_name("pt");
+        let _link = ScopedDummyLink::new(&iface);
+        let ifcfg = NetlinkIfConfiger {};
+        let v4 = "192.0.2.241".parse().unwrap();
+        let v6 = "2001:db8:2416::1".parse().unwrap();
+        let prefixes = [("-4", "192.0.2.241/32"), ("-6", "2001:db8:2416::1/128")];
+        let tables = [("100", "static"), ("101", "boot"), ("1000", "static")];
+
+        ifcfg.add_ipv4_route(&iface, v4, 32, None).await.unwrap();
+        ifcfg.add_ipv6_route(&iface, v6, 128, None).await.unwrap();
+        for (family, prefix) in prefixes {
+            for (table, proto) in tables {
+                run_cmd(&format!(
+                    "ip {family} route add {prefix} dev {iface} metric 65535 proto {proto} table {table}"
+                ));
+            }
+        }
+
+        // Retry after removal to cover either kernel dump order.
+        for _ in 0..2 {
+            ifcfg.remove_ipv4_route(&iface, v4, 32).await.unwrap();
+            ifcfg.remove_ipv6_route(&iface, v6, 128).await.unwrap();
+            for (family, prefix) in prefixes {
+                let show = |table| {
+                    run_cmd(&format!(
+                        "ip {family} route show table {table} dev {iface} exact {prefix}"
+                    ))
+                };
+                assert!(show("main").is_empty(), "{prefix} left in main");
+                for (table, _) in tables {
+                    assert!(!show(table).is_empty(), "{prefix} missing from {table}");
+                }
+            }
+        }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_route_keeps_kernel_connected_route() {
+        let iface = test_iface_name("kr");
+        let _link = ScopedDummyLink::new(&iface);
+        let ifcfg = NetlinkIfConfiger {};
+        run_cmd(&format!("ip addr add 10.144.144.1/24 dev {iface}"));
+        run_cmd(&format!("ip -6 addr add fd00:2621::1/64 dev {iface} nodad"));
+
+        // A peer advertises the local subnet: the route is added next to the kernel's one.
+        let v4 = "10.144.144.0".parse().unwrap();
+        let v6 = "fd00:2621::".parse().unwrap();
+        ifcfg.add_ipv4_route(&iface, v4, 24, None).await.unwrap();
+        ifcfg.add_ipv6_route(&iface, v6, 64, None).await.unwrap();
+
+        ifcfg.remove_ipv4_route(&iface, v4, 24).await.unwrap();
+        ifcfg.remove_ipv6_route(&iface, v6, 64).await.unwrap();
+
+        let v4_routes = run_cmd(&format!("ip -4 route show 10.144.144.0/24 dev {iface}"));
+        let v6_routes = run_cmd(&format!("ip -6 route show fd00:2621::/64 dev {iface}"));
+        for routes in [&v4_routes, &v6_routes] {
+            assert!(
+                routes.contains("proto kernel") && !routes.contains("metric 65535"),
+                "IPv4:\n{v4_routes}IPv6:\n{v6_routes}"
+            );
+        }
     }
 
     #[serial_test::serial]

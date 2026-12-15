@@ -8,6 +8,7 @@ pub mod dns_server;
 pub mod factory;
 pub mod host;
 pub mod host_resources;
+pub(crate) mod runtime_executor;
 pub(crate) mod runtime_host;
 #[cfg(test)]
 pub(crate) mod test_instance;
@@ -18,6 +19,9 @@ pub(crate) mod listeners;
 
 #[cfg(feature = "public-ipv6-provider")]
 pub(crate) mod public_ipv6_provider;
+
+#[cfg(feature = "tun")]
+pub mod shared_virtual_nic;
 
 #[cfg(feature = "tun")]
 pub mod virtual_nic;

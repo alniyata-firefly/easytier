@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => {
       info: { map: { [instanceId]: networkInfo.get(instanceId) } },
     })),
     consumeVpnTileAction: vi.fn(async () => ({})),
+    getMobileTunConfig: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => { throw new Error('unknown command get_mobile_tun_config') }),
     getConfig: vi.fn(async (instanceId: string) => configs.get(instanceId)),
     getLocalVpnStatus: vi.fn<() => Promise<Record<string, unknown> | null>>(async () => null),
     isLocalVpnConnected: vi.fn(async () => false),
@@ -56,6 +57,7 @@ vi.mock('./backend', () => ({
   collectNetworkInfo: mocks.collectNetworkInfo,
   getLocalVpnStatus: mocks.getLocalVpnStatus,
   isLocalVpnConnected: mocks.isLocalVpnConnected,
+  getMobileTunConfig: mocks.getMobileTunConfig,
   getConfig: mocks.getConfig,
   listNetworkInstanceIds: mocks.listNetworkInstanceIds,
   setTunFd: mocks.setTunFd,
@@ -107,6 +109,7 @@ beforeEach(() => {
   mocks.collectNetworkInfo.mockClear()
   mocks.consumeVpnTileAction.mockReset()
   mocks.consumeVpnTileAction.mockResolvedValue({})
+  mocks.getMobileTunConfig.mockReset().mockRejectedValue(new Error('unknown command get_mobile_tun_config'))
   mocks.getConfig.mockClear()
   mocks.getLocalVpnStatus.mockReset().mockResolvedValue(null)
   mocks.isLocalVpnConnected.mockReset().mockResolvedValue(false)
@@ -1718,5 +1721,31 @@ describe('Android VPN native boundaries', () => {
     expect(new Set(mocks.startVpn.mock.calls.map(([request]) => request.requestId)).size).toBe(10)
     expect(mocks.setTunFd).toHaveBeenCalledTimes(10)
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+
+describe('shared mobile TUN configuration', () => {
+  it('installs both address families and routes from every accepted network', async () => {
+    const vpn = await loadVpnModule()
+    setConfig('primary'); setReady('primary', '10.8.0.2')
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['primary', 'secondary'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: ['primary', 'secondary'], rejected: [],
+      addresses: ['fd77::2/64', '10.9.0.2/24', '10.8.0.2/24'],
+      routes: ['10.8.0.0/24', '10.9.0.0/24', 'fd77::/64'], dns: '100.100.100.101',
+    })
+    await vpn.onNetworkInstanceChange('primary')
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addr: '10.8.0.2/24', ipv4Addrs: ['10.8.0.2/24', '10.9.0.2/24', 'fd77::2/64'],
+      routes: ['10.8.0.0/24', '10.9.0.0/24', 'fd77::/64'],
+    }))
+  })
+  it('does not hide a native aggregate configuration failure by starting a partial VPN', async () => {
+    const vpn = await loadVpnModule()
+    setConfig('primary'); setReady('primary', '10.8.0.2')
+    mocks.getMobileTunConfig.mockRejectedValue(new Error('overlapping networks'))
+    await expect(vpn.onNetworkInstanceChange('primary', { strict: true })).rejects.toThrow('overlapping networks')
+    expect(mocks.startVpn).not.toHaveBeenCalled()
   })
 })

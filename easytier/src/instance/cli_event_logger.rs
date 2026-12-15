@@ -162,7 +162,7 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
         GlobalCtxEvent::Connecting(dst) => {
             let dst = easytier_core::connectivity::manual::redacted_endpoint_url(&dst);
             event!(
-                info,
+                debug,
                 category: "CONNECTION",
                 %dst,
                 "[{}] connecting to peer",
@@ -172,7 +172,7 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
         GlobalCtxEvent::ConnectError(dst, ip_version, error) => {
             let dst = safe_endpoint_text(&dst);
             event!(
-                info,
+                debug,
                 category: "CONNECTION",
                 dst,
                 ip_version,
@@ -207,6 +207,12 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
         }
         GlobalCtxEvent::DhcpIpv4Conflicted(ip) => {
             event!(info, ?ip, "[{}] dhcp ip conflict", instance_id);
+        }
+        GlobalCtxEvent::DhcpIpv6Changed(old, new) => {
+            event!(info, ?old, ?new, "[{}] dhcp ipv6 changed", instance_id);
+        }
+        GlobalCtxEvent::DhcpIpv6Conflicted(ip) => {
+            event!(info, ?ip, "[{}] dhcp ipv6 conflict", instance_id);
         }
         GlobalCtxEvent::PublicIpv6Changed(old, new) => {
             event!(info, ?old, ?new, "[{}] public ipv6 changed", instance_id);

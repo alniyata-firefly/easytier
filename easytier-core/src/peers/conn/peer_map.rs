@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     config::PeerId,
+    foundation::small_map_shard_amount,
     packet::ZCPacket,
     peers::{
         context::{ArcPeerContext, NetworkIdentity, PeerEvent},
@@ -32,7 +33,7 @@ use super::{
 };
 use crate::peers::{
     PacketRecvChan,
-    route::{ArcRoute, NextHopPolicy},
+    route::{ArcRoute, NextHopPolicy, RoutePeerIdentity},
 };
 
 pub struct PeerMap {
@@ -45,6 +46,11 @@ pub struct PeerMap {
 }
 
 impl PeerMap {
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn local_packet_sender(&self) -> PacketRecvChan {
+        self.packet_send.clone()
+    }
+
     pub(crate) fn new(
         packet_send: PacketRecvChan,
         context: ArcPeerContext,
@@ -53,7 +59,7 @@ impl PeerMap {
         PeerMap {
             context,
             my_peer_id,
-            peer_map: DashMap::new(),
+            peer_map: DashMap::with_shard_amount(small_map_shard_amount()),
             packet_send,
             routes: RwLock::new(Vec::new()),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -66,7 +72,13 @@ impl PeerMap {
         self.context.issue_event(PeerEvent::PeerAdded(peer_id));
     }
 
-    pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
+    pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
+        if let Some(slots) = self.context.send_queue_slots() {
+            peer_conn.set_network_queue_slots(slots);
+        }
+        if let Some(counter) = self.context.send_queue_full_counter() {
+            peer_conn.set_send_queue_full_counter(counter);
+        }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
         let no_entry = self.peer_map.get(&peer_id).is_none();
@@ -192,7 +204,11 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        if self.has_peer(dst_peer_id) && matches!(policy, NextHopPolicy::LeastHop) {
+        if matches!(policy, NextHopPolicy::LeastHop)
+            && self
+                .get_peer_by_id(dst_peer_id)
+                .is_some_and(|peer| peer.has_live_conns())
+        {
             return Some(dst_peer_id);
         }
 
@@ -263,6 +279,18 @@ impl PeerMap {
         for route in self.routes.read().await.iter() {
             if let Some(info) = route.get_peer_info(peer_id).await {
                 return Some(info);
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn get_route_peer_identity(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<RoutePeerIdentity> {
+        for route in self.routes.read().await.iter() {
+            if let Some(identity) = route.get_peer_identity(peer_id).await {
+                return Some(identity);
             }
         }
         None
@@ -452,12 +480,12 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
                 break;
             }
         }
-        let Some(min_lat) = conns
-            .into_iter()
-            .flatten()
-            .map(|conn| conn.stats.as_ref().unwrap().latency_us)
-            .min()
-        else {
+        let Some(min_lat) = min_measured_latency_us(
+            conns
+                .into_iter()
+                .flatten()
+                .map(|conn| conn.stats.as_ref().unwrap().latency_us),
+        ) else {
             continue;
         };
 
@@ -469,4 +497,211 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
         );
     }
     ret
+}
+
+/// Lowest latency among the connections that already have a latency sample.
+///
+/// A freshly established connection reports `latency_us == 0` until its first
+/// ping completes. Treating that as a real value would advertise the peer as
+/// 1 ms away to the peer center, so latency-first routing could detour through
+/// a slow or lossy link until the next report. Unmeasured connections are
+/// skipped instead; a peer with none measured is left out of the report and is
+/// reported once its first sample arrives, because the peer list changes then.
+fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Option<u64> {
+    latencies_us.into_iter().filter(|lat| *lat > 0).min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        packet::{FlowKey, PacketType},
+        peers::{
+            conn::peer_session::PeerSessionStore,
+            create_packet_recv_chan,
+            foreign_network::client::ForeignNetworkClient,
+            peer_manager::send_msg_internal,
+            recv_packet_envelope_from_chan,
+            relay_peer_map::new_relay_peer_map,
+            route::{Route, RouteInterfaceBox},
+            test_support::NoopPeerContext,
+        },
+        proto::common::PeerFeatureFlag,
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+    use std::time::Duration;
+
+    struct TestRelayRoute(Option<RoutePeerInfo>);
+
+    #[async_trait::async_trait]
+    impl Route for TestRelayRoute {
+        async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+            Ok(0)
+        }
+
+        async fn close(&self) {}
+
+        async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+            (peer_id == 2).then_some(3)
+        }
+
+        async fn list_routes(&self) -> Vec<CoreRoute> {
+            Vec::new()
+        }
+
+        async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+            BTreeSet::new()
+        }
+
+        async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+            BTreeSet::new()
+        }
+
+        async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+            self.0.clone()
+        }
+
+        async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
+            self.0.as_ref().map(RoutePeerIdentity::from)
+        }
+
+        async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+            quanta::Instant::now()
+        }
+
+        fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+            Arc::new(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn route_identity_uses_the_first_peer_record_even_if_its_key_is_invalid() {
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, Arc::new(NoopPeerContext::default()), 1);
+        for (pubkey, is_credential_peer) in [(vec![2; 32], false), (vec![3; 31], true)] {
+            let info = RoutePeerInfo {
+                peer_id: 2,
+                noise_static_pubkey: pubkey,
+                feature_flag: Some(PeerFeatureFlag {
+                    is_credential_peer,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            peers.add_route(Arc::new(TestRelayRoute(Some(info)))).await;
+        }
+        peers.add_route(Arc::new(TestRelayRoute(None))).await;
+
+        let identity = peers.get_route_peer_identity(2).await.unwrap();
+        assert_eq!(identity.peer_id, 2);
+        assert!(identity.is_credential_peer);
+        assert!(identity.noise_static_pubkey.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_peer_uses_relay_before_periodic_cleanup() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
+        let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));
+        let sessions = Arc::new(PeerSessionStore::new());
+        let relay = new_relay_peer_map(
+            peers.clone(),
+            Some(foreign.clone()),
+            context.clone(),
+            1,
+            sessions.clone(),
+        );
+        peers.add_route(Arc::new(TestRelayRoute(None))).await;
+
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let mut remote_conns = Vec::new();
+        let mut direct_conn_ids = Vec::new();
+        for peer_id in [2, 3] {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
+            let mut server = PeerConn::new(peer_id, context.clone(), right, sessions.clone());
+            let (left, right) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(())),
+            );
+            left.unwrap();
+            right.unwrap();
+            server.start_recv_loop(sender.clone()).await;
+            direct_conn_ids.push(client.get_conn_id());
+            peers.add_new_peer_conn(client).await.unwrap();
+            remote_conns.push(server);
+        }
+
+        for (direct, next_hop, remote_index) in [(true, 2, 0), (false, 3, 1)] {
+            if !direct {
+                peers.close_peer_conn(2, &direct_conn_ids[0]).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while peers.get_peer_by_id(2).unwrap().has_live_conns() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Keep the empty Peer in the map: no periodic cleanup runs here.
+                assert!(peers.has_peer(2));
+            }
+            assert_eq!(
+                peers.get_gateway_peer_id(2, NextHopPolicy::LeastHop).await,
+                Some(next_hop)
+            );
+            for flow_key in [
+                None,
+                Some(FlowKey {
+                    src: ([10, 0, 0, 1], 1234).into(),
+                    dst: ([10, 0, 0, 2], 5000).into(),
+                    protocol: 6,
+                }),
+            ] {
+                for p2p_only in [true, false] {
+                    let mut packet = ZCPacket::new_with_payload(b"business data");
+                    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                    packet.flow_hash = flow_key.map(Into::into);
+                    let result =
+                        send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
+                            .await;
+                    if !direct && p2p_only {
+                        assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
+                        continue;
+                    }
+                    result.unwrap();
+                    let envelope = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        recv_packet_envelope_from_chan(&mut receiver),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let (packet, ingress) = envelope.into_parts();
+                    assert_eq!(packet.payload(), b"business data");
+                    assert_eq!(
+                        ingress.peer_connection().unwrap().1,
+                        remote_conns[remote_index].get_conn_id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unmeasured_connections_are_not_reported_as_fastest() {
+        assert_eq!(min_measured_latency_us([0, 306_000]), Some(306_000));
+        assert_eq!(min_measured_latency_us([306_000, 0, 93_000]), Some(93_000));
+    }
+
+    #[test]
+    fn peer_without_measured_connection_is_skipped() {
+        assert_eq!(min_measured_latency_us([0, 0]), None);
+        assert_eq!(min_measured_latency_us([]), None);
+    }
+
+    #[test]
+    fn sub_millisecond_lan_latency_is_still_reported() {
+        assert_eq!(min_measured_latency_us([400]), Some(400));
+    }
 }

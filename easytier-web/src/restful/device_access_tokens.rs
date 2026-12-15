@@ -46,7 +46,7 @@ async fn list(
     local_only(&config)?;
     let tokens = service
         .db
-        .list_device_access_tokens(authed_user_id(&auth)?)
+        .list_device_access_tokens(authed_user_id(&auth).await?)
         .await
         .map_err(convert_db_error)?;
     Ok(Json(ListResponse { tokens }))
@@ -71,7 +71,7 @@ async fn create(
             Json(other_error("Invalid label or token lifetime")),
         ));
     }
-    let owner = authed_user_id(&auth)?;
+    let owner = authed_user_id(&auth).await?;
     if let Some(machine_id) = req.machine_id {
         if service
             .db
@@ -115,7 +115,7 @@ async fn rotate(
     Path(id): Path<Uuid>,
 ) -> Result<Json<IssuedDeviceAccessToken>, HttpHandleError> {
     local_only(&config)?;
-    let owner = authed_user_id(&auth)?;
+    let owner = authed_user_id(&auth).await?;
     let id = id.to_string();
     if service
         .db
@@ -159,7 +159,7 @@ async fn revoke(
     Path(id): Path<Uuid>,
 ) -> Result<Json<DeviceAccessTokenInfo>, HttpHandleError> {
     local_only(&config)?;
-    let owner = authed_user_id(&auth)?;
+    let owner = authed_user_id(&auth).await?;
     let id = id.to_string();
     let info = service
         .db

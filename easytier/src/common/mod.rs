@@ -20,9 +20,9 @@ pub mod process_config;
 pub mod stun;
 #[cfg(feature = "management")]
 pub mod tracing_rolling_appender;
+pub(crate) mod uplink;
 #[cfg(feature = "upnp")]
 pub mod upnp;
-pub(crate) mod uplink;
 
 pub use machine_id::{MachineIdOptions, resolve_machine_id};
 

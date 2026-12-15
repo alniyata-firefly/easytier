@@ -6,6 +6,7 @@ export type NodeParameterIssue = { path: string; key: string; values?: Record<st
 export const MAX_VPN_PORTAL_CLIENTS = 64;
 export const UINT64_MAX = (1n << 64n) - 1n;
 export const NODE_BOOLEAN_FLAGS = [
+    'enable_udp_fec', 'enable_udp_fec_kcp', 'enable_udp_fec_quic', 'dhcpv6',
     'latency_first', 'use_smoltcp', 'disable_ipv6', 'ipv6_public_addr_auto',
     'enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input',
     'disable_p2p', 'p2p_only', 'lazy_p2p', 'bind_device', 'no_tun', 'enable_exit_node',
@@ -134,7 +135,7 @@ export function validateNodeParameters(value: NodeConfigRecord): NodeParameterIs
         if (present(value[key]) && typeof value[key] !== 'boolean') add(key, 'errors.boolean');
     }
     if (value.data_compress_algo !== undefined && value.data_compress_algo !== null
-        && value.data_compress_algo !== 1 && value.data_compress_algo !== 2) add('data_compress_algo', 'errors.compression');
+        && value.data_compress_algo !== 1 && value.data_compress_algo !== 2 && value.data_compress_algo !== 3) add('data_compress_algo', 'errors.compression');
     if (value.uplink !== undefined && value.uplink !== null) {
         const uplink = value.uplink;
         if (!isConfigRecord(uplink)) add('uplink', 'errors.object');

@@ -60,3 +60,6 @@ export const isLocalVpnConnected = () => invoke<boolean>('is_local_vpn_connected
 export const getLocalVpnStatus = () => invoke<VpnStatusResponse | null>('get_local_vpn_status')
 
 export async function getNetworkInterfaces(instanceId?: string) { return normalizeUplinkInventory(await invoke('get_network_interfaces', { instanceId })) }
+
+export interface MobileTunConfig { instance_ids: string[]; addresses: string[]; routes: string[]; dns?: string; rejected: { instance_id: string; error: string }[] }
+export const getMobileTunConfig = (instanceIds: string[]) => invoke<MobileTunConfig>('get_mobile_tun_config', { instanceIds })

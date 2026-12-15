@@ -37,10 +37,10 @@ use crate::{
         CompressorAlgo, PacketType, ZCPacket,
         compressor::{Compressor as _, DefaultCompressor},
     },
-    proto::common::{FlagsInConfig, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
+    proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
     proto::core_peer::peer::{ListPublicIpv6InfoResponse, PeerConnInfo, Route as CoreRoute},
     tunnel::{
-        Tunnel,
+        Tunnel, TunnelError,
         encrypt::{
             Encryptor, NullCipher, create_encryptor, derive_key_128, derive_key_256,
             validate_algorithm,
@@ -50,12 +50,12 @@ use crate::{
 
 use super::{
     BoxNicPacketFilter, BoxPeerPacketFilter, PacketRecvChanReceiver, PeerConnectionOrigin,
-    PeerPacketFilter, PeerPacketIngress,
+    PeerPacketFilter, PeerPacketFilterResult, PeerPacketIngress,
     acl::AclFilter,
     conn::{
         peer_conn::{PeerConn, PeerConnId},
         peer_map::{PeerMap, direct_peer_info},
-        peer_session::PeerSessionStore,
+        peer_session::{ADMISSION_TIMEOUT, PeerSessionStore},
     },
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
@@ -98,6 +98,7 @@ pub struct PeerSnapshot {
 pub struct NodeSnapshot {
     pub peer_id: PeerId,
     pub ipv4_addr: Option<cidr::Ipv4Inet>,
+    pub ipv6_addr: Option<cidr::Ipv6Inet>,
     pub proxy_networks: Vec<ProxyNetworkConfig>,
     pub hostname: String,
     pub stun_info: StunInfo,
@@ -163,8 +164,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
-            self.encryptor
-                .encrypt(&mut msg)
+            msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
         // send to self and this packet will be forwarded in peer_recv loop
@@ -213,14 +213,14 @@ pub struct PortablePeerManagerConfig {
     ///
     /// This is explicit because those contexts participate in the same
     /// handshake as the parent but do not inherit all parent policy flags.
-    pub foreign_context_default_flags: FlagsInConfig,
+    pub foreign_context_default_flags: Flags,
 }
 
 impl PortablePeerManagerConfig {
     pub fn new(mut runtime: PeerRuntimeConfig) -> Self {
         let policy = &runtime.core.peer_policy;
         let traffic = &runtime.core.traffic;
-        let flags = FlagsInConfig {
+        let flags = Flags {
             enable_encryption: policy.encryption_required,
             encryption_algorithm: crate::config::EncryptionAlgorithm::default().to_string(),
             disable_p2p: !policy.p2p_enabled,
@@ -282,6 +282,9 @@ fn retain_runtime_owned_peer_state(
     next_peer.runtime.stun_info = current.peer.runtime.stun_info.clone();
     if current.services.dhcp_ipv4 && next.services.dhcp_ipv4 {
         next_peer.runtime.core.routes.ipv4 = current.peer.runtime.core.routes.ipv4.clone();
+    }
+    if current.services.dhcp_ipv6 && next.services.dhcp_ipv6 {
+        next_peer.runtime.core.routes.ipv6 = current.peer.runtime.core.routes.ipv6.clone();
     }
 }
 
@@ -453,7 +456,7 @@ struct NicPacketProcessor {
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for NicPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
             if hdr.is_encrypted() || hdr.is_compressed() {
@@ -464,7 +467,7 @@ impl PeerPacketFilter for NicPacketProcessor {
                     compressed = hdr.is_compressed(),
                     "dropping packet before nic because it is not fully decoded"
                 );
-                return None;
+                return PeerPacketFilterResult::Consumed;
             }
             tracing::trace!(?packet, "send packet to nic channel");
             if let Err(error) = self
@@ -476,9 +479,9 @@ impl PeerPacketFilter for NicPacketProcessor {
                     "dropping packet because nic channel cannot accept it"
                 );
             }
-            None
+            PeerPacketFilterResult::Consumed
         } else {
-            Some(packet)
+            PeerPacketFilterResult::Pass(packet)
         }
     }
 }
@@ -489,16 +492,16 @@ struct PeerRpcPacketProcessor {
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for PeerRpcPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::TaRpc as u8
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
             self.peer_rpc_tspt_sender.send(packet).unwrap();
-            None
+            PeerPacketFilterResult::Consumed
         } else {
-            Some(packet)
+            PeerPacketFilterResult::Pass(packet)
         }
     }
 }
@@ -956,7 +959,7 @@ impl PeerManagerCore {
         is_secure_mode_enabled: bool,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Vec<IpAddr>,
-        foreign_context_default_flags: FlagsInConfig,
+        foreign_context_default_flags: Flags,
         foreign_rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     ) -> Self {
         let stats_manager = core_context.stats_manager();
@@ -1265,6 +1268,7 @@ impl PeerManagerCore {
         NodeSnapshot {
             peer_id: self.my_peer_id,
             ipv4_addr: self.context.ipv4(),
+            ipv6_addr: self.context.ipv6(),
             proxy_networks: self.context.proxy_networks(),
             hostname: self.context.hostname(),
             stun_info: self.context.stun_info(),
@@ -1306,6 +1310,18 @@ impl PeerManagerCore {
         self.get_route().list_foreign_network_info().await
     }
 
+    /// Whether the foreign network peer map can route back to `peer_id`.
+    #[doc(hidden)]
+    pub async fn foreign_network_has_gateway(
+        &self,
+        network_name: &str,
+        peer_id: PeerId,
+    ) -> Option<bool> {
+        self.foreign_network_manager
+            .has_gateway_for_peer(network_name, peer_id)
+            .await
+    }
+
     pub async fn list_foreign_network_infos(
         &self,
         include_trusted_keys: bool,
@@ -1323,6 +1339,22 @@ impl PeerManagerCore {
         self.acl_filter.get_stats()
     }
 
+    /// Bytes charged by the foreign network forward limiter, if configured.
+    #[doc(hidden)]
+    pub fn foreign_forward_metered_bytes(&self, network_name: &str) -> Option<u64> {
+        self.context
+            .foreign_forward_limiter(network_name)
+            .map(|limiter| limiter.metered_bytes())
+    }
+
+    /// Bytes charged by the instance-wide receive limiter, if configured.
+    #[doc(hidden)]
+    pub fn instance_recv_metered_bytes(&self) -> Option<u64> {
+        self.context
+            .recv_limiter("", false)
+            .map(|limiter| limiter.metered_bytes())
+    }
+
     pub fn acl_filter(&self) -> Arc<AclFilter> {
         self.acl_filter.clone()
     }
@@ -1331,6 +1363,16 @@ impl PeerManagerCore {
         &self,
         config: CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<Arc<CoreInstanceRuntimeConfig>> {
+        self.update_runtime_config_with(config, || ())
+            .await
+            .map(|(published, ())| published)
+    }
+
+    pub(crate) async fn update_runtime_config_with<T>(
+        &self,
+        config: CoreInstanceRuntimeConfig,
+        before_publish: impl FnOnce() -> T,
+    ) -> anyhow::Result<(Arc<CoreInstanceRuntimeConfig>, T)> {
         let _update = self.runtime_config_update.lock().await;
         let current = self.runtime_config.snapshot();
         let refresh_acl_groups = current.peer.peer_group_memberships
@@ -1340,6 +1382,9 @@ impl PeerManagerCore {
         let next_acl = reload_acl.then(|| config.services.acl.clone());
         let next_built_acl = next_acl.as_ref().map(AclRuleConfig::build).transpose()?;
 
+        // Commit prepared host resources only after all fallible validation,
+        // with no cancellation point before publishing their configuration.
+        let committed = before_publish();
         self.set_avoid_relay_data_preference(config.peer.avoid_relay_data_preference);
         let published = self
             .runtime_config
@@ -1352,7 +1397,7 @@ impl PeerManagerCore {
         if refresh_acl_groups {
             self.route.refresh_acl_groups().await;
         }
-        Ok(published)
+        Ok((published, committed))
     }
 
     /// Keeps this manager's ACL rules and group assignments aligned with a
@@ -1447,14 +1492,8 @@ impl PeerManagerCore {
         &self.network_name
     }
 
-    pub(crate) fn dns_route_identity(
-        &self,
-    ) -> (String, Option<crate::proto::common::Ipv4Inet>, String) {
-        (
-            self.context.hostname(),
-            self.context.ipv4().map(Into::into),
-            self.context.flags().tld_dns_zone,
-        )
+    pub(crate) fn dns_route_identity(&self) -> (String, Option<crate::proto::common::Ipv4Inet>) {
+        (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
@@ -1651,11 +1690,8 @@ impl PeerManagerCore {
     }
 
     #[cfg(feature = "proxy-packet")]
-    pub(crate) async fn remove_managed_nic_packet_process_pipeline(
-        &self,
-        registration: &PipelineRegistrationGuard,
-    ) {
-        registration.close();
+    pub(crate) fn local_packet_sender(&self) -> super::PacketRecvChan {
+        self.peers.local_packet_sender()
     }
 
     pub async fn add_route<T>(&self, route: Arc<T>)
@@ -1749,6 +1785,13 @@ impl PeerManagerCore {
 
     pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
         *self.exit_nodes.write().await = exit_nodes;
+    }
+
+    /// Shares the network's current exit nodes, including later updates, while
+    /// keeping this peer's route lookup and packet identity independent.
+    pub(super) fn inherit_exit_nodes(&mut self, network: &Self) {
+        self.exit_nodes = network.exit_nodes.clone();
+        self.outbound_packet_router.exit_nodes = self.exit_nodes.clone();
     }
 
     fn reload_acl(&self, acl: Option<&crate::proto::acl::Acl>) {
@@ -1935,7 +1978,23 @@ pub(crate) struct PeerConnectionAdmission {
     foreign_network_manager: Arc<ForeignNetworkManager>,
     peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
-    reserved_my_peer_id_map: DashMap<String, PeerId>,
+    reserved_my_peer_id_map: DashMap<String, (PeerId, usize)>,
+}
+
+struct ReservedPeerId<'a> {
+    admission: &'a PeerConnectionAdmission,
+    network: String,
+}
+
+impl Drop for ReservedPeerId<'_> {
+    fn drop(&mut self) {
+        let reservations = &self.admission.reserved_my_peer_id_map;
+        reservations.remove_if_mut(&self.network, |_, (_, count)| {
+            *count -= 1;
+            *count == 0
+        });
+        shrink_dashmap(reservations, None);
+    }
 }
 
 impl PeerConnectionAdmission {
@@ -1961,6 +2020,19 @@ impl PeerConnectionAdmission {
     }
 
     pub async fn add_client_tunnel_with_peer_id_hint(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        crate::foundation::time::timeout(
+            ADMISSION_TIMEOUT,
+            self.admit_client(tunnel, origin, peer_id_hint),
+        )
+        .await?
+    }
+
+    async fn admit_client(
         &self,
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
@@ -2006,13 +2078,17 @@ impl PeerConnectionAdmission {
         Ok((peer_id, conn_id))
     }
 
-    fn release_reserved_peer_id(&self, network_name: &str) {
-        self.reserved_my_peer_id_map.remove(network_name);
-        shrink_dashmap(&self.reserved_my_peer_id_map, None);
-    }
-
     #[tracing::instrument(ret, skip(self, tunnel))]
     async fn add_tunnel_as_server_with_origin(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        crate::foundation::time::timeout(ADMISSION_TIMEOUT, self.admit_server(tunnel, origin))
+            .await?
+    }
+
+    async fn admit_server(
         &self,
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
@@ -2029,52 +2105,43 @@ impl PeerConnectionAdmission {
             self.peer_session_store.clone(),
             origin,
         );
-        let mut reserved_peer_id_network_name = None;
-        let handshake_ret = conn
-            .do_handshake_as_server_ext(|peer, network_name: &str| {
-                if network_name == self.context.network_identity().network_name {
-                    return Ok(());
-                }
-
-                let mut peer_id = self
-                    .foreign_network_manager
-                    .get_network_peer_id(network_name);
-                if peer_id.is_none() {
-                    reserved_peer_id_network_name = Some(network_name.to_string());
-                    peer_id = Some(
-                        *self
-                            .reserved_my_peer_id_map
-                            .entry(network_name.to_string())
-                            .or_insert_with(random_peer_id)
-                            .value(),
-                    );
-                }
-                peer.set_peer_id(peer_id.unwrap());
-
-                tracing::info!(
-                    ?peer_id,
-                    ?network_name,
-                    "handshake as server with foreign network, new peer id: {}, peer id in foreign manager: {:?}",
-                    peer.get_my_peer_id(), peer_id
-                );
-
-                Ok(())
-            })
-            .await;
-
-        if let Err(err) = handshake_ret {
-            if let Some(network_name) = reserved_peer_id_network_name {
-                self.release_reserved_peer_id(&network_name);
+        let mut reservation = None;
+        conn.do_handshake_as_server_ext(|peer, network_name: &str| {
+            if network_name == self.context.network_identity().network_name {
+                return Ok(());
             }
-            return Err(err);
-        }
+            if origin == PeerConnectionOrigin::Attached {
+                return Err(Error::SecretKeyError(
+                    "attached ring peer must belong to the local network".to_string(),
+                ));
+            }
+            if let Some((peer_id, context)) = self
+                .foreign_network_manager
+                .handshake_context(network_name)?
+            {
+                peer.set_peer_id(peer_id);
+                peer.set_foreign_context(context);
+            } else {
+                let mut reserved = self
+                    .reserved_my_peer_id_map
+                    .entry(network_name.to_owned())
+                    .or_insert_with(|| (random_peer_id(), 0));
+                reserved.1 += 1;
+                peer.set_peer_id(reserved.0);
+                reservation = Some(ReservedPeerId {
+                    admission: self,
+                    network: network_name.to_owned(),
+                });
+            }
+            Ok(())
+        })
+        .await?;
 
         let peer_identity = conn.get_network_identity();
         let peer_network_name = peer_identity.network_name.clone();
         let local_identity = self.context.network_identity();
         let is_local_network = peer_network_name == local_identity.network_name;
         if origin == PeerConnectionOrigin::Attached && !is_local_network {
-            self.release_reserved_peer_id(&peer_network_name);
             return Err(Error::SecretKeyError(
                 "attached ring peer must belong to the local network".to_string(),
             ));
@@ -2093,7 +2160,6 @@ impl PeerConnectionAdmission {
             conn.matches_local_network_secret() || trusted_foreign_credential;
 
         if !is_local_network && self.context.flags().private_mode && !foreign_network_allowed {
-            self.release_reserved_peer_id(&peer_network_name);
             return Err(Error::SecretKeyError(
                 "private mode is turned on, foreign network secret mismatch".to_string(),
             ));
@@ -2124,12 +2190,8 @@ impl PeerConnectionAdmission {
             self.foreign_network_manager.add_peer_conn(conn).await
         };
 
-        if let Err(err) = add_peer_ret {
-            self.release_reserved_peer_id(&peer_network_name);
-            return Err(err);
-        }
-
-        self.release_reserved_peer_id(&peer_network_name);
+        add_peer_ret?;
+        drop(reservation);
 
         tracing::info!("add tunnel as server done");
         Ok((peer_id, conn_id))
@@ -2502,26 +2564,26 @@ impl PeerOutboundPacketRouter {
         );
     }
 
-    async fn run_nic_packet_process_pipeline(&self, data: &mut ZCPacket) -> bool {
+    async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
         // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
         if !self.acl_filter.process_packet_with_acl(
-            data,
+            &data,
             false,
             None,
             |_| false,
             self.route.as_ref(),
         ) {
-            return false;
+            return None;
         }
 
         let pipelines = self.nic_packet_process_pipeline.load_full();
         for pipeline in pipelines.iter().rev() {
             if let Some(filter) = pipeline.filter_if_active() {
-                let _ = filter.try_process_packet_from_nic(data).await;
+                data = filter.try_process_packet_from_nic(data).await?;
             }
         }
 
-        true
+        Some(data)
     }
 
     fn check_p2p_only_before_send(
@@ -2606,6 +2668,10 @@ impl PeerOutboundPacketRouter {
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
+        if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
+            msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+        }
+
         self.counters
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
@@ -2630,6 +2696,7 @@ impl PeerOutboundPacketRouter {
             Some(&self.traffic_metrics),
             msg,
             dst_peer_id,
+            packet_policy.p2p_only,
         )
         .await;
         if result.is_ok() {
@@ -2647,15 +2714,11 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv4()
-            .map(|x| x.network_length())
-            .unwrap_or(24);
-        let ipv4_inet = cidr::Ipv4Inet::new(*ipv4_addr, network_length).unwrap();
         ipv4_addr.is_broadcast()
             || ipv4_addr.is_multicast()
-            || *ipv4_addr == ipv4_inet.last_address()
+            || self.context.ipv4().is_some_and(|local| {
+                local.network_length() < 31 && *ipv4_addr == local.last_address()
+            })
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
@@ -2752,7 +2815,7 @@ impl PeerOutboundPacketRouter {
     pub async fn send_msg_by_ip(
         &self,
         mut msg: ZCPacket,
-        ip_addr: IpAddr,
+        mut ip_addr: IpAddr,
         not_send_to_self: bool,
     ) -> Result<(), Error> {
         tracing::trace!(
@@ -2762,9 +2825,25 @@ impl PeerOutboundPacketRouter {
         );
 
         msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
-        if !self.run_nic_packet_process_pipeline(&mut msg).await {
+        let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
+        let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
             return Ok(());
+        };
+
+        if filters_registered
+            && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
+            && meta.destination != ip_addr
+        {
+            tracing::trace!(
+                original_dst = %ip_addr,
+                new_dst = %meta.destination,
+                "destination rewritten by nic packet filter"
+            );
+            ip_addr = meta.destination;
         }
+
+        msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+
         let packet_policy = self.context.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
@@ -2776,6 +2855,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 cur_to_peer_id,
+                packet_policy.p2p_only,
             )
             .await;
         }
@@ -2854,6 +2934,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 *peer_id,
+                packet_policy.p2p_only,
             )
             .await
             {
@@ -2867,7 +2948,16 @@ impl PeerOutboundPacketRouter {
             Ok(())
         } else {
             tracing::error!(?errs, "send_msg has error");
-            Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+            if errs
+                .iter()
+                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+            {
+                // Keep congestion distinguishable from fatal send failures,
+                // including when a fanout packet encounters multiple full queues.
+                Err(TunnelError::BufferFull.into())
+            } else {
+                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+            }
         }
     }
 }
@@ -3013,7 +3103,7 @@ impl PeerPacketRouter {
         disable_relay_data: bool,
         ingress: PeerPacketIngress,
     ) {
-        let buf_len = ret.buf_len();
+        let buf_len = ret.batch_buf_len();
         let destination_is_attached = ret
             .peer_manager_header()
             .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
@@ -3033,7 +3123,6 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
-        let is_encrypted = hdr.is_encrypted();
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3069,6 +3158,13 @@ impl PeerPacketRouter {
             }
 
             hdr.forward_counter += 1;
+            let forward_counter = hdr.forward_counter;
+            let latency_first = hdr.is_latency_first();
+            ret.for_each_packet_mut(|packet| {
+                let header = packet.mut_peer_manager_header().unwrap();
+                header.forward_counter = forward_counter;
+                header.set_latency_first(latency_first);
+            });
 
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
@@ -3088,18 +3184,22 @@ impl PeerPacketRouter {
 
                 self.counters
                     .compress_tx_bytes_after
-                    .add(ret.buf_len() as u64);
-                self.counters.self_tx_bytes.add(ret.buf_len() as u64);
-                self.counters.self_tx_packets.inc();
+                    .add(ret.batch_buf_len() as u64);
+                self.counters.self_tx_bytes.add(ret.batch_buf_len() as u64);
+                self.counters.self_tx_packets.add(ret.batch_len() as u64);
             } else {
                 match traffic_kind(packet_type) {
                     TrafficKind::Data => {
                         self.counters.forward_data_tx_bytes.add(buf_len as u64);
-                        self.counters.forward_data_tx_packets.inc();
+                        self.counters
+                            .forward_data_tx_packets
+                            .add(ret.batch_len() as u64);
                     }
                     TrafficKind::Control => {
                         self.counters.forward_control_tx_bytes.add(buf_len as u64);
-                        self.counters.forward_control_tx_packets.inc();
+                        self.counters
+                            .forward_control_tx_packets
+                            .add(ret.batch_len() as u64);
                     }
                 }
             }
@@ -3117,83 +3217,103 @@ impl PeerPacketRouter {
                 tx_metrics,
                 ret,
                 to_peer_id,
+                false,
             )
             .await;
             if ret.is_err() {
                 tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
             }
         } else {
-            if packet_type == PacketType::RelayHandshake as u8
-                || packet_type == PacketType::RelayHandshakeAck as u8
-            {
-                let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
-                return;
-            }
-            if !self.secure_mode_enabled {
-                if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                    tracing::error!(?e, "decrypt failed");
-                    return;
-                }
-            } else if is_encrypted {
-                match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::error!("secure session not found");
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::error!(?e, "secure decrypt failed");
-                        return;
-                    }
-                }
-            }
-
-            self.counters.self_rx_bytes.add(buf_len as u64);
-            self.counters.self_rx_packets.inc();
-            self.traffic_metrics
-                .record_rx(from_peer_id, packet_type, buf_len as u64)
-                .await;
-            self.counters.compress_rx_bytes_before.add(buf_len as u64);
-
-            let compressor = DefaultCompressor {};
-            if let Err(e) = compressor.decompress(&mut ret).await {
-                tracing::error!(?e, "decompress failed");
-                return;
-            }
-
-            self.counters
-                .compress_rx_bytes_after
-                .add(ret.buf_len() as u64);
-
-            if !self.acl_filter.process_packet_with_acl(
-                &ret,
-                true,
-                self.context.ipv4().map(|x| x.address()),
-                |dst| self.context.is_ip_local_ipv6(&dst),
-                self.route.as_ref(),
-            ) {
-                return;
-            }
-
-            let mut processed = false;
-            let mut zc_packet = Some(ret);
-            tracing::trace!(?zc_packet, "try_process_packet_from_peer");
-            let pipelines = self.peer_packet_process_pipeline.load_full();
-            for pipeline in pipelines.iter().rev() {
-                if let Some(filter) = pipeline.filter_if_active() {
-                    zc_packet = filter
-                        .try_process_packet_from_peer(zc_packet.unwrap())
-                        .await;
-                }
-                if zc_packet.is_none() {
-                    processed = true;
-                    break;
-                }
-            }
-            if !processed {
-                tracing::error!(?zc_packet, "unhandled packet");
+            for packet in ret.into_batch() {
+                self.handle_local_packet(packet).await;
             }
         }
+    }
+
+    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+        let buf_len = ret.buf_len();
+        let header = ret.peer_manager_header().unwrap();
+        let packet_type = header.packet_type;
+        let from_peer_id = header.from_peer_id.get();
+        let is_encrypted = header.is_encrypted();
+        if packet_type == PacketType::RelayHandshake as u8
+            || packet_type == PacketType::RelayHandshakeAck as u8
+        {
+            let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
+            return;
+        }
+        if !self.secure_mode_enabled {
+            if let Err(e) = self.encryptor.decrypt(&mut ret) {
+                tracing::error!(?e, "decrypt failed");
+                return;
+            }
+        } else if is_encrypted {
+            match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!("secure session not found");
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(?e, "secure decrypt failed");
+                    return;
+                }
+            }
+        }
+
+        self.counters.self_rx_bytes.add(buf_len as u64);
+        self.counters.self_rx_packets.inc();
+        self.traffic_metrics
+            .record_rx(from_peer_id, packet_type, buf_len as u64)
+            .await;
+        self.counters.compress_rx_bytes_before.add(buf_len as u64);
+
+        let compressor = DefaultCompressor {};
+        if let Err(e) = compressor.decompress(&mut ret).await {
+            tracing::error!(?e, "decompress failed");
+            return;
+        }
+
+        self.counters
+            .compress_rx_bytes_after
+            .add(ret.buf_len() as u64);
+
+        if !self.acl_filter.process_packet_with_acl(
+            &ret,
+            true,
+            self.context.ipv4().map(|x| x.address()),
+            |dst| self.context.is_ip_local_ipv6(&dst),
+            self.route.as_ref(),
+        ) {
+            return;
+        }
+
+        tracing::trace!(?ret, "try_process_packet_from_peer");
+        let pipelines = self.peer_packet_process_pipeline.load_full();
+        process_peer_packet(&pipelines, ret).await;
+    }
+}
+
+async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
+    let mut first = Some((packet, pipelines.len()));
+    // The ordinary single-packet path does not allocate this queue.
+    let mut pending = Vec::new();
+    'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
+        for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
+            let Some(filter) = pipeline.filter_if_active() else {
+                continue;
+            };
+            match filter.try_process_packet_from_peer(packet).await {
+                PeerPacketFilterResult::Consumed => continue 'packets,
+                PeerPacketFilterResult::Pass(next) => packet = next,
+                PeerPacketFilterResult::PassBatch(packets) => {
+                    // Resume each packet after the filter that produced it.
+                    pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));
+                    continue 'packets;
+                }
+            }
+        }
+        tracing::error!(?packet, "unhandled packet");
     }
 }
 
@@ -3270,14 +3390,17 @@ pub(crate) async fn try_handle_foreign_network_packet(
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
 
-    let buf_len = packet.buf_len();
+    let buf_len = packet.batch_buf_len();
+    let packet_count = packet.batch_len() as u64;
     let label_set =
         LabelSet::new().with_label_type(LabelType::NetworkName(foreign_network_name.clone()));
     let add_counter = move |bytes_metric, packets_metric| {
         stats_manager
             .get_counter(bytes_metric, label_set.clone())
             .add(buf_len as u64);
-        stats_manager.get_counter(packets_metric, label_set).inc();
+        stats_manager
+            .get_counter(packets_metric, label_set)
+            .add(packet_count);
     };
 
     // NOTICE: the to peer id is modified by the src from foreign network my peer id to the origin my peer id
@@ -3323,11 +3446,13 @@ pub(crate) async fn try_handle_foreign_network_packet(
         );
 
         // modify the to_peer id from foreign network my peer id to the origin my peer id
-        packet
-            .mut_peer_manager_header()
-            .unwrap()
-            .to_peer_id
-            .set(to_peer_id);
+        packet.for_each_packet_mut(|packet| {
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .to_peer_id
+                .set(to_peer_id);
+        });
 
         // packet is generated from foreign network mgr and should be forward to other peer
         if let Err(e) = peer_map
@@ -3440,11 +3565,13 @@ pub(crate) async fn send_msg_internal(
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
     msg: ZCPacket,
     dst_peer_id: PeerId,
+    p2p_only: bool,
 ) -> Result<(), Error> {
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
-    let msg_len = msg.buf_len() as u64;
+    let msg_len = msg.batch_buf_len() as u64;
+    let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
@@ -3453,39 +3580,54 @@ pub(crate) async fn send_msg_internal(
     } else {
         None
     };
-    let send_result = if let Some(gateway) = latency_first_gateway
-        && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
-    {
-        relay_peer_map.send_msg(msg, dst_peer_id, policy).await
-    } else if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
-        peer.send_msg(msg).await
-    } else if peers.is_self(dst_peer_id) {
-        peers.send_msg_directly(msg, dst_peer_id).await
-    } else if foreign_network_client.has_next_hop(dst_peer_id) {
-        foreign_network_client.send_msg(msg, dst_peer_id).await
-    } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
-        if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
-            relay_peer_map.send_msg(msg, dst_peer_id, policy).await
+    let send_result = async {
+        if let Some(gateway) = latency_first_gateway
+            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
+        {
+            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+        }
+        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+            match peer.try_send_msg(msg).await? {
+                None => return Ok(()),
+                Some(_) if p2p_only => {
+                    return Err(Error::PeerNoConnectionError(dst_peer_id));
+                }
+                Some(msg) => msg,
+            }
         } else {
-            tracing::warn!(
-                ?gateway,
-                ?dst_peer_id,
-                "cannot send msg to peer through gateway"
-            );
+            msg
+        };
+        if peers.is_self(dst_peer_id) {
+            peers.send_msg_directly(msg, dst_peer_id).await
+        } else if foreign_network_client.has_next_hop(dst_peer_id) {
+            foreign_network_client.send_msg(msg, dst_peer_id).await
+        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+            if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+                relay_peer_map.send_msg(msg, dst_peer_id, policy).await
+            } else {
+                tracing::warn!(
+                    ?gateway,
+                    ?dst_peer_id,
+                    "cannot send msg to peer through gateway"
+                );
+                Err(Error::RouteError(None))
+            }
+        } else if foreign_network_client.has_next_hop(dst_peer_id) {
+            // check foreign network again. so in happy path we can avoid extra check
+            foreign_network_client.send_msg(msg, dst_peer_id).await
+        } else {
+            tracing::debug!(?dst_peer_id, "no gateway for peer");
             Err(Error::RouteError(None))
         }
-    } else if foreign_network_client.has_next_hop(dst_peer_id) {
-        // check foreign network again. so in happy path we can avoid extra check
-        foreign_network_client.send_msg(msg, dst_peer_id).await
-    } else {
-        tracing::debug!(?dst_peer_id, "no gateway for peer");
-        Err(Error::RouteError(None))
-    };
+    }
+    .await;
 
     if send_result.is_ok()
         && let Some(metrics) = direct_tx_metrics
     {
-        metrics.record_tx(dst_peer_id, packet_type, msg_len).await;
+        metrics
+            .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+            .await;
     }
 
     send_result
@@ -3538,6 +3680,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn packet_batches_resume_at_next_filter_in_order() {
+        struct Filter {
+            stage: u8,
+            seen: Arc<std::sync::Mutex<Vec<(u8, u8)>>>,
+        }
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for Filter {
+            async fn try_process_packet_from_peer(
+                &self,
+                packet: ZCPacket,
+            ) -> PeerPacketFilterResult {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((self.stage, packet.payload()[0]));
+                match self.stage {
+                    0 => PeerPacketFilterResult::Consumed,
+                    1 | 2 => {
+                        let mut extra = packet.clone();
+                        extra.mut_payload()[0] += if self.stage == 1 { 10 } else { 1 };
+                        PeerPacketFilterResult::PassBatch(vec![packet, extra])
+                    }
+                    _ => PeerPacketFilterResult::Pass(packet),
+                }
+            }
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipelines = (0..4)
+            .map(|stage| {
+                permanent_peer_pipeline_entry(Box::new(Filter {
+                    stage,
+                    seen: seen.clone(),
+                }))
+            })
+            .collect::<Vec<_>>();
+        process_peer_packet(&pipelines, ZCPacket::new_with_payload(&[0])).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (3, 0),
+                (2, 0),
+                (1, 0),
+                (0, 0),
+                (0, 10),
+                (1, 1),
+                (0, 1),
+                (0, 11),
+            ]
+        );
+    }
+
     struct RuntimeConfigStunInfoSource(CoreRuntimeConfigStore);
 
     impl PeerStunInfoSource for RuntimeConfigStunInfoSource {
@@ -3584,8 +3778,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl super::super::NicPacketFilter for DropCountingNicFilter {
-        async fn try_process_packet_from_nic(&self, _data: &mut ZCPacket) -> bool {
-            true
+        async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket> {
+            Some(data)
         }
     }
 
@@ -3607,7 +3801,7 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "a full host queue blocked the peer router");
-        assert!(result.unwrap().is_none());
+        assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
     }
 
@@ -3797,6 +3991,251 @@ mod tests {
 
         assert!(peers.is_empty());
         assert!(!is_self);
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test]
+    async fn proxy_ip_responses_get_flow_keys_without_classifying_fragments_or_wrapped_data() {
+        struct CaptureProxyPackets(mpsc::UnboundedSender<ZCPacket>);
+
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for CaptureProxyPackets {
+            async fn try_process_packet_from_peer(
+                &self,
+                packet: ZCPacket,
+            ) -> PeerPacketFilterResult {
+                let packet_type = packet.peer_manager_header().unwrap().packet_type;
+                if [
+                    PacketType::Data,
+                    PacketType::KcpSrc,
+                    PacketType::KcpDst,
+                    PacketType::QuicSrc,
+                    PacketType::QuicDst,
+                ]
+                .iter()
+                .any(|kind| *kind as u8 == packet_type)
+                {
+                    self.0.send(packet).unwrap();
+                    PeerPacketFilterResult::Consumed
+                } else {
+                    PeerPacketFilterResult::Pass(packet)
+                }
+            }
+        }
+
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("proxy-flow-key"));
+        config.snapshot.flags.enable_encryption = true;
+        config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
+        let core = build_portable_config_for_test(config).unwrap();
+        core.run().await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        core.add_packet_process_pipeline(Box::new(CaptureProxyPackets(tx)))
+            .await;
+
+        let expected = crate::packet::FlowKey {
+            src: ([10, 0, 0, 1], 1234).into(),
+            dst: ([10, 0, 0, 2], 5000).into(),
+            protocol: 17,
+        };
+        for (packet_type, fragment_flags, key) in [
+            (PacketType::Data, 0u16, Some(expected)),
+            (PacketType::Data, 0x2000, None),
+            (PacketType::Data, 1, None),
+            (PacketType::KcpSrc, 0, None),
+            (PacketType::KcpDst, 0, None),
+            (PacketType::QuicSrc, 0, None),
+            (PacketType::QuicDst, 0, None),
+        ] {
+            // Wrapped payloads deliberately resemble IP to check the packet-type guard.
+            let mut bytes = vec![0u8; 28];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&28u16.to_be_bytes());
+            bytes[6..8].copy_from_slice(&fragment_flags.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 17;
+            bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            bytes[20..22].copy_from_slice(&1234u16.to_be_bytes());
+            bytes[22..24].copy_from_slice(&5000u16.to_be_bytes());
+            bytes[24..26].copy_from_slice(&8u16.to_be_bytes());
+            set_packet_destination(&mut bytes, expected.dst.ip());
+            let mut packet = ZCPacket::new_with_payload(&bytes);
+            packet.fill_peer_manager_hdr(core.my_peer_id(), core.my_peer_id(), packet_type as u8);
+            packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
+            assert!(packet.flow_hash.is_none());
+            core.send_msg_for_proxy(packet, core.my_peer_id())
+                .await
+                .unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                received.flow_hash,
+                key.map(Into::into),
+                "{packet_type:?}/{fragment_flags}"
+            );
+            assert_eq!(received.payload(), bytes);
+        }
+        core.clear_resources().await;
+    }
+
+    fn set_packet_destination(packet: &mut [u8], destination: IpAddr) {
+        match destination {
+            IpAddr::V4(destination) => {
+                assert_eq!(packet[0] >> 4, 4);
+                packet[16..20].copy_from_slice(&destination.octets());
+                packet[10..12].fill(0);
+                let mut checksum: u32 = packet[..20]
+                    .chunks_exact(2)
+                    .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+                    .sum();
+                while checksum >> 16 != 0 {
+                    checksum = (checksum & 0xffff) + (checksum >> 16);
+                }
+                packet[10..12].copy_from_slice(&(!(checksum as u16)).to_be_bytes());
+            }
+            IpAddr::V6(destination) => {
+                assert_eq!(packet[0] >> 4, 6);
+                packet[24..40].copy_from_slice(&destination.octets());
+            }
+        }
+    }
+
+    struct DestinationRewriteNicFilter(IpAddr);
+
+    #[async_trait::async_trait]
+    impl super::super::NicPacketFilter for DestinationRewriteNicFilter {
+        async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
+            // Leave to_peer_id unset: the router must use the rewritten IP header.
+            assert_eq!(packet.peer_manager_header().unwrap().to_peer_id.get(), 0);
+            set_packet_destination(packet.mut_payload(), self.0);
+            Some(packet)
+        }
+    }
+
+    async fn check_nic_filter_destination_routing(addresses: [IpAddr; 4]) {
+        let [source, original, rewritten, unrouted] = addresses;
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for address in [source, original, rewritten] {
+            let mut runtime = portable_runtime_config("nic-filter-routing");
+            if address.is_ipv4() {
+                runtime.core.routes.ipv4 = Some(IpPrefix::new(address, 24).unwrap());
+            } else {
+                runtime.core.routes.ipv6 = Some(IpPrefix::new(address, 64).unwrap());
+            }
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(runtime),
+                sender,
+            )
+            .unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+        let sender = &peers[0];
+        for peer in &peers[1..] {
+            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (client_result, server_result) = tokio::join!(
+                sender.add_client_tunnel(client),
+                peer.add_tunnel_as_server(server),
+            );
+            client_result.unwrap();
+            server_result.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if sender.get_msg_dst_peer(&original).await == (vec![peers[1].my_peer_id()], false)
+                    && sender.get_msg_dst_peer(&rewritten).await
+                        == (vec![peers[2].my_peer_id()], false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both destination routes must be ready before sending");
+        assert_eq!(
+            sender.get_msg_dst_peer(&unrouted).await,
+            (Vec::new(), false)
+        );
+        sender
+            .add_nic_packet_process_pipeline(Box::new(DestinationRewriteNicFilter(rewritten)))
+            .await;
+
+        // Exercise both misdelivery to an existing peer and silent loss for an
+        // address with no route. Send once per case, without retrying data packets.
+        for destination in [original, unrouted] {
+            let mut payload = match source {
+                IpAddr::V4(source) => {
+                    let mut payload = vec![0u8; 20];
+                    payload[0] = 0x45;
+                    payload[2..4].copy_from_slice(&20u16.to_be_bytes());
+                    payload[8] = 64;
+                    payload[9] = 253; // Experimental protocol; no transport header.
+                    payload[12..16].copy_from_slice(&source.octets());
+                    payload
+                }
+                IpAddr::V6(source) => {
+                    let mut payload = vec![0u8; 40];
+                    payload[0] = 0x60;
+                    payload[6] = 59; // No next header.
+                    payload[7] = 64;
+                    payload[8..24].copy_from_slice(&source.octets());
+                    payload
+                }
+            };
+            set_packet_destination(&mut payload, destination);
+            sender
+                .send_msg_by_ip(ZCPacket::new_with_payload(&payload), destination, false)
+                .await
+                .unwrap();
+
+            let packet = tokio::time::timeout(Duration::from_secs(5), receivers[2].recv())
+                .await
+                .expect("rewritten destination peer did not receive the packet")
+                .unwrap()
+                .into_core_packet();
+            set_packet_destination(&mut payload, rewritten);
+            assert_eq!(packet.payload(), payload);
+            let header = packet.peer_manager_header().unwrap();
+            assert_eq!(header.from_peer_id.get(), sender.my_peer_id());
+            assert_eq!(header.to_peer_id.get(), peers[2].my_peer_id());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), receivers[1].recv())
+                    .await
+                    .is_err(),
+                "packet reached the old destination"
+            );
+        }
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn nic_filter_rewritten_ipv4_destination_controls_routing() {
+        check_nic_filter_destination_routing([
+            "10.82.0.1".parse().unwrap(),
+            "10.82.0.2".parse().unwrap(),
+            "10.82.0.3".parse().unwrap(),
+            "10.82.0.99".parse().unwrap(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn nic_filter_rewritten_ipv6_destination_controls_routing() {
+        check_nic_filter_destination_routing([
+            "fd00::1".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            "fd00::3".parse().unwrap(),
+            "fd00::99".parse().unwrap(),
+        ])
+        .await;
     }
 
     #[tokio::test]
@@ -3998,7 +4437,6 @@ mod tests {
             (
                 "portable-node".to_owned(),
                 Some("10.20.0.91/16".parse::<cidr::Ipv4Inet>().unwrap().into()),
-                String::new(),
             )
         );
     }
@@ -4077,6 +4515,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipv4_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(24), "10.126.126.255", true),
+            (Some(24), "203.0.113.255", false),
+            (Some(16), "203.0.255.255", false),
+            (Some(31), "10.126.126.11", false),
+            (Some(32), "10.126.126.10", false),
+            (None, "10.126.126.255", false),
+            (None, "255.255.255.255", true),
+            (None, "224.0.0.1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv4 =
+                prefix.map(|len| IpPrefix::new("10.126.126.10".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn portable_host_policy_controls_local_exit_node_fallback() {
         let external_ipv4 = Ipv4Addr::new(203, 0, 113, 10);
         let default_core =
@@ -4139,6 +4602,49 @@ mod tests {
             .network_identity
             .network_secret_digest = None;
         assert!(build_portable_for_test(credential_without_secure_mode).is_err());
+    }
+
+    #[tokio::test]
+    async fn last_foreign_peer_can_reconnect_without_a_hint() {
+        let portable = |name: &str| {
+            let mut runtime = portable_runtime_config(name);
+            runtime.network_identity = NetworkIdentity::new(name.into(), format!("{name}-secret"));
+            runtime.secure_mode = Some(credential_secure_mode());
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.relay_network_whitelist = "guest".into();
+            build_portable_config_for_test(config).unwrap()
+        };
+        let client = portable("guest");
+        let server = portable("portal");
+        let network = &server.foreign_network_manager;
+        let key =
+            crate::peers::conn::peer_session::SessionKey::new("guest".into(), client.my_peer_id());
+        let connect = || async {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (sent, received) = tokio::join!(
+                client.add_client_tunnel(left),
+                server.add_tunnel_as_server_with_origin(right, PeerConnectionOrigin::Listener)
+            );
+            let admitted = received.unwrap();
+            sent.unwrap();
+            admitted
+        };
+        let (id, conn) = connect().await;
+        let old = server.peer_session_store.get(&key).unwrap();
+        network.close_peer_conn(id, &conn).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while network.get_network_peer_id("guest").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(connect().await.0, id);
+        let current = server.peer_session_store.get(&key).unwrap();
+        assert!(!old.is_valid());
+        assert!(old.root_key() != current.root_key());
+        client.clear_resources().await;
+        server.clear_resources().await;
     }
 
     #[tokio::test]

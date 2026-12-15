@@ -123,6 +123,15 @@ async fn pruning_retires_live_udp_duplicates_only_after_authentication() {
         }),
         Arc::new(WebhookConfig::new(None, None, None, None, None)),
     );
+    manager
+        .storage
+        .db()
+        .create_user_and_join_users_group(
+            "lifecycle-token",
+            "unused-lifecycle-fixture-password-hash".to_owned(),
+        )
+        .await
+        .unwrap();
     let listener_url = manager
         .add_listener(runtime_udp_tunnel_listener(
             "udp://127.0.0.1:0".parse().unwrap(),
@@ -145,7 +154,7 @@ async fn pruning_retires_live_udp_duplicates_only_after_authentication() {
         assert!(old.is_running());
 
         heartbeat(&new_rpc, machine_id).await;
-        heartbeat(&old_rpc, machine_id).await;
+        assert!(old.is_superseded().await);
         let newest_token = newest.get_token().await.unwrap();
         ClientManager::prune_sessions(&manager.client_sessions).await;
         assert_eq!(manager.client_sessions.len(), 1);

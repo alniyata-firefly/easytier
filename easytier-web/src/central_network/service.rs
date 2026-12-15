@@ -89,6 +89,21 @@ pub struct NetworkSettings {
     pub transport: Option<NetworkTransportSettings>,
 }
 
+impl NetworkSettings {
+    fn normalize_virtual_cidr(&mut self) {
+        self.virtual_cidr = self.virtual_cidr.take().and_then(|value| {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else if value.contains('/') {
+                Some(value.to_owned())
+            } else {
+                Some(format!("{value}/24"))
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UpdateNetworkReq {
     pub settings: NetworkSettings,
@@ -469,10 +484,11 @@ impl CentralNetworkService {
     pub async fn create_network(
         &self,
         user_id: UserIdInDb,
-        settings: NetworkSettings,
+        mut settings: NetworkSettings,
         network_secret: Option<String>,
     ) -> Result<NetworkDetail, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
+        settings.normalize_virtual_cidr();
         let network_name = settings
             .network_name
             .clone()
@@ -528,9 +544,10 @@ impl CentralNetworkService {
         &self,
         user_id: UserIdInDb,
         network_id: Uuid,
-        request: UpdateNetworkReq,
+        mut request: UpdateNetworkReq,
     ) -> Result<NetworkDetail, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
+        request.settings.normalize_virtual_cidr();
         let mut intent = self.load(user_id, network_id).await?;
         let mode = mode_from_settings(&request.settings, self.gateway_config())?;
         intent.display_name = request.settings.display_name;
@@ -2736,6 +2753,9 @@ mod tests {
         }
         let before = service.load(user_id, network_id).await.unwrap();
         let policy = NetworkTransportSettings {
+            enable_udp_fec: None,
+            enable_udp_fec_kcp: None,
+            enable_udp_fec_quic: None,
             data_compress_algo: Some(2),
             enable_kcp_proxy: Some(false),
             disable_kcp_input: Some(false),
@@ -2830,7 +2850,7 @@ mod tests {
         assert_eq!(after.credentials, before.credentials);
         for invalid in [
             NetworkTransportSettings {
-                data_compress_algo: Some(3),
+                data_compress_algo: Some(4),
                 ..Default::default()
             },
             NetworkTransportSettings {

@@ -31,7 +31,7 @@ async fn list(
     service
         .db
         .list_management_connection_events(
-            authed_user_id(&auth)?,
+            authed_user_id(&auth).await?,
             query.device_id,
             query.before_id,
             limit,

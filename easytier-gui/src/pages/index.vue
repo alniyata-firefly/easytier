@@ -3,6 +3,7 @@
 import { type } from '@tauri-apps/plugin-os'
 
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { open } from '@tauri-apps/plugin-shell'
 import { exit } from '@tauri-apps/plugin-process'
@@ -13,9 +14,11 @@ import {
   consumePendingMobileVpnTileAction,
   initMobileVpnService,
   setMobileVpnTileActionHandler,
+  setMobileVpnErrorHandler,
   syncMobileVpnService,
 } from '~/composables/mobile_vpn'
 import { executeVpnTileAction } from '~/composables/mobile_vpn_tile'
+import { bootstrapAndroidManagement } from '~/composables/android_management'
 import { GUIRemoteClient } from '~/modules/api'
 
 import { ConfirmDialog, Password, useToast, useConfirm } from 'primevue'
@@ -24,7 +27,8 @@ import { buildConfigServerUrl, splitConfigServerUrl } from '~/composables/config
 import { applyServiceConfiguration, ServiceConfigurationError } from '~/composables/service_configuration'
 import { saveLastNetworkInstanceId, loadLastNetworkInstanceId } from '~/composables/config'
 import ModeSwitcher from '~/components/ModeSwitcher.vue'
-import { getEasytierVersion, getServiceStatus } from '~/composables/backend'
+import { getEasytierVersion, getServiceStatus, getManagementStatus } from '~/composables/backend'
+import { managementWarningDetails, type OperationOutcome } from '~/composables/management_status'
 
 const { t, locale } = useI18n()
 const confirm = useConfirm()
@@ -34,6 +38,7 @@ const currentMode = ref<Mode>({ mode: 'normal' })
 const editingMode = ref<Mode>({ mode: 'normal' })
 const isModeSaving = ref(false)
 const manualDisconnect = ref(false)
+const managementReady = ref(type() !== 'android')
 
 const configServerDialogVisible = ref(false)
 const configServerConnected = ref(false)
@@ -51,13 +56,13 @@ watch(configServerDialogVisible, (visible) => {
 const showAutostartHint = ref(false)
 
 async function openModeDialog() {
-  editingMode.value = JSON.parse(JSON.stringify(loadMode()))
+  editingMode.value = JSON.parse(JSON.stringify(currentMode.value))
   showAutostartHint.value = false
   modeDialogVisible.value = true
 }
 
 async function openAutostartDialog() {
-  editingMode.value = JSON.parse(JSON.stringify(loadMode()))
+  editingMode.value = JSON.parse(JSON.stringify(currentMode.value))
   editingMode.value.mode = 'service'
   showAutostartHint.value = true
   modeDialogVisible.value = true
@@ -287,6 +292,15 @@ onMounted(async () => {
   const cleanupFns: Array<() => void> = []
 
   if (type() === 'android') {
+    setMobileVpnErrorHandler(error => toast.add({ severity: 'error', summary: t('error'), detail: error, life: 10000 }))
+    cleanupFns.push(() => setMobileVpnErrorHandler())
+    try {
+      await bootstrapAndroidManagement()
+      managementReady.value = true
+    } catch (error) {
+      toast.add({ severity: 'error', summary: t('error'), detail: String(error), life: 10000 })
+      return
+    }
     try {
       await initMobileVpnService()
     } catch (e: any) {
@@ -295,6 +309,7 @@ onMounted(async () => {
   }
 
   cleanupFns.push(await listenGlobalEvents())
+  cleanupFns.push(await listen<OperationOutcome>('management_warning', event => reportManagementWarning(event.payload)))
   currentMode.value = loadMode()
   try {
     await initWithMode(currentMode.value)
@@ -324,6 +339,14 @@ onMounted(async () => {
 
 useTray(true)
 let toast = useToast();
+let lastManagementWarning = ''
+function reportManagementWarning(outcome: OperationOutcome) {
+  const detail = managementWarningDetails(outcome, key => t(key))
+  if (detail && detail !== lastManagementWarning) {
+    toast.add({ severity: 'warn', summary: t('management_warning'), detail, life: 10000 })
+  }
+  lastManagementWarning = detail
+}
 
 const remoteClient = computed(() => new GUIRemoteClient());
 const instanceId = ref<string | undefined>(undefined);
@@ -333,6 +356,8 @@ async function handleMobileVpnTileAction(action: 'start' | 'stop') {
   try {
     const result = await executeVpnTileAction(action, remoteClient.value, {
       lastInstanceId: loadLastNetworkInstanceId(),
+      stoppedInstanceIds: loadVpnTileStoppedInstanceIds(),
+      saveStoppedInstanceIds: saveVpnTileStoppedInstanceIds,
       syncVpnService: syncMobileVpnService,
     })
 
@@ -347,7 +372,7 @@ async function handleMobileVpnTileAction(action: 'start' | 'stop') {
     }
 
     instanceId.value = result.instanceId
-    saveLastNetworkInstanceId(result.instanceId)
+    await saveLastNetworkInstanceId(result.instanceId)
     toast.add({
       severity: action === 'start' ? 'success' : 'secondary',
       summary: t(action === 'start' ? 'vpn_tile_started' : 'vpn_tile_stopped'),
@@ -365,13 +390,18 @@ async function handleMobileVpnTileAction(action: 'start' | 'stop') {
   }
 }
 
-watch(instanceId, (newVal) => {
+watch(instanceId, async (newVal) => {
   if (newVal) {
-    saveLastNetworkInstanceId(newVal);
+    try {
+      await saveLastNetworkInstanceId(newVal);
+    } catch (error) {
+      toast.add({ severity: 'error', summary: t('error'), detail: String(error), life: 8000 })
+    }
   }
 });
 
 watch(clientRunning, async (newVal, oldVal) => {
+  if (!managementReady.value) return
   if (!newVal && oldVal) {
     if (manualDisconnect.value) {
       manualDisconnect.value = false
@@ -387,10 +417,18 @@ watch(clientRunning, async (newVal, oldVal) => {
 })
 
 onMounted(async () => {
-  clientRunning.value = await isClientRunning().catch(() => false)
+  if (managementReady.value) {
+    clientRunning.value = await isClientRunning().catch(() => false)
+  }
   const timer = setInterval(async () => {
+    if (!managementReady.value) return
     try {
       clientRunning.value = await isClientRunning()
+      if (clientRunning.value) {
+        // Recover warnings even if a lifecycle event was missed during UI attachment.
+        const status = await getManagementStatus().catch(() => undefined)
+        if (status) reportManagementWarning(status.last_outcome)
+      }
     } catch (e) {
       clientRunning.value = false
       console.error("Error checking client running status", e)
@@ -402,16 +440,13 @@ onMounted(async () => {
   })
 })
 async function reconnectClient() {
-  editingMode.value = JSON.parse(JSON.stringify(loadMode()));
+  editingMode.value = JSON.parse(JSON.stringify(currentMode.value));
   await onModeSave()
 }
 
 onMounted(async () => {
   window.setTimeout(async () => {
-    await setTrayMenu([
-      await MenuItemShow(t('tray.show')),
-      await MenuItemExit(t('tray.exit')),
-    ])
+    await setTrayMenu({ show: t('tray.show'), quit: t('tray.exit') })
   }, 1000)
 })
 
@@ -466,10 +501,7 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     icon: 'pi pi-language',
     command: async () => {
       await I18nUtils.loadLanguageAsync((locale.value === 'en' ? 'cn' : 'en'))
-      await setTrayMenu([
-        await MenuItemShow(t('tray.show')),
-        await MenuItemExit(t('tray.exit')),
-      ])
+      await setTrayMenu({ show: t('tray.show'), quit: t('tray.exit') })
     },
   },
   {

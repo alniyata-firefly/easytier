@@ -1,7 +1,13 @@
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use arc_swap::ArcSwapOption;
-use crossbeam::atomic::AtomicCell;
+use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 
@@ -9,7 +15,10 @@ use tokio::{select, sync::mpsc};
 
 use tracing::Instrument;
 
-use super::peer_conn::{PeerConn, PeerConnId};
+use super::{
+    peer_conn::{PeerConn, PeerConnId},
+    peer_flow::FlowBindings,
+};
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
@@ -17,7 +26,8 @@ use crate::peers::{
 };
 use crate::{
     config::PeerId,
-    packet::ZCPacket,
+    foundation::small_map_shard_amount,
+    packet::{FlowHash, ZCPacket},
     peers::error::Error,
     proto::{core_peer::peer::PeerConnInfo, peer_rpc::PeerIdentityType},
 };
@@ -26,8 +36,19 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
-fn conn_latency_sort_key(latency_us: u64, is_hole_punched: bool) -> (bool, u64) {
-    (is_hole_punched && latency_us == 0, latency_us)
+fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
+    let latency = conn.get_stats().latency_us;
+    (
+        if latency > 0 {
+            0
+        } else if conn.is_hole_punched() {
+            // Prefer regular connections until hole punching has a measured RTT.
+            2
+        } else {
+            1
+        },
+        latency,
+    )
 }
 
 fn preferred_conn_sort_key(
@@ -69,8 +90,10 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
+    flow_bindings: Mutex<FlowBindings>,
+    data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
-    peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
+    connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
     default_conn_clear_task: AbortOnDropHandle<()>,
 }
@@ -81,15 +104,17 @@ impl Peer {
         packet_recv_chan: PacketRecvChan,
         context: ArcPeerContext,
     ) -> Self {
-        let conns: ConnMap = Arc::new(DashMap::new());
+        let conns: ConnMap = Arc::new(DashMap::with_shard_amount(small_map_shard_amount()));
         let (close_event_sender, mut close_event_receiver) = mpsc::channel(10);
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
         let peer_identity_type = Arc::new(AtomicCell::new(None));
         let peer_identity_type_copy = peer_identity_type.clone();
-        let peer_public_key = Arc::new(RwLock::new(None));
-        let peer_public_key_copy = peer_public_key.clone();
+        let connection_binding = Arc::new(RwLock::new(None));
+        let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
+        let data_active = Arc::new(AtomicBool::new(false));
+        let flow_bindings = Mutex::new(FlowBindings::default());
 
         let conns_copy = conns.clone();
         let shutdown_notifier_copy = shutdown_notifier.clone();
@@ -133,7 +158,7 @@ impl Peer {
                                 shrink_dashmap(&conns_copy, Some(4));
                                 if conns_copy.is_empty() {
                                     peer_identity_type_copy.store(None);
-                                    *peer_public_key_copy.write() = None;
+                                    *connection_binding_copy.write() = None;
                                 }
                             }
                         }
@@ -156,9 +181,10 @@ impl Peer {
         let default_conn_copy = default_conn.clone();
         let context_copy = context.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let data_active_copy = data_active.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                crate::foundation::time::sleep(std::time::Duration::from_secs(5)).await;
+                crate::foundation::time::sleep(Duration::from_secs(5)).await;
                 if conns_copy.len() > 1 {
                     let flags = context_copy.flags();
                     if flags.enable_ipv6 && flags.prefer_ipv6 {
@@ -178,6 +204,11 @@ impl Peer {
                         default_conn_copy.store(None);
                     }
                 }
+                let active = data_active_copy.swap(false, Ordering::Relaxed);
+                let fast_ping = conns_copy.len() > 1 && active;
+                for conn in conns_copy.iter() {
+                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                }
             }
         }));
 
@@ -193,43 +224,46 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
+            flow_bindings,
+            data_active,
             peer_identity_type,
-            peer_public_key,
+            connection_binding,
             default_conn_clear_task,
         }
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
         let conn_identity_type = conn.get_peer_identity_type();
-        let peer_identity_type = self.peer_identity_type.load();
-        if let Some(peer_identity_type) = peer_identity_type {
-            if peer_identity_type != conn_identity_type {
+        let close_notifier = conn.get_close_notifier();
+        let conn_info = conn.get_conn_info();
+        let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
+        {
+            let mut binding = self.connection_binding.write();
+            if let Some(peer_identity_type) = self.peer_identity_type.load()
+                && peer_identity_type != conn_identity_type
+                && !(peer_identity_type == PeerIdentityType::SharedNode
+                    && conn_identity_type == PeerIdentityType::Admin
+                    && conn_info.network_name == self.context.network_name()
+                    && !conn_pubkey.is_empty())
+            {
                 return Err(Error::SecretKeyError(format!(
                     "peer identity type mismatch. peer: {:?}, conn: {:?}",
                     peer_identity_type, conn_identity_type
                 )));
             }
-        } else {
-            self.peer_identity_type.store(Some(conn_identity_type));
-        }
-
-        let close_notifier = conn.get_close_notifier();
-        let conn_info = conn.get_conn_info();
-        let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
-        {
-            let mut peer_pubkey = self.peer_public_key.write();
-            if let Some(existing_pubkey) = peer_pubkey.as_ref() {
-                if existing_pubkey != &conn_pubkey {
-                    return Err(Error::SecretKeyError(format!(
-                        "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
-                        self.peer_node_id,
-                        existing_pubkey.len(),
-                        conn_pubkey.len()
-                    )));
-                }
-            } else {
-                *peer_pubkey = Some(conn_pubkey);
+            if let Some(existing) = binding.as_ref()
+                && *existing != conn_pubkey
+            {
+                return Err(Error::SecretKeyError(format!(
+                    "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
+                    self.peer_node_id,
+                    existing.len(),
+                    conn_pubkey.len()
+                )));
             }
+            conn.commit_session(&self.context)?;
+            self.peer_identity_type.store(Some(conn_identity_type));
+            *binding = Some(conn_pubkey);
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
@@ -275,22 +309,19 @@ impl Peer {
             self.default_conn.store(selected.clone());
             return selected;
         }
-        if let Some(conn) = self.default_conn.load_full() {
+        if let Some(conn) = self.default_conn.load_full()
+            && !conn.is_closed()
+        {
             return Some(conn);
         }
 
-        // A zero latency on a hole-punched connection means the ping loop has not
-        // confirmed liveness yet. Prefer any other connection, so a freshly admitted
-        // hole-punched path cannot steal traffic before its first successful ping.
+        // Unmeasured paths are usable for startup/recovery, but cannot outrank a
+        // measured path merely because their RTT is still zero.
         let selected = self
             .conns
             .iter()
-            .min_by_key(|conn| {
-                conn_latency_sort_key(
-                    conn.value().get_stats().latency_us,
-                    conn.value().is_hole_punched(),
-                )
-            })
+            .filter(|conn| !conn.is_closed())
+            .min_by_key(|conn| conn_selection_key(conn.value()))
             .map(|conn| conn.value().clone());
 
         if let Some(conn) = selected.as_ref() {
@@ -299,23 +330,73 @@ impl Peer {
         selected
     }
 
-    pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
-        let default_conn = self.default_conn.load();
-        if let Some(conn) = default_conn.as_ref() {
-            let flags = self.context.flags();
-            if !(flags.enable_ipv6 && flags.prefer_ipv6 && conn.is_closed()) {
-                conn.send_msg(msg).await?;
-                return Ok(());
+    fn select_flow_conn(&self, flow_hash: FlowHash) -> Option<ArcPeerConn> {
+        let mut flows = self.flow_bindings.lock();
+        let bucket = flows.bucket(flow_hash);
+        if let Some(binding) = flows.buckets.get_mut(&bucket)
+            && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
+        {
+            let bound = self
+                .conns
+                .get(&binding.conn_id)
+                .map(|conn| conn.value().clone());
+            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
+                binding.last_active = Instant::now();
+                drop(flows);
+                tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
+                    bucket, conn_id = ?conn.get_conn_id(), "reused flow binding");
+                return Some(conn);
             }
+        }
+        let Some(conn) = self.select_conn() else {
+            drop(flows);
+            tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
+                bucket, "no usable flow connection");
+            return None;
+        };
+        // A collision joins the bucket's active binding rather than evicting an
+        // existing flow. This bounds memory without migrating flows under load.
+        flows.bind(bucket, conn.get_conn_id(), Instant::now());
+        drop(flows);
+        tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
+            bucket, conn_id = ?conn.get_conn_id(), "created flow binding");
+        Some(conn)
+    }
+
+    pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
+        match self.try_send_msg(msg).await? {
+            None => Ok(()),
+            Some(_) => Err(Error::PeerNoConnectionError(self.peer_node_id)),
+        }
+    }
+
+    /// Returns the unsent packet only when no usable connection can be selected.
+    pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
+        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
+            self.data_active.store(true, Ordering::Relaxed);
+        }
+        if let Some(key) = msg.flow_hash {
+            let Some(conn) = self.select_flow_conn(key) else {
+                return Ok(Some(msg));
+            };
+            conn.send_msg(msg).await?;
+            return Ok(None);
+        }
+        let default_conn = self.default_conn.load();
+        if let Some(conn) = default_conn.as_ref()
+            && !conn.is_closed()
+        {
+            conn.send_msg(msg).await?;
+            return Ok(None);
         }
         drop(default_conn);
 
         let Some(conn) = self.select_conn() else {
-            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+            return Ok(Some(msg));
         };
         conn.send_msg(msg).await?;
 
-        Ok(())
+        Ok(None)
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -348,6 +429,14 @@ impl Peer {
     }
 
     pub fn has_live_conns(&self) -> bool {
+        if self
+            .default_conn
+            .load()
+            .as_ref()
+            .is_some_and(|conn| !conn.is_closed())
+        {
+            return true;
+        }
         self.conns.iter().any(|entry| !entry.value().is_closed())
     }
 
@@ -391,7 +480,7 @@ impl Peer {
     }
 
     pub fn get_peer_public_key(&self) -> Option<Vec<u8>> {
-        self.peer_public_key.read().clone()
+        self.connection_binding.read().clone()
     }
 }
 
@@ -412,11 +501,15 @@ impl Drop for Peer {
 mod tests {
     use super::*;
     use crate::{
+        packet::PacketType,
+        peers::{PeerConnectionOrigin, recv_packet_envelope_from_chan},
+    };
+    use crate::{
         peers::{
             conn::peer_session::PeerSessionStore, create_packet_recv_chan,
             test_support::NoopPeerContext,
         },
-        proto::common::{FlagsInConfig, TunnelInfo},
+        proto::common::{Flags, TunnelInfo},
         tunnel::{SplitTunnel, Tunnel, ring::create_ring_tunnel_pair},
     };
 
@@ -461,12 +554,11 @@ mod tests {
 
     #[tokio::test]
     async fn preferred_cache_upgrades_verified_ipv6_and_falls_back_without_removing_ipv4() {
-        let context: ArcPeerContext =
-            Arc::new(NoopPeerContext::default().with_flags(FlagsInConfig {
-                enable_ipv6: true,
-                prefer_ipv6: true,
-                ..Default::default()
-            }));
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(Flags {
+            enable_ipv6: true,
+            prefer_ipv6: true,
+            ..Default::default()
+        }));
         let (client_tx, _client_rx) = create_packet_recv_chan();
         let (server_tx, _server_rx) = create_packet_recv_chan();
         let client = Peer::new(2, client_tx, context.clone());
@@ -530,25 +622,326 @@ mod tests {
             preferred_conn_sort_key(90_000, false, true, true)
                 < preferred_conn_sort_key(10, false, false, true)
         );
-        assert!(conn_latency_sort_key(10, false) < conn_latency_sort_key(90_000, false));
+        assert!(
+            preferred_conn_sort_key(10, false, false, true)
+                < preferred_conn_sort_key(90_000, false, false, true)
+        );
         assert!(
             preferred_conn_sort_key(10, false, false, true)
                 < preferred_conn_sort_key(0, false, true, false)
         );
     }
 
-    #[test]
-    fn measured_relay_precedes_unverified_hole_punch_path() {
-        assert!(conn_latency_sort_key(20_000, false) < conn_latency_sort_key(0, true));
+    fn flow(port: u16) -> FlowHash {
+        crate::packet::FlowKey {
+            src: ([10, 0, 0, 1], port).into(),
+            dst: ([10, 0, 0, 2], 5000).into(),
+            protocol: 17,
+        }
+        .into()
     }
 
-    #[test]
-    fn unmeasured_regular_connection_keeps_existing_priority() {
-        assert!(conn_latency_sort_key(0, false) < conn_latency_sort_key(20_000, false));
+    async fn add_connection(
+        peer: &Peer,
+        recv: PacketRecvChan,
+        rtt: Option<u32>,
+    ) -> (PeerConnId, PeerConn) {
+        let (left, right) = create_ring_tunnel_pair();
+        let sessions = Arc::new(PeerSessionStore::new());
+        let context = Arc::new(NoopPeerContext::default());
+        let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
+        let mut server = PeerConn::new(2, context, right, sessions);
+        let (left, right) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        left.unwrap();
+        right.unwrap();
+        server.start_recv_loop(recv).await;
+        if let Some(rtt) = rtt {
+            client.record_latency_for_test(rtt);
+        }
+        let id = client.get_conn_id();
+        peer.add_peer_conn(client).await.unwrap();
+        (id, server)
     }
 
-    #[test]
-    fn verified_lower_latency_path_can_be_preferred() {
-        assert!(conn_latency_sort_key(5_000, true) < conn_latency_sort_key(20_000, false));
+    fn new_peer() -> Peer {
+        let (sender, _receiver) = create_packet_recv_chan();
+        Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[tokio::test]
+    async fn retired_root_cannot_keep_a_cached_or_flow_bound_tunnel_live() {
+        use crate::peers::{conn::peer_session::SessionKey, tests::admin_context};
+        let peer = new_peer();
+        peer.close_event_listener.abort();
+        let mut servers = Vec::new();
+        let mut ids = Vec::new();
+        let sessions = Arc::new(PeerSessionStore::new());
+        let key = SessionKey::new("net".into(), 2);
+        for _ in 0..2 {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client = PeerConn::new(1, admin_context(1), left, sessions.clone());
+            let mut server = PeerConn::new(
+                2,
+                admin_context(2),
+                right,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (sent, received) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(()))
+            );
+            sent.unwrap();
+            received.unwrap();
+            ids.push(client.get_conn_id());
+            peer.add_peer_conn(client).await.unwrap();
+            servers.push(server);
+            assert_eq!(
+                peer.select_flow_conn(flow(101)).unwrap().get_conn_id(),
+                *ids.last().unwrap()
+            );
+            assert!(sessions.get(&key).unwrap().is_valid());
+        }
+        assert!(peer.conns.get(&ids[0]).unwrap().is_closed());
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), ids[1]);
+    }
+
+    #[tokio::test]
+    async fn cached_live_connection_does_not_scan_connection_map() {
+        let peer = Arc::new(new_peer());
+        assert!(!peer.has_live_conns());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (conn_id, _server) = add_connection(&peer, sender, Some(1_000)).await;
+        assert!(peer.has_live_conns());
+        peer.select_conn().unwrap();
+
+        // Cached availability must not wait for the connection map's shard lock.
+        let conn_guard = peer.conns.get_mut(&conn_id).unwrap();
+        let check_peer = peer.clone();
+        let check = tokio::task::spawn_blocking(move || check_peer.has_live_conns());
+        let result = crate::foundation::time::timeout(Duration::from_secs(1), check).await;
+        drop(conn_guard);
+        assert!(result.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn send_failure_marks_connection_closed_without_waiting_for_ping() {
+        let (left, right) = create_ring_tunnel_pair();
+        let (stream, _sink) = right.split();
+        drop(stream);
+        let conn = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            left,
+            Arc::new(PeerSessionStore::new()),
+        );
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let mut packet = ZCPacket::new_with_payload(b"closed sink");
+                packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                if conn.send_msg(packet).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(conn.is_closed());
+    }
+
+    async fn packet_skips_failed_connection_before_cache_cleanup(flow_key: Option<FlowHash>) {
+        let peer = new_peer();
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let (old, old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
+        let (_, new_server) = add_connection(&peer, sender, Some(1_000)).await;
+        let old_conn = peer.conns.get(&old).unwrap().value().clone();
+        peer.default_conn.store(Some(old_conn.clone()));
+        if let Some(key) = flow_key {
+            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        }
+        // Keep the stale cache entry so the result cannot depend on task ordering.
+        peer.close_event_listener.abort();
+        drop(old_server);
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let mut packet = ZCPacket::new_with_payload(b"closed sink");
+                packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                if old_conn.send_msg(packet).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(old_conn.is_closed());
+        assert!(peer.has_live_conns());
+        assert_eq!(peer.get_default_conn_id(), old);
+
+        let mut packet = ZCPacket::new_with_payload(b"packet after failure");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        packet.flow_hash = flow_key;
+        peer.send_msg(packet).await.unwrap();
+        let envelope = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (packet, ingress) = envelope.into_parts();
+        assert_eq!(packet.payload(), b"packet after failure");
+        assert_eq!(
+            ingress.peer_connection().unwrap().1,
+            new_server.get_conn_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn unkeyed_packet_skips_failed_connection_before_cache_cleanup() {
+        packet_skips_failed_connection_before_cache_cleanup(None).await;
+    }
+
+    #[tokio::test]
+    async fn active_flow_skips_failed_connection_before_cache_cleanup() {
+        packet_skips_failed_connection_before_cache_cleanup(Some(flow(1234))).await;
+    }
+
+    #[tokio::test]
+    async fn unmeasured_regular_connection_precedes_unverified_hole_punch() {
+        let (tunnel, _remote) = create_ring_tunnel_pair();
+        let regular = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            tunnel,
+            Arc::new(PeerSessionStore::new()),
+        );
+        for origin in [
+            PeerConnectionOrigin::TcpHolePunch,
+            PeerConnectionOrigin::UdpHolePunch,
+        ] {
+            let (tunnel, _remote) = create_ring_tunnel_pair();
+            let hole_punched = PeerConn::new_with_peer_id_hint_and_origin(
+                1,
+                Arc::new(NoopPeerContext::default()),
+                tunnel,
+                None,
+                Arc::new(PeerSessionStore::new()),
+                origin,
+            );
+            assert!(conn_selection_key(&regular) < conn_selection_key(&hole_punched));
+            hole_punched.record_latency_for_test(1_000);
+            assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
+        }
+    }
+
+    fn distinct_flow(peer: &Peer, existing: FlowHash) -> FlowHash {
+        let flows = peer.flow_bindings.lock();
+        (1..=u16::MAX)
+            .map(flow)
+            .find(|key| flows.bucket(*key) != flows.bucket(existing))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn active_flow_survives_new_connection_and_periodic_reselection() {
+        let peer = new_peer();
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let (old, old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
+        let key = flow(1234);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        let (new, new_server) = add_connection(&peer, sender, Some(1_000)).await;
+        // A slow but open connection must keep its existing flow.
+        for _ in 0..15 {
+            peer.conns
+                .get(&old)
+                .unwrap()
+                .record_latency_for_test(500_000);
+        }
+        peer.default_conn.store(None);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        let new_key = distinct_flow(&peer, key);
+        assert_eq!(peer.select_flow_conn(new_key).unwrap().get_conn_id(), new);
+
+        for (key, expected) in [
+            (key, old_server.get_conn_id()),
+            (new_key, new_server.get_conn_id()),
+        ] {
+            let mut packet = ZCPacket::new_with_payload(b"business data");
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            packet.flow_hash = Some(key);
+            peer.send_msg(packet).await.unwrap();
+            let envelope = crate::foundation::time::timeout(
+                Duration::from_secs(1),
+                recv_packet_envelope_from_chan(&mut receiver),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (packet, ingress) = envelope.into_parts();
+            assert_eq!(packet.payload(), b"business data");
+            assert_eq!(ingress.peer_connection().unwrap().1, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_flow_can_rebind_and_closed_connection_cannot_trap_active_flow() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
+        let key = flow(1234);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        let (new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
+        peer.default_conn.store(None);
+        // Activity renews the idle timeout even across repeated intervals.
+        for _ in 0..2 {
+            {
+                let mut flows = peer.flow_bindings.lock();
+                let bucket = flows.bucket(key);
+                flows.buckets.get_mut(&bucket).unwrap().last_active -=
+                    FlowBindings::IDLE_TIMEOUT - Duration::from_secs(1);
+            }
+            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        }
+        {
+            let mut flows = peer.flow_bindings.lock();
+            let bucket = flows.bucket(key);
+            flows.buckets.get_mut(&bucket).unwrap().last_active -= FlowBindings::IDLE_TIMEOUT;
+        }
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), new);
+        peer.close_peer_conn(&new).await.unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.conns.contains_key(&new) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+    }
+
+    #[tokio::test]
+    async fn bucket_collisions_and_capacity_never_evict_an_active_binding() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
+        for port in 1..=u16::MAX {
+            assert_eq!(
+                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                old
+            );
+        }
+        assert!(peer.flow_bindings.lock().buckets.len() <= FlowBindings::BUCKETS);
+        let (_new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
+        peer.default_conn.store(None);
+        for port in 1..=u16::MAX {
+            assert_eq!(
+                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                old
+            );
+        }
     }
 }

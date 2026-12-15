@@ -1,23 +1,34 @@
 use std::sync::Arc;
 
+#[cfg(feature = "tun")]
+use tokio::sync::Mutex;
+
 #[cfg(any(feature = "management-rpc", test))]
 use easytier_core::instance::manager::InstanceManager;
 #[cfg(feature = "management-rpc")]
 use easytier_core::management::ProcessRuntimeProvider;
 use easytier_core::{
-    config::toml::TomlConfig,
+    config::toml::{ConfigLoader as _, TomlConfig},
     instance::{CoreInstance, manager::InstanceFactory},
     process_runtime::CoreProcessRuntime,
 };
 
 use crate::common::global_ctx::EventBusSubscriber;
 
+#[cfg(feature = "tun")]
+use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicRegistry};
 use super::{
     composition::compose_native_core_instance, host::NativeInstanceHost,
-    runtime_host::NativeInstanceRuntimeHost,
+    runtime_executor::NativeInstanceExecutor, runtime_host::NativeInstanceRuntimeHost,
 };
 
 pub type NativeCoreInstance = CoreInstance<NativeInstanceHost>;
+#[cfg(all(feature = "management-rpc", feature = "tun"))]
+mod mobile_tun;
+#[cfg(all(feature = "management-rpc", feature = "tun"))]
+pub use mobile_tun::MobileTunConfig;
+#[cfg(all(feature = "management-rpc", feature = "tun", mobile))]
+pub use mobile_tun::{attach_mobile_tun_fd, get_mobile_tun_config};
 #[cfg(feature = "management-rpc")]
 pub type NativeInstanceManager = InstanceManager<NativeInstanceFactory>;
 #[cfg(feature = "management")]
@@ -30,12 +41,16 @@ pub fn native_instance_manager() -> NativeInstanceManager {
 }
 
 #[cfg(feature = "management")]
-pub fn native_cli_instance_manager() -> NativeInstanceManager {
+pub fn native_cli_instance_manager(
+    shared_runtime: bool,
+    thread_count: u32,
+) -> anyhow::Result<NativeInstanceManager> {
     let process_runtime = CoreProcessRuntime::new();
-    InstanceManager::new(
-        NativeInstanceFactory::new(process_runtime).with_cli_event_logging(),
-        None,
-    )
+    let mut factory = NativeInstanceFactory::new(process_runtime).with_cli_event_logging();
+    if shared_runtime {
+        factory.shared_executor = Some(Arc::new(NativeInstanceExecutor::new(true, thread_count)?));
+    }
+    Ok(InstanceManager::new(factory, None))
 }
 
 pub fn create_native_instance(config: TomlConfig) -> anyhow::Result<Arc<NativeCoreInstance>> {
@@ -124,7 +139,10 @@ fn native_instance_manager_with_optional_runtime(
 /// Native construction Adapter for the canonical core InstanceManager.
 pub struct NativeInstanceFactory {
     process_runtime: Arc<CoreProcessRuntime>,
+    #[cfg(feature = "tun")]
+    shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
     runtime_handle: Option<tokio::runtime::Handle>,
+    shared_executor: Option<Arc<NativeInstanceExecutor>>,
     compact_runtime: bool,
     #[cfg(feature = "logging")]
     log_cli_events: bool,
@@ -134,7 +152,10 @@ impl NativeInstanceFactory {
     pub fn new(process_runtime: Arc<CoreProcessRuntime>) -> Self {
         Self {
             process_runtime,
+            #[cfg(feature = "tun")]
+            shared_virtual_nic_registry: Arc::new(Mutex::new(SharedVirtualNicRegistry::new())),
             runtime_handle: None,
+            shared_executor: None,
             compact_runtime: false,
             #[cfg(feature = "logging")]
             log_cli_events: false,
@@ -153,6 +174,7 @@ impl NativeInstanceFactory {
         self
     }
 
+    #[cfg(feature = "management-rpc")]
     fn with_compact_runtime(mut self) -> Self {
         self.compact_runtime = true;
         self
@@ -197,14 +219,29 @@ impl InstanceFactory for NativeInstanceFactory {
         config: TomlConfig,
         (): Self::CreateContext,
     ) -> Result<Arc<Self::Instance>, Self::Error> {
-        let _runtime = self
-            .runtime_handle
+        let executor = if self.compact_runtime {
+            None
+        } else if let Some(executor) = &self.shared_executor {
+            Some(executor.clone())
+        } else {
+            let flags = config.get_flags();
+            Some(Arc::new(NativeInstanceExecutor::new(
+                flags.multi_thread,
+                flags.multi_thread_count.max(2),
+            )?))
+        };
+        let runtime_handle = executor
             .as_ref()
-            .map(tokio::runtime::Handle::enter);
+            .map(|executor| executor.handle())
+            .or_else(|| self.runtime_handle.clone());
+        let _runtime = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         let instance = compose_native_core_instance(
             config,
             self.process_runtime.clone(),
+            #[cfg(feature = "tun")]
+            self.shared_virtual_nic_registry.clone(),
             self.compact_runtime,
+            executor,
         )?;
         #[cfg(feature = "logging")]
         if self.log_cli_events {
@@ -225,7 +262,10 @@ impl ProcessRuntimeProvider for NativeInstanceFactory {
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::{config::toml::ConfigLoader as _, instance::CoreInstanceState};
+    use std::{future::pending, time::Duration};
+
+    use easytier_core::instance::{CoreInstanceState, manager::ConfigFileControl};
+    use tokio::runtime::RuntimeFlavor;
 
     use super::*;
 

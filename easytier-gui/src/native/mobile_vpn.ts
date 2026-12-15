@@ -12,7 +12,7 @@ import {
   type VpnTileAction,
   type VpnStatusResponse,
 } from '../../../tauri-plugin-vpnservice/guest-js/index'
-import { clearTunFd, collectNetworkInfo, getConfig, getLocalVpnStatus, isLocalVpnConnected, listNetworkInstanceIds, setTunFd } from './backend'
+import { getMobileTunConfig, clearTunFd, collectNetworkInfo, getConfig, getLocalVpnStatus, isLocalVpnConnected, listNetworkInstanceIds, setTunFd } from './backend'
 
 type Route = NetworkTypes.Route
 
@@ -21,6 +21,7 @@ interface vpnStatus {
   ipv4Addr: string | null | undefined
   ipv4Cidr: number | null | undefined
   routes: string[]
+  addresses?: string[]
   dns: string | null | undefined
 }
 
@@ -228,6 +229,7 @@ function resetVpnConfigStatus() {
   curVpnStatus.ipv4Addr = undefined
   curVpnStatus.ipv4Cidr = undefined
   curVpnStatus.routes = []
+  curVpnStatus.addresses = undefined
   curVpnStatus.dns = undefined
 }
 
@@ -245,6 +247,7 @@ function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_statu
     return
   }
 
+  curVpnStatus.addresses = status?.ipv4Addrs?.length ? [...status.ipv4Addrs].sort() : undefined
   const ipv4WithCidr = status?.ipv4Addr
   if (ipv4WithCidr?.length) {
     const [ipv4Addr, cidr] = ipv4WithCidr.split('/')
@@ -394,7 +397,7 @@ async function doStopVpn(force = false) {
   resetVpnConfigStatus()
 }
 
-async function doStartVpn(instanceId: string, generation: number, ipv4Addr: string, cidr: number, routes: string[], dns?: string) {
+async function doStartVpn(instanceId: string, generation: number, ipv4Addr: string, cidr: number, routes: string[], dns?: string, addresses?: string[]) {
   if (curVpnStatus.running) {
     return
   }
@@ -415,6 +418,7 @@ async function doStartVpn(instanceId: string, generation: number, ipv4Addr: stri
     requestId: owner.requestId,
     instanceId,
     ipv4Addr: `${ipv4Addr}/${cidr}`,
+    ipv4Addrs: addresses,
     routes,
     dns,
     disallowedApplications: [],
@@ -443,6 +447,7 @@ async function doStartVpn(instanceId: string, generation: number, ipv4Addr: stri
     curVpnStatus.ipv4Addr = ipv4Addr
     curVpnStatus.ipv4Cidr = cidr
     curVpnStatus.routes = routes
+    curVpnStatus.addresses = addresses
     curVpnStatus.dns = dns
     activeVpnInstanceId = instanceId
     // Only a committed replacement can recover its own earlier failure. A
@@ -674,8 +679,21 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
     return
   }
 
+  let shared: Awaited<ReturnType<typeof getMobileTunConfig>> | undefined
+  try {
+    const runningIds = ((await listNetworkInstanceIds()).running_inst_ids ?? []).map(Utils.UuidToStr)
+    shared = await getMobileTunConfig(runningIds)
+  } catch (error) {
+    if (!/unknown command|command .*not found|not implemented/i.test(String(error))) throw error
+  }
+  if (shared) shared.addresses = [...shared.addresses].sort()
+  if (!isCurrentVpnReconcile(instanceId, generation)) return
+  if (shared && !shared.instance_ids.includes(instanceId)) {
+    throw new Error(shared.rejected.find(item => item.instance_id === instanceId)?.error || 'vpn_no_network')
+  }
   const virtualIpv4 = curNetworkInfo.my_node_info?.virtual_ipv4
-  const virtual_ip = virtualIpv4?.address?.addr ? Utils.ipv4ToString(virtualIpv4.address) : undefined
+  const primaryAddress = shared?.addresses.find(address => address.includes('.')) ?? shared?.addresses[0]
+  const virtual_ip = primaryAddress?.split('/')[0] ?? (virtualIpv4?.address?.addr ? Utils.ipv4ToString(virtualIpv4.address) : undefined)
 
   if (!virtual_ip || !virtual_ip.length) {
     scheduleVpnReconcile(
@@ -688,20 +706,21 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
 
   vpnReconcileAttempts = 0
 
-  let network_length = virtualIpv4?.network_length
+  let network_length = primaryAddress ? Number(primaryAddress.split('/')[1]) : virtualIpv4?.network_length
   if (!network_length) {
     network_length = 24
   }
 
-  const routes = getRoutesForVpn(curNetworkInfo?.routes, config)
+  const routes = shared?.routes ?? getRoutesForVpn(curNetworkInfo?.routes, config)
 
-  const dns = config.enable_magic_dns ? '100.100.100.101' : undefined
+  const dns = shared ? shared.dns : config.enable_magic_dns ? '100.100.100.101' : undefined
 
   const ipChanged = virtual_ip !== curVpnStatus.ipv4Addr
   const cidrChanged = network_length !== curVpnStatus.ipv4Cidr
   const routesChanged = JSON.stringify(routes) !== JSON.stringify(curVpnStatus.routes)
   const dnsChanged = dns != curVpnStatus.dns
-  const configChanged = ipChanged || cidrChanged || routesChanged || dnsChanged
+  const addressesChanged = JSON.stringify(shared?.addresses) !== JSON.stringify(curVpnStatus.addresses)
+  const configChanged = ipChanged || cidrChanged || routesChanged || dnsChanged || addressesChanged
   const shouldStartVpn = !curVpnStatus.running
 
   if (shouldStartVpn || configChanged) {
@@ -714,7 +733,7 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
       if (!isCurrentVpnReconcile(instanceId, generation))
         return
 
-      await doStartVpn(instanceId, generation, virtual_ip, network_length, routes, dns)
+      await doStartVpn(instanceId, generation, virtual_ip, network_length, routes, dns, shared?.addresses)
       if (!isCurrentVpnReconcile(instanceId, generation) && activeVpnInstanceId === instanceId) {
         await doStopVpn()
       }

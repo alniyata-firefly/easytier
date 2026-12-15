@@ -391,7 +391,7 @@ async fn capabilities(
     auth: super::users::AuthSession,
     Extension(observability): Extension<Arc<Observability>>,
 ) -> Result<Json<Capabilities>, HttpHandleError> {
-    let user_id = authed_user_id(&auth)?;
+    let user_id = authed_user_id(&auth).await?;
     Ok(Json(Capabilities {
         history_available: observability.history_url.is_some(),
         collector_enabled: observability
@@ -529,7 +529,7 @@ async fn history(
     Path((machine_id, instance_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<HistoryResponse>, HttpHandleError> {
-    let user_id = authed_user_id(&auth)?;
+    let user_id = authed_user_id(&auth).await?;
     verify_history_owner(&service.db, user_id, machine_id, instance_id).await?;
     let scope = MetricScope {
         web_id: observability.web_id.clone(),

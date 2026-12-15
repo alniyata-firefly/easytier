@@ -36,12 +36,17 @@ export interface RemoteMode extends WebClientConfig {
     remote_rpc_address: string
 }
 
-export function saveMode(mode: Mode) {
+export async function saveMode(mode: Mode) {
+    if (type() === 'android') {
+        await saveAndroidPreferences({ profile: mode })
+        return
+    }
     localStorage.setItem('app_mode', JSON.stringify(mode))
 }
 
 
 export function loadMode(): Mode {
+    if (type() === 'android') return androidPreferences().profile
     const modeStr = localStorage.getItem('app_mode')
     if (modeStr) {
         let mode = JSON.parse(modeStr) as Mode

@@ -14,10 +14,12 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use atomic_shim::AtomicU64;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -113,8 +115,11 @@ where
     socket_runtime: HostSocketRuntime,
     sockets: HostSocketFactory<B>,
     listeners: HostTcpListenerFactory<B>,
-    environment: Arc<HostConnectorEnvironmentSnapshot>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
     environment_io: Arc<E>,
+    /// Bumped by the host adapter whenever a new environment snapshot is
+    /// stored. Connector address caches use it to invalidate immediately.
+    environment_epoch: Arc<AtomicU64>,
     external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
 
@@ -126,17 +131,24 @@ where
     pub fn new(
         runtime: HostSocketRuntime,
         backend: Arc<B>,
-        environment: HostConnectorEnvironmentSnapshot,
+        environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
         environment_io: Arc<E>,
     ) -> Self {
         Self {
             socket_runtime: runtime.clone(),
             sockets: HostSocketFactory::new(runtime.clone(), backend.clone()),
             listeners: HostTcpListenerFactory::new(runtime, backend),
-            environment: Arc::new(environment),
+            environment,
             environment_io,
+            environment_epoch: Arc::new(AtomicU64::new(0)),
             external_tunnel_connector: None,
         }
+    }
+
+    /// Shares the host environment update epoch with the instance runtime.
+    pub fn with_environment_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.environment_epoch = epoch;
+        self
     }
 
     pub fn with_external_tunnel_connector(
@@ -234,7 +246,11 @@ where
     }
 
     async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-        self.environment.ip_list()
+        self.environment.load().ip_list()
+    }
+
+    fn environment_epoch(&self) -> u64 {
+        self.environment_epoch.load(Ordering::Acquire)
     }
 
     async fn preferred_ipv6_source(
@@ -242,7 +258,7 @@ where
         ip: Ipv6Addr,
         _context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
-        self.environment.preferred_ipv6_source(ip)
+        self.environment.load().preferred_ipv6_source(ip)
     }
 }
 
@@ -256,11 +272,11 @@ where
     }
 
     fn mapped_listeners(&self) -> Vec<Url> {
-        self.environment.mapped_listeners.clone()
+        self.environment.load().mapped_listeners.clone()
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
-        self.environment.local_ips.contains(ip)
+        self.environment.load().local_ips.contains(ip)
     }
 }
 
@@ -279,12 +295,30 @@ where
     B: ConnectorHostSocketBackend,
     E: HostConnectorEnvironmentIo,
 {
-    let runtime = Arc::new(HostConnectorRuntime::new(
+    new_connector_host_shared(
         socket_runtime,
         backend,
-        environment,
+        Arc::new(ArcSwap::from_pointee(environment)),
         environment_io,
-    ));
+        Arc::new(AtomicU64::new(0)),
+    )
+}
+
+pub fn new_connector_host_shared<B, E>(
+    socket_runtime: HostSocketRuntime,
+    backend: Arc<B>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
+    environment_io: Arc<E>,
+    environment_epoch: Arc<AtomicU64>,
+) -> ConnectorHost<B, E>
+where
+    B: ConnectorHostSocketBackend,
+    E: HostConnectorEnvironmentIo,
+{
+    let runtime = Arc::new(
+        HostConnectorRuntime::new(socket_runtime, backend, environment, environment_io)
+            .with_environment_epoch(environment_epoch),
+    );
     ConnectorHostAdapter::new(runtime.clone(), runtime)
 }
 
@@ -299,8 +333,31 @@ where
     B: ConnectorHostSocketBackend,
     E: HostConnectorEnvironmentIo,
 {
+    new_connector_host_with_external_tunnel_shared(
+        socket_runtime,
+        backend,
+        Arc::new(ArcSwap::from_pointee(environment)),
+        environment_io,
+        connector,
+        Arc::new(AtomicU64::new(0)),
+    )
+}
+
+pub fn new_connector_host_with_external_tunnel_shared<B, E>(
+    socket_runtime: HostSocketRuntime,
+    backend: Arc<B>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
+    environment_io: Arc<E>,
+    connector: Arc<dyn ExternalTunnelConnector>,
+    environment_epoch: Arc<AtomicU64>,
+) -> ConnectorHost<B, E>
+where
+    B: ConnectorHostSocketBackend,
+    E: HostConnectorEnvironmentIo,
+{
     let runtime = Arc::new(
         HostConnectorRuntime::new(socket_runtime, backend, environment, environment_io)
+            .with_environment_epoch(environment_epoch)
             .with_external_tunnel_connector(connector),
     );
     ConnectorHostAdapter::new(runtime.clone(), runtime)
@@ -339,6 +396,36 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn host_connector_runtime_reports_shared_environment_epoch() {
+        let environment = Arc::new(ArcSwap::from_pointee(test_environment_snapshot()));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let runtime = HostConnectorRuntime::new(
+            HostSocketRuntime::new(),
+            Arc::new(UnsupportedBackend::default()),
+            environment.clone(),
+            Arc::new(TestEnvironmentIo::default()),
+        )
+        .with_environment_epoch(epoch.clone());
+        assert_eq!(ConnectorRuntime::environment_epoch(&runtime), 0);
+        let runtime = Arc::new(runtime);
+        let host = ConnectorHostAdapter::new(runtime.clone(), runtime.clone());
+        let context = SocketContext::default();
+        let initial = environment.load().ip_list();
+        assert_eq!(host.collect_ip_addrs(&context).await, initial);
+
+        environment.store(Arc::default());
+        epoch.store(7, Ordering::Release);
+        assert_eq!(runtime.environment_epoch(), 7);
+        let manual = host.interface_addrs().await.unwrap();
+        assert!(manual.interface_ipv4s.is_empty());
+        let next = environment.load().ip_list();
+        assert_eq!(host.collect_foreign_ip_addrs(&context).await, next);
+        assert_eq!(host.collect_ip_addrs(&context).await, next);
+        assert!(host.mapped_listeners().is_empty());
+        assert!(!host.is_local_ip(&"192.0.2.1".parse().unwrap()));
+    }
 
     #[derive(Default)]
     struct UnsupportedBackend {
@@ -724,9 +811,9 @@ mod tests {
         ));
         let handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
             host,
+            Arc::new(crate::connectivity::NoLocalListeners),
             SocketContext::default().with_socket_mark(Some(7)),
             Some(Arc::new(FixedStunProvider)),
-            Arc::new(crate::connectivity::NoLocalListeners),
         );
 
         let response = handler
@@ -745,6 +832,14 @@ mod tests {
         assert_eq!(
             response.public_ipv4,
             Some("198.51.100.7".parse::<std::net::Ipv4Addr>().unwrap().into())
+        );
+        assert_eq!(
+            response
+                .listeners
+                .into_iter()
+                .map(Url::from)
+                .collect::<Vec<_>>(),
+            vec!["tcp://192.0.2.1:11010".parse::<Url>().unwrap()]
         );
     }
 

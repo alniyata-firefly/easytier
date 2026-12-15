@@ -33,7 +33,7 @@ async fn logs(
     Extension(logs): Extension<Arc<ServerLogs>>,
     query: Result<Query<ServerLogQuery>, QueryRejection>,
 ) -> Result<Json<ServerLogPage>, HttpHandleError> {
-    let user_id = authed_user_id(&auth)?;
+    let user_id = authed_user_id(&auth).await?;
     ensure_admin(&service.db, user_id)
         .await
         .map_err(|(status, mut error)| {

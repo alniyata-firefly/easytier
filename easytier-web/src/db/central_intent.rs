@@ -826,6 +826,9 @@ mod tests {
         let network_id = Uuid::new_v4();
         let mut intent = intent(user_id, network_id, devices);
         intent.transport = NetworkTransportSettings {
+            enable_udp_fec: None,
+            enable_udp_fec_kcp: None,
+            enable_udp_fec_quic: None,
             data_compress_algo: Some(2),
             enable_kcp_proxy: Some(false),
             disable_kcp_input: Some(false),

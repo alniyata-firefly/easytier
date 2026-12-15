@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rand::{Rng, thread_rng};
@@ -14,7 +15,7 @@ use tokio::{
 
 use crate::{
     config::PeerId,
-    foundation::time::{Interval, interval, timeout},
+    foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
     peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
     tunnel::{
@@ -27,6 +28,46 @@ use crate::{
 enum PingResponse {
     Pong(u128),
     LivenessEcho,
+}
+
+const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
+const QUEUE_RTT_MULTIPLIER: u32 = 2;
+const MIN_QUEUE_DELAY_US: u32 = 50_000;
+
+#[derive(Default)]
+struct QueueDelayEstimate {
+    samples: VecDeque<(Instant, u32)>,
+    baseline_us: Option<u32>,
+}
+
+impl QueueDelayEstimate {
+    fn record(&mut self, now: Instant, rtt_us: u32) -> u32 {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= QUEUE_RTT_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, rtt_us));
+
+        let minimum_us = self
+            .samples
+            .iter()
+            .map(|(_, sample)| *sample)
+            .min()
+            .unwrap();
+        let baseline_us = match self.baseline_us {
+            Some(previous) if minimum_us > previous => {
+                previous + (minimum_us - previous).div_ceil(8)
+            }
+            _ => minimum_us,
+        };
+        self.baseline_us = Some(baseline_us);
+        baseline_us
+            .saturating_mul(QUEUE_RTT_MULTIPLIER)
+            .max(MIN_QUEUE_DELAY_US)
+    }
 }
 
 struct PingIntervalController {
@@ -124,6 +165,7 @@ impl PingIntervalController {
 }
 
 pub struct PeerConnPinger {
+    pub(super) fast_ping: Arc<AtomicBool>,
     my_peer_id: PeerId,
     peer_id: PeerId,
     sink: MpscTunnelSender,
@@ -163,6 +205,7 @@ impl PeerConnPinger {
     ) -> Self {
         Self {
             my_peer_id,
+            fast_ping: Arc::new(AtomicBool::new(false)),
             peer_id,
             sink,
             latency_stats,
@@ -188,13 +231,13 @@ impl PeerConnPinger {
         seq: u32,
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
+        let now = Instant::now();
         // should add seq here. so latency can be calculated more accurately
         let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
         self.context.record_control_tx(&self.network_name, req_len);
 
-        let now = Instant::now();
         let wait_for_pong = async {
             loop {
                 match receiver.recv().await {
@@ -257,11 +300,17 @@ impl PeerConnPinger {
         let throughput = self.throughput_stats.clone();
         let controller_loss_counter = loss_counter.clone();
         let max_interval = self.max_interval;
+        let fast_ping = self.fast_ping.clone();
         controller_tasks.spawn(async move {
             let mut controller =
                 PingIntervalController::new(throughput, controller_loss_counter, max_interval);
             loop {
                 controller.tick().await;
+                controller.max_interval = if fast_ping.load(Ordering::Relaxed) {
+                    Duration::from_secs(1)
+                } else {
+                    max_interval
+                };
                 if !controller.should_send_ping() {
                     continue;
                 }
@@ -273,6 +322,7 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
+        let mut queue_delay_estimate = QueueDelayEstimate::default();
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -290,8 +340,13 @@ impl PeerConnPinger {
             req_seq = req_seq.wrapping_add(1);
 
             if let Ok(response) = &ret {
+                // A liveness echo proves reachability, not prompt delivery of a
+                // queued packet. Only a matching Pong supplies an RTT sample.
                 if let PingResponse::Pong(lat) = response {
-                    self.latency_stats.record_latency(*lat as u32);
+                    let rtt_us = *lat as u32;
+                    self.latency_stats.record_latency(rtt_us);
+                    let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
+                    self.sink.set_max_queue_delay_us(max_delay_us);
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
@@ -349,6 +404,85 @@ mod tests {
             Tunnel, filter::TunnelWithFilter, mpsc::MpscTunnel, ring::create_ring_tunnel_pair,
         },
     };
+
+    #[test]
+    fn queue_delay_uses_recent_minimum_and_adapts_upward_gradually() {
+        let start = Instant::now();
+        let mut estimate = QueueDelayEstimate::default();
+        assert_eq!(estimate.record(start, 90_000), 180_000);
+        assert_eq!(
+            estimate.record(start + Duration::from_secs(1), 400_000),
+            180_000
+        );
+        assert_eq!(estimate.record(start + QUEUE_RTT_WINDOW, 400_000), 257_500);
+        assert_eq!(
+            estimate.record(start + QUEUE_RTT_WINDOW + Duration::from_secs(1), 10_000),
+            MIN_QUEUE_DELAY_US
+        );
+    }
+    #[tokio::test]
+    async fn pong_latency_includes_waiting_for_send_queue_capacity() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        let (left, right) = create_ring_socket_pair(1);
+        let tunnel = MpscTunnel::new(RingTunnel::new(left, None), None);
+        let remote = RingTunnel::new(right, None);
+        let (mut stream, _sink) = remote.split();
+        let sender = tunnel.get_sink();
+        // Fill both the underlying ring and the MPSC queue without draining.
+        assert!(
+            timeout(Duration::from_millis(10), async {
+                loop {
+                    sender
+                        .send(ZCPacket::new_with_payload(b"queued business"))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .is_err()
+        );
+
+        let (ctrl_sender, mut receiver) = broadcast::channel(16);
+        let pinger = PeerConnPinger::new(
+            1,
+            2,
+            sender,
+            ctrl_sender.clone(),
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+        let probe = pinger.do_pingpong_once(&mut receiver, 1, None);
+        tokio::pin!(probe);
+        assert!(
+            timeout(Duration::from_millis(50), &mut probe)
+                .await
+                .is_err()
+        );
+        let reply = tokio::spawn(async move {
+            while let Some(Ok(packet)) = stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
+                    ctrl_sender.send(packet).unwrap();
+                    return;
+                }
+            }
+            panic!("queued Ping was not delivered");
+        });
+        let PingResponse::Pong(rtt) = timeout(Duration::from_secs(1), probe)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a measured Pong");
+        };
+        assert!(rtt >= 50_000, "send queue wait was excluded: {rtt} us");
+        reply.await.unwrap();
+    }
 
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test(start_paused = true)]

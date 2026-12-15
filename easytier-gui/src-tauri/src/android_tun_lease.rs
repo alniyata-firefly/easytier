@@ -12,6 +12,7 @@ pub(super) struct AndroidTunLease {
     pub(super) request_id: String,
     cancelled: watch::Sender<bool>,
     instance: OnceLock<Weak<dyn Any + Send + Sync>>,
+    members: Mutex<Vec<Weak<dyn Any + Send + Sync>>>,
 }
 
 impl AndroidTunLease {
@@ -20,6 +21,21 @@ impl AndroidTunLease {
         self.instance.set(Arc::downgrade(&instance)).is_ok()
     }
 
+    pub(super) fn bind_member<T: Any + Send + Sync>(&self, instance: &Arc<T>) {
+        let instance: Arc<dyn Any + Send + Sync> = instance.clone();
+        self.members
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::downgrade(&instance));
+    }
+    pub(super) fn bound_members<T: Any + Send + Sync>(&self) -> Vec<Arc<T>> {
+        self.members
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|weak| weak.upgrade()?.downcast::<T>().ok())
+            .collect()
+    }
     pub(super) fn bound_instance<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.instance.get()?.upgrade()?.downcast::<T>().ok()
     }
@@ -85,6 +101,7 @@ impl AndroidTunLeases {
             request_id,
             cancelled,
             instance: OnceLock::new(),
+            members: Mutex::new(Vec::new()),
         });
         if let Some(previous) = self.lock_current().replace(lease.clone()) {
             previous.cancel();
@@ -298,5 +315,23 @@ mod tests {
         assert!(leases.finish_if_current(&next));
         installed.take();
         assert_closed(&mut observer);
+    }
+    #[test]
+    fn shared_members_survive_primary_drop_and_never_match_a_replacement_object() {
+        let leases = AndroidTunLeases::new();
+        let lease = leases.begin(instance(1), "shared-request".into());
+        let primary = Arc::new(String::from("primary"));
+        let secondary = Arc::new(String::from("secondary"));
+        assert!(lease.bind_instance(&primary));
+        lease.bind_member(&primary);
+        lease.bind_member(&secondary);
+        assert_eq!(lease.bound_members::<String>().len(), 2);
+        drop(primary);
+        let members = lease.bound_members::<String>();
+        assert_eq!(members.len(), 1);
+        assert!(Arc::ptr_eq(&members[0], &secondary));
+        let replacement = Arc::new(String::from("secondary"));
+        assert!(!Arc::ptr_eq(&members[0], &replacement));
+        assert!(lease.bound_instance::<String>().is_none());
     }
 }

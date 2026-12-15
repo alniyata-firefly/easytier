@@ -11,6 +11,12 @@ use easytier_core::config::EncryptionAlgorithm;
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkTransportSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_udp_fec: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_udp_fec_kcp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_udp_fec_quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data_compress_algo: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_kcp_proxy: Option<bool>,
@@ -35,8 +41,9 @@ impl NetworkTransportSettings {
         if self.data_compress_algo.is_some_and(|algorithm| {
             algorithm != CompressionAlgoPb::None as i32
                 && algorithm != CompressionAlgoPb::Zstd as i32
+                && algorithm != CompressionAlgoPb::Lzo as i32
         }) {
-            return Err("data_compress_algo must be 1 (None) or 2 (Zstd)".to_owned());
+            return Err("data_compress_algo must be 1 (None), 2 (Zstd) or 3 (Lzo)".to_owned());
         }
         if let Some(algorithm) = &self.encryption_algorithm {
             algorithm
@@ -70,6 +77,16 @@ impl NetworkTransportSettings {
     }
 
     pub(crate) fn apply_to_config(&self, config: &mut NetworkConfig) {
+        if let Some(value) = self.enable_udp_fec {
+            config.enable_udp_fec = Some(value);
+        }
+        if let Some(value) = self.enable_udp_fec_kcp {
+            config.enable_udp_fec_kcp = Some(value);
+        }
+        if let Some(value) = self.enable_udp_fec_quic {
+            config.enable_udp_fec_quic = Some(value);
+        }
+
         if let Some(value) = self.data_compress_algo {
             config.data_compress_algo = Some(value);
         }
@@ -100,6 +117,16 @@ impl NetworkTransportSettings {
     }
 
     pub(crate) fn apply_to_flags(&self, flags: &mut Flags) {
+        if let Some(value) = self.enable_udp_fec {
+            flags.enable_udp_fec = value;
+        }
+        if let Some(value) = self.enable_udp_fec_kcp {
+            flags.enable_udp_fec_kcp = value;
+        }
+        if let Some(value) = self.enable_udp_fec_quic {
+            flags.enable_udp_fec_quic = value;
+        }
+
         if let Some(value) = self.data_compress_algo {
             flags.data_compress_algo = value;
         }
@@ -332,7 +359,7 @@ mod transport_tests {
             serde_json::from_str::<NetworkTransportSettings>(r#"{"enable_kcp_proxy":"false"}"#)
                 .is_err()
         );
-        for algorithm in [-1, 0, 3, 99] {
+        for algorithm in [-1, 0, 4, 99] {
             assert!(
                 NetworkTransportSettings {
                     data_compress_algo: Some(algorithm),
@@ -357,6 +384,9 @@ mod transport_tests {
     #[test]
     fn config_and_gateway_flags_share_explicit_transport_values() {
         let policy = NetworkTransportSettings {
+            enable_udp_fec: None,
+            enable_udp_fec_kcp: None,
+            enable_udp_fec_quic: None,
             data_compress_algo: Some(2),
             enable_kcp_proxy: Some(false),
             disable_kcp_input: Some(false),

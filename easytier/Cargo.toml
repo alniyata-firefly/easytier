@@ -61,7 +61,7 @@ strum = { workspace = true, features = ["derive"] }
 
 gethostname.workspace = true
 
-futures = { workspace = true, features = ["bilock", "unstable"] }
+futures = { workspace = true, features = ["default", "bilock", "unstable"] }
 
 tokio = { workspace = true, features = [
     "fs",
@@ -70,6 +70,7 @@ tokio = { workspace = true, features = [
     "net",
     "process",
     "rt",
+    "rt-multi-thread",
     "signal",
     "sync",
     "time",
@@ -112,7 +113,7 @@ rcgen = { version = "0.14.10", optional = true }
 tokio-rustls = { workspace = true, optional = true }
 
 # for tap device
-tun = { package = "tun-easytier", git = "https://github.com/EasyTier/rust-tun", features = [
+tun = { package = "tun-easytier", git = "https://github.com/EasyTier/rust-tun", rev = "43621f70b02c47086b40d34fdde997719668a6c0", features = [
     "async",
 ], optional = true }
 # for net ns
@@ -126,6 +127,7 @@ nix = { version = "0.31.3", features = [
 
 uuid = { workspace = true, features = [
     "v4",
+    "v5",
     "fast-rng",
     "macro-diagnostics",
     "serde",
@@ -136,6 +138,7 @@ once_cell.workspace = true
 
 # for rpc
 prost.workspace = true
+prost-types.workspace = true
 anyhow.workspace = true
 
 url = { workspace = true, features = ["serde"] }
@@ -177,8 +180,9 @@ async-recursion = "1.1.1"
 network-interface = "2.0.5"
 
 # for wireguard
-boringtun = { package = "boringtun-easytier", version = "0.6.1", optional = true }
-hkdf = { version = "0.13", optional = true }
+boringtun = { version = "0.7.1", optional = true }
+# Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation.
+hkdf = { version = "0.12.4", optional = true }
 sha2 = { workspace = true, optional = true }
 
 # for cli
@@ -203,7 +207,7 @@ sys-locale.workspace = true
 
 service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", branch = "main" }
 
-kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "268533568d734ae89dc89603078da3ca522effe1", optional = true }
+kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "a83d0952c4b0e9ebf64264f1ea50342141dd71ce", optional = true }
 
 # for dns connector
 hickory-resolver = { version = "0.25.2", optional = true }
@@ -235,8 +239,9 @@ machine-uid = "0.6.0"
 
 [target.'cfg(any(target_os = "linux"))'.dependencies]
 netlink-sys = { version = "0.9.0", optional = true }
+zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"], optional = true }
 [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", features = [
+windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "3279353956cfe53408d6085f6caf3909a4253582", features = [
     "static",
 ] }
 
@@ -254,6 +259,10 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Devices_DeviceAndDriverInstallation",
 ] }
 encoding = "0.2"
 winreg = "0.56"
@@ -277,6 +286,9 @@ jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 ], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+resolv-conf = { version = "0.7.6", optional = true }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"
@@ -325,6 +337,7 @@ default = [
     "faketcp",
     "magic-dns",
     "zstd",
+    "lzo",
     "upnp",
     "icmp-proxy",
     "management",
@@ -347,6 +360,7 @@ full = [
     "faketcp",
     "magic-dns",
     "zstd",
+    "lzo",
     "upnp",
     "icmp-proxy",
     "management",
@@ -354,7 +368,7 @@ full = [
     "extended-services",
     "tcp-hole-punch",
 ]
-cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width"]
+cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
 wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
 quic = ["wrapped-transport", "easytier-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "easytier-proto/quic"]
 kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]
@@ -362,7 +376,7 @@ mimalloc = ["dep:mimalloc"]
 aes-gcm = ["easytier-core/aes-gcm"]
 openssl-crypto = ["easytier-core/openssl-crypto"]
 ring-crypto = ["easytier-core/ring-crypto"]
-tun = ["dep:tun", "linux-netlink"]
+tun = ["dep:tun", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
 linux-netlink = ["dep:netlink-sys"]
 proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
 websocket = [
@@ -396,6 +410,8 @@ magic-dns = [
     "dns-resolver",
     "dep:hickory-client",
     "dep:hickory-server",
+    "dep:resolv-conf",
+    "dep:zbus",
     "easytier-core/proxy-packet",
     "easytier-proto/magic-dns",
 ]
@@ -406,6 +422,7 @@ faketcp = [
     "easytier-proto/faketcp",
 ]
 zstd = ["easytier-core/zstd", "easytier-proto/zstd"]
+lzo = ["easytier-core/lzo", "easytier-proto/lzo"]
 upnp = [
     "dep:http-body-util",
     "dep:hyper",
@@ -415,14 +432,19 @@ upnp = [
 ]
 endpoint-discovery = [
     "dns-resolver",
+    "dep:rustls",
     "easytier-core/endpoint-discovery",
 ]
+# Trust policy is opt-in, including when building with full features.
+system-certificates = ["endpoint-discovery", "easytier-core/system-certificates"]
 dhcp-ipv4 = ["easytier-core/dhcp-ipv4"]
+dhcp-ipv6 = ["easytier-core/dhcp-ipv6"]
 public-ipv6-provider = ["linux-netlink", "easytier-core/public-ipv6-provider"]
 vpn-portal = ["easytier-core/vpn-portal"]
 wrapped-transport = ["easytier-core/wrapped-transport"]
 extended-services = [
     "dhcp-ipv4",
+    "dhcp-ipv6",
     "public-ipv6-provider",
     "vpn-portal",
     "wrapped-transport",
@@ -448,6 +470,52 @@ hotpath-cpu = ["hotpath"]
 hotpath-alloc = ["hotpath"]
 # For Network Extension on macOS
 macos-ne = []
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ os-name }-{ target-arch }-v{ version }.zip"
+bin-dir = "{ name }-{ os-name }-{ target-arch }/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
+# Release names distinguish hard-float ARM builds from their soft-float peers.
+[package.metadata.binstall.overrides.arm-unknown-linux-musleabihf]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-armhf-v{ version }.zip"
+bin-dir = "{ name }-linux-armhf/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.arm-unknown-linux-gnueabihf]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-armhf-v{ version }.zip"
+bin-dir = "{ name }-linux-armhf/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.armv7-unknown-linux-musleabihf]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-armv7hf-v{ version }.zip"
+bin-dir = "{ name }-linux-armv7hf/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.armv7-unknown-linux-gnueabihf]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-armv7hf-v{ version }.zip"
+bin-dir = "{ name }-linux-armv7hf/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.riscv64gc-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-riscv64-v{ version }.zip"
+bin-dir = "{ name }-linux-riscv64/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.riscv64gc-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-riscv64-v{ version }.zip"
+bin-dir = "{ name }-linux-riscv64/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.powerpc64le-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-ppc64le-v{ version }.zip"
+bin-dir = "{ name }-linux-ppc64le/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.powerpc64le-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-linux-ppc64le-v{ version }.zip"
+bin-dir = "{ name }-linux-ppc64le/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-windows-arm64-v{ version }.zip"
+bin-dir = "{ name }-windows-arm64/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-freebsd]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-freebsd-13.2-x86_64-v{ version }.zip"
+bin-dir = "{ name }-freebsd-13.2-x86_64/{ bin }{ binary-ext }"
 
 [package.metadata.cargo-machete]
 ignored = [

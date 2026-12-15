@@ -4,35 +4,46 @@ use std::{
 };
 
 use anyhow::Context as _;
-use cidr::Ipv4Inet;
 use easytier_core::{
-    gateway::dhcp::{DhcpIpv4ApplyOutcome, DhcpIpv4ApplyPermit, DhcpIpv4Host},
-    host::packet::HostPacketReceiver,
-    instance::CorePacketPlane,
+    gateway::dhcp::DhcpHost, host::packet::HostPacketReceiver, instance::CorePacketPlane,
 };
-use futures::FutureExt as _;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{MagicDnsRuntime, tun_common::TunNicState};
-use crate::{
-    common::global_ctx::{ArcGlobalCtx, GlobalCtxEvent},
-    instance::virtual_nic::NicCtx,
+use super::{
+    MagicDnsRuntime,
+    tun_common::{NativeDhcpHost, TunNicState},
 };
+use crate::{
+    common::global_ctx::ArcGlobalCtx,
+    instance::{shared_virtual_nic::ArcSharedVirtualNicRegistry, virtual_nic::NicCtx},
+};
+
+struct MobileTunAttachment {
+    fd: i32,
+    replace_tun_fd: bool,
+    completion: Option<oneshot::Sender<anyhow::Result<()>>>,
+    claims: Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
+}
 
 pub(super) struct NativeTunRuntime {
     global_ctx: ArcGlobalCtx,
     cancel: CancellationToken,
     nic: TunNicState,
-    tun_fd: mpsc::Sender<i32>,
-    tun_fd_receiver: Mutex<Option<mpsc::Receiver<i32>>>,
+    tun_fd: mpsc::Sender<MobileTunAttachment>,
+    tun_fd_receiver: Mutex<Option<mpsc::Receiver<MobileTunAttachment>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
     packet_plane: OnceLock<Arc<CorePacketPlane>>,
     installation: Arc<Mutex<()>>,
 }
 
 impl NativeTunRuntime {
-    pub(super) fn new(global_ctx: ArcGlobalCtx, cancel: CancellationToken) -> Self {
+    pub(super) fn new(
+        global_ctx: ArcGlobalCtx,
+        cancel: CancellationToken,
+        shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
+    ) -> Self {
         let (tun_fd, tun_fd_receiver) = mpsc::channel(16);
         Self {
             global_ctx,
@@ -41,6 +52,7 @@ impl NativeTunRuntime {
             tun_fd,
             tun_fd_receiver: Mutex::new(Some(tun_fd_receiver)),
             task: Mutex::new(None),
+            shared_virtual_nic_registry,
             packet_plane: OnceLock::new(),
             installation: Arc::new(Mutex::new(())),
         }
@@ -58,8 +70,9 @@ impl NativeTunRuntime {
         global_ctx: ArcGlobalCtx,
         packet_plane: Arc<CorePacketPlane>,
         fd: i32,
-        owner: Option<OwnedFd>,
-        cancel: CancellationToken,
+        replace_tun_fd: bool,
+        shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
+        claims: Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
     ) -> anyhow::Result<()> {
         nic_state.drain().await;
         if fd <= 0 {
@@ -71,56 +84,62 @@ impl NativeTunRuntime {
             packet_plane.clone(),
             nic_state.receiver(),
             closed,
-        );
-        match owner {
-            Some(owner) => nic.run_for_mobile_owned(owner).await,
-            None => nic.run_for_mobile(fd).await,
-        }
-        .context("failed to initialize mobile TUN")?;
-        let magic_dns = global_ctx
-            .get_ipv4()
-            .map(|ip| MagicDnsRuntime::start(global_ctx, packet_plane, None, ip))
-            .unwrap_or_default();
-        nic_state.install_mobile(nic, magic_dns, cancel).await?;
+            shared_virtual_nic_registry,
+        )
+        .await;
+        let claims = match claims {
+            Some(claims) => claims,
+            None => NicCtx::mobile_tun_claims(&global_ctx, &packet_plane).await,
+        };
+        nic.run_for_mobile(fd, replace_tun_fd, claims)
+            .await
+            .context("attach mobile TUN failed")?;
+        let magic_dns = if let Some(ip) = global_ctx.get_ipv4() {
+            let shared_route_backend = nic.shared_route_backend_for_dns();
+            MagicDnsRuntime::start(global_ctx, packet_plane, None, ip, shared_route_backend)
+        } else {
+            MagicDnsRuntime::default()
+        };
+        nic_state.install(nic, magic_dns).await;
         Ok(())
     }
 
     pub(super) async fn prepare(&self, packet_plane: Arc<CorePacketPlane>) -> anyhow::Result<()> {
-        self.nic.drain().await;
         let _ = self.packet_plane.set(packet_plane.clone());
+        self.nic.drain().await;
         let Some(mut tun_fds) = self.tun_fd_receiver.lock().await.take() else {
             return Ok(());
         };
         let nic_state = self.nic.clone();
         let global_ctx = self.global_ctx.clone();
         let cancel = self.cancel.clone();
+        let shared_virtual_nic_registry = self.shared_virtual_nic_registry.clone();
         let installation = self.installation.clone();
         self.task.lock().await.replace(tokio::spawn(async move {
             loop {
-                let fd = tokio::select! {
-                    biased;
+                let attachment = tokio::select! {
                     _ = cancel.cancelled() => return,
-                    fd = tun_fds.recv() => match fd { Some(fd) => fd, None => return },
+                    attachment = tun_fds.recv() => match attachment {
+                        Some(attachment) => attachment,
+                        None => return,
+                    },
                 };
-                let _installation = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    guard = installation.lock() => guard,
-                };
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    result = Self::install_mobile_tun(
-                        nic_state.clone(),
-                        global_ctx.clone(),
-                        packet_plane.clone(),
-                        fd,
-                        None,
-                        cancel.clone(),
-                    ) => result,
-                };
-                if let Err(error) = result {
+                let _guard = installation.lock().await;
+                let result = Self::install_mobile_tun(
+                    nic_state.clone(),
+                    global_ctx.clone(),
+                    packet_plane.clone(),
+                    attachment.fd,
+                    attachment.replace_tun_fd,
+                    shared_virtual_nic_registry.clone(),
+                    attachment.claims,
+                )
+                .await;
+                if let Err(error) = &result {
                     tracing::error!(?error, "failed to attach mobile TUN fd");
+                }
+                if let Some(completion) = attachment.completion {
+                    let _ = completion.send(result);
                 }
             }
         }));
@@ -128,150 +147,89 @@ impl NativeTunRuntime {
     }
 
     pub(super) async fn shutdown(&self) {
+        self.cancel.cancel();
         if let Some(task) = self.task.lock().await.take() {
             let _ = task.await;
         }
-        let _installation = self.installation.lock().await;
+        let _guard = self.installation.lock().await;
         self.nic.stop().await;
     }
 
     pub(super) fn attach_fd(&self, fd: i32) -> anyhow::Result<()> {
         self.tun_fd
-            .try_send(fd)
+            .try_send(MobileTunAttachment {
+                fd,
+                replace_tun_fd: true,
+                completion: None,
+                claims: None,
+            })
             .map_err(|error| anyhow::anyhow!("failed to send TUN fd: {error}"))
     }
 
-    pub(super) async fn attach_fd_confirmed(&self, fd: OwnedFd) -> anyhow::Result<()> {
-        let raw_fd = fd.as_raw_fd();
-        if raw_fd <= 0 {
-            anyhow::bail!("invalid mobile TUN file descriptor");
-        }
-        let packet_plane = self
+    pub(super) async fn attach_mobile_fd(
+        &self,
+        fd: i32,
+        replace_tun_fd: bool,
+        claims: Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
+    ) -> anyhow::Result<()> {
+        use std::os::fd::BorrowedFd;
+        let owner = if fd > 0 {
+            Some(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?)
+        } else {
+            None
+        };
+        let plane = self
             .packet_plane
             .get()
             .context("mobile TUN runtime is not prepared")?
             .clone();
-        let _installation = tokio::select! {
+        let guard = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; TUN attachment cancelled"),
-            guard = self.installation.lock() => guard,
+            guard = self.installation.clone().lock_owned() => guard,
         };
-        // Directly owned by this caller's future: dropping a timed-out caller
-        // drops the pending NIC/descriptor instead of leaving an install queued.
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(anyhow::anyhow!("instance is closing; TUN attachment cancelled")),
-            result = Self::install_mobile_tun(
-                self.nic.clone(),
-                self.global_ctx.clone(),
-                packet_plane,
-                raw_fd,
-                Some(fd),
-                self.cancel.clone(),
-            ) => result,
-        }
-    }
-
-    pub(super) async fn detach_fd_confirmed(&self) -> anyhow::Result<()> {
-        // Share the install lock to avoid concurrent NIC replacement. The
-        // caller separately enforces session ownership and mutation ordering.
-        let _installation = self.installation.lock().await;
-        if self.cancel.is_cancelled() || self.packet_plane.get().is_none() {
-            // Shutdown needs no replacement drain, and a runtime that has not
-            // been prepared may not have a packet receiver installed yet.
-            self.nic.stop().await;
-        } else {
-            self.nic.drain().await;
-        }
-        Ok(())
+        let nic = self.nic.clone();
+        let ctx = self.global_ctx.clone();
+        let registry = self.shared_virtual_nic_registry.clone();
+        let cancel = self.cancel.clone();
+        // The worker owns the duplicated fd and install lock. Cancellation of
+        // its caller cannot make cleanup overtake a pending native mutation.
+        tokio::spawn(async move {
+            let _guard = guard;
+            if cancel.is_cancelled() {
+                anyhow::bail!("instance is closing; TUN attachment cancelled");
+            }
+            let fd = owner.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(0);
+            Self::install_mobile_tun(nic, ctx, plane, fd, replace_tun_fd, registry, claims).await
+        })
+        .await
+        .context("mobile TUN install worker failed")?
     }
 
     pub(super) fn dhcp_host(
         &self,
         operation: Arc<Mutex<()>>,
         _packet_plane: Arc<CorePacketPlane>,
-    ) -> Arc<dyn DhcpIpv4Host> {
-        Arc::new(NativeDhcpIpv4Host {
+    ) -> Arc<dyn DhcpHost> {
+        Arc::new(NativeDhcpHost {
             global_ctx: self.global_ctx.clone(),
             operation,
             cancel: self.cancel.clone(),
             nic: self.nic.clone(),
-            installation: self.installation.clone(),
-            closed: Arc::new(Notify::new()),
         })
     }
-}
 
-struct NativeDhcpIpv4Host {
-    global_ctx: ArcGlobalCtx,
-    operation: Arc<Mutex<()>>,
-    cancel: CancellationToken,
-    nic: TunNicState,
-    installation: Arc<Mutex<()>>,
-    closed: Arc<Notify>,
-}
-
-impl NativeDhcpIpv4Host {
-    fn ensure_open(&self) -> anyhow::Result<()> {
-        if self.cancel.is_cancelled() {
-            anyhow::bail!("instance is closing; DHCP update cancelled");
-        }
+    pub(super) async fn current_mobile_tun_claims(
+        &self,
+    ) -> Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims> {
+        self.nic.mobile_tun_claims().await
+    }
+    pub(super) async fn attach_fd_confirmed(&self, fd: OwnedFd) -> anyhow::Result<()> {
+        self.attach_mobile_fd(fd.as_raw_fd(), true, None).await
+    }
+    pub(super) async fn detach_fd_confirmed(&self) -> anyhow::Result<()> {
+        let _guard = self.installation.lock().await;
+        self.nic.stop().await;
         Ok(())
-    }
-
-    async fn apply(&self, next: Option<Ipv4Inet>) -> anyhow::Result<Option<Ipv4Inet>> {
-        self.ensure_open()?;
-        let _installation = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; DHCP update cancelled"),
-            guard = self.installation.lock() => guard,
-        };
-        self.ensure_open()?;
-        tokio::select! {
-            _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; DHCP update cancelled"),
-            _ = self.nic.drain() => {}
-        }
-        self.ensure_open()?;
-
-        let Some(ip) = next else {
-            self.global_ctx.set_ipv4(None);
-            return Ok(None);
-        };
-        self.global_ctx.set_ipv4(Some(ip));
-        Ok(Some(ip))
-    }
-}
-
-#[async_trait::async_trait]
-impl DhcpIpv4Host for NativeDhcpIpv4Host {
-    fn take_interface_closed(&self) -> bool {
-        self.closed.notified().now_or_never().is_some()
-    }
-
-    async fn apply_dhcp_ipv4(
-        &self,
-        _previous: Option<Ipv4Inet>,
-        next: Option<Ipv4Inet>,
-    ) -> DhcpIpv4ApplyOutcome {
-        let permit = self.operation.clone().lock_owned().await;
-        let outcome = match self.apply(next).await {
-            Ok(actual) => DhcpIpv4ApplyOutcome::applied(actual),
-            Err(error) => DhcpIpv4ApplyOutcome::failed(self.global_ctx.get_ipv4(), error),
-        };
-        outcome.with_permit(DhcpIpv4ApplyPermit::new(permit))
-    }
-
-    fn publish_dhcp_ipv4(
-        &self,
-        previous: Option<Ipv4Inet>,
-        requested: Option<Ipv4Inet>,
-        actual: Option<Ipv4Inet>,
-    ) {
-        let event = if requested.is_none() {
-            GlobalCtxEvent::DhcpIpv4Conflicted(previous)
-        } else {
-            GlobalCtxEvent::DhcpIpv4Changed(previous, actual)
-        };
-        self.global_ctx.issue_event(event);
     }
 }

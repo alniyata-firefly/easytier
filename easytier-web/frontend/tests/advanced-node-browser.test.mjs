@@ -27,7 +27,7 @@ for (const target of ['web', 'gui']) test(`${target} advanced controls save real
     const initial={instance_name:'Original instance',mtu:1280,enable_socks5:true,socks5_port:1080,socks5_proxy:'socks5://[::1]:1080',future:{keep:true}};window.__CAPTURE__=[];
     function Fixture(){const[value,setValue]=useState(initial);const[valid,setValid]=useState(true);return <main style={{maxWidth:840,margin:'24px auto',padding:16}}><NodeParameters mode="instance" value={value} supportsUplinkSelection={true} onPatch={patch=>setValue(old=>applyNodePatch(old,patch))} onValidityChange={setValid}/><button id="save" disabled={!valid} onClick={()=>window.__CAPTURE__.push({raw:structuredClone(value),json:NetworkTypes.toBackendNetworkConfig({...NetworkTypes.DEFAULT_NETWORK_CONFIG(),...prepareNodeParametersForBackend(value)})})}>Save fixture</button></main>};i18nReady.then(()=>createRoot(document.getElementById('root')).render(<React.Suspense fallback="Loading"><Fixture/></React.Suspense>));`;
     const outfile = join(directory, 'fixture.js');
-    await esbuild.build({ stdin: { contents: fixture, resolveDir: frontend, loader: 'tsx' }, outfile, bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', loader: { '.svg': 'dataurl' }, logLevel: 'silent' });
+    await esbuild.build({ stdin: { contents: fixture, resolveDir: frontend, loader: 'tsx' }, outfile, bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', alias: Object.fromEntries(['react', 'react-dom', 'i18next', 'react-i18next'].map(name => [name, dirname(createRequire(join(base, 'package.json')).resolve(`${name}/package.json`))])), loader: { '.svg': 'dataurl' }, logLevel: 'silent' });
     const bundle = await readFile(outfile);
     const server = createServer(async (request, response) => {
         try {
@@ -71,6 +71,18 @@ for (const target of ['web', 'gui']) test(`${target} advanced controls save real
     await page.getByRole('textbox', { name: labels.lists.entries.replace('{{field}}', labels.fields.tcp_whitelist), exact: true }).fill('80\n8000-8100');
     await select('udp_whitelist').selectOption('disabled');
     await select('socks5_mode').selectOption('disabled');
+    await checked('enable_udp_fec').check();
+    await checked('enable_udp_fec_kcp').check();
+    await checked('dhcpv6').check();
+    await select('data_compress_algo').selectOption('3');
+    await page.getByRole('combobox', { name: labels.dns.mode, exact: true }).selectOption('custom');
+    await page.getByRole('textbox', { name: labels.dns.domain, exact: true }).fill('nodes.test');
+    await page.getByRole('button', { name: labels.dns.addZone, exact: true }).click();
+    await page.getByRole('textbox', { name: labels.dns.origin, exact: true }).fill('internal.test');
+    await page.getByRole('button', { name: labels.dns.addRecord, exact: true }).click();
+    await page.getByRole('textbox', { name: labels.dns.name, exact: true }).fill('node');
+    await page.getByRole('combobox', { name: labels.dns.type, exact: true }).selectOption('AAAA');
+    await page.getByRole('textbox', { name: labels.dns.value, exact: true }).fill('fd77::2');
     await page.locator('#save').click();
     const first = await page.evaluate(() => window.__CAPTURE__[0]);
     for (const key of ['raw', 'json']) {
@@ -86,6 +98,12 @@ for (const target of ['web', 'gui']) test(`${target} advanced controls save real
         assert.deepEqual(value.tcp_whitelist, { values: ['80', '8000-8100'] });
         assert.deepEqual(value.udp_whitelist, { values: [] });
         assert.equal(value.socks5_proxy, '');
+        assert.equal(value.enable_udp_fec, true);
+        assert.equal(value.enable_udp_fec_kcp, true);
+        assert.equal(value.dhcpv6, true);
+        assert.equal(value.data_compress_algo, key === 'json' ? 'Lzo' : 3);
+        assert.equal(value.dns.domain, 'nodes.test');
+        assert.equal(value.dns.zone[0].records[0].value, 'fd77::2');
         assert.equal(value.enable_relay_foreign_network_quic, true);
     }
     assert.deepEqual(first.raw.future, { keep: true });

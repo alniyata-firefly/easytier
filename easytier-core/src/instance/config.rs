@@ -98,6 +98,16 @@ impl Default for CoreInstanceHostConfig {
 }
 
 impl CoreInstanceHostConfig {
+    /// Record whether this host can serve the TCP subnet proxy from a user-space TCP stack.
+    ///
+    /// Hosts without an OS TUN device (WASI guests, sandboxes) can only forward proxied TCP
+    /// through such a stack, so they must advertise it for the proxy runtime to pick that path.
+    /// `requires_smoltcp` is sticky: once the host needs the stack it keeps needing it.
+    pub fn set_smoltcp_stack(&mut self, available: bool) {
+        self.smoltcp_available = available;
+        self.requires_smoltcp |= available;
+    }
+
     pub(crate) fn accepts_runtime_url(&self, url: &url::Url) -> bool {
         !self.ignore_unsupported_config
             || self
@@ -187,6 +197,18 @@ impl CoreInstanceConfig {
             anyhow::bail!("manual uplink interface selection is not supported by this Host");
         }
         let flags = host.runtime_flags(config.get_flags());
+        if flags.enable_udp_fec {
+            let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
+                + if flags.enable_encryption {
+                    crate::packet::StandardAeadTail::SIZE as u32
+                } else {
+                    0
+                };
+            anyhow::ensure!(
+                flags.mtu.checked_sub(overhead).is_some(),
+                "MTU must be at least {overhead} bytes when UDP FEC is enabled"
+            );
+        }
         let instance_id = config.get_id();
         let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
         let managed_credentials = config.get_managed_credentials();
@@ -225,14 +247,20 @@ impl CoreInstanceConfig {
                     network_name: network_name.clone(),
                 },
                 routes: RouteConfig {
-                    ipv4: config.get_ipv4().map(|value| IpPrefix {
-                        address: value.address().into(),
-                        prefix_len: value.network_length(),
-                    }),
-                    ipv6: config.get_ipv6().map(|value| IpPrefix {
-                        address: value.address().into(),
-                        prefix_len: value.network_length(),
-                    }),
+                    ipv4: config
+                        .get_ipv4()
+                        .filter(|_| !config.get_dhcp())
+                        .map(|value| IpPrefix {
+                            address: value.address().into(),
+                            prefix_len: value.network_length(),
+                        }),
+                    ipv6: config
+                        .get_ipv6()
+                        .filter(|_| !config.get_dhcpv6())
+                        .map(|value| IpPrefix {
+                            address: value.address().into(),
+                            prefix_len: value.network_length(),
+                        }),
                     proxy_networks: proxy_networks
                         .into_iter()
                         .map(|proxy| ProxyNetworkConfig {
@@ -311,12 +339,19 @@ impl CoreInstanceConfig {
                 whitelist_priority: None,
             },
             dhcp_ipv4: config.get_dhcp(),
+            dhcp_ipv4_cidr: config.get_dhcp_config().cidr(),
+            dhcp_ipv6: config.get_dhcpv6(),
+            dhcp_ipv6_cidr: config.get_dhcpv6_config().cidr(),
             gateway: GatewayRuntimeConfig {
                 socks5_bind,
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
-                    config.get_port_forwards()
+                    config
+                        .get_port_forwards()
+                        .into_iter()
+                        .map(|forward| forward.rule)
+                        .collect()
                 },
             },
             manual_routes: config
@@ -344,6 +379,18 @@ impl CoreInstanceConfig {
             },
         };
         let stun_servers = config.get_stun_servers();
+        let default_stun = StunServerConfig::default();
+        let tcp_stun_servers = config
+            .get_tcp_stun_servers()
+            .or_else(|| stun_servers.clone());
+        let udp_v6_servers = config
+            .get_stun_servers_v6()
+            .or_else(|| stun_servers.as_ref().map(|_| Vec::new()));
+        let tcp_v6_servers = if tcp_stun_servers.is_none() && udp_v6_servers.is_none() {
+            default_stun.tcp_v6_servers
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             instance_name: config.get_inst_name(),
@@ -374,17 +421,10 @@ impl CoreInstanceConfig {
                     connectivity: host.connectivity,
                 },
                 stun: StunServerConfig {
-                    udp_servers: stun_servers
-                        .clone()
-                        .unwrap_or_else(|| StunServerConfig::default().udp_servers),
-                    tcp_servers: config
-                        .get_tcp_stun_servers()
-                        .or_else(|| stun_servers.clone())
-                        .unwrap_or_else(|| StunServerConfig::default().tcp_servers),
-                    udp_v6_servers: config
-                        .get_stun_servers_v6()
-                        .or_else(|| stun_servers.as_ref().map(|_| Vec::new()))
-                        .unwrap_or_else(|| StunServerConfig::default().udp_v6_servers),
+                    udp_servers: stun_servers.unwrap_or(default_stun.udp_servers),
+                    tcp_servers: tcp_stun_servers.unwrap_or(default_stun.tcp_servers),
+                    udp_v6_servers: udp_v6_servers.unwrap_or(default_stun.udp_v6_servers),
+                    tcp_v6_servers,
                 },
                 endpoint_discovery: ManualEndpointDiscoveryConfig {
                     user_agent: format!("easytier/{}", host.easytier_version),
@@ -456,6 +496,16 @@ mod tests {
 
     #[test]
     fn tcp_stun_servers_follow_toml_override_rules() {
+        let normalized = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.tcp_servers[0],
+            "txt:stun-tcp.easytier.cn"
+        );
+        assert_eq!(
+            normalized.connectivity.stun.tcp_v6_servers,
+            ["txt:stun-tcp-v6.easytier.cn"]
+        );
+
         let fallback = TomlConfig::new_from_str(
             r#"
 stun_servers = ["fallback.example.com:3478"]
@@ -467,10 +517,12 @@ stun_servers = ["fallback.example.com:3478"]
             normalized.connectivity.stun.tcp_servers,
             ["fallback.example.com:3478"]
         );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
 
         let overridden = TomlConfig::new_from_str(
             r#"
 stun_servers = ["fallback.example.com:3478"]
+stun_servers_v6 = ["udp-v6.example.com:3478"]
 tcp_stun_servers = ["tcp.example.com:3478"]
 "#,
         )
@@ -480,16 +532,34 @@ tcp_stun_servers = ["tcp.example.com:3478"]
             normalized.connectivity.stun.tcp_servers,
             ["tcp.example.com:3478"]
         );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
 
         let disabled = TomlConfig::new_from_str(
             r#"
-stun_servers = ["fallback.example.com:3478"]
 tcp_stun_servers = []
 "#,
         )
         .unwrap();
         let normalized = CoreInstanceConfig::from_toml(&disabled).unwrap();
         assert!(normalized.connectivity.stun.tcp_servers.is_empty());
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
+
+        let ipv6_overridden =
+            TomlConfig::new_from_str(r#"stun_servers_v6 = ["udp-v6.example.com:3478"]"#).unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&ipv6_overridden).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.udp_v6_servers,
+            ["udp-v6.example.com:3478"]
+        );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
+
+        let ipv6_disabled = TomlConfig::new_from_str("stun_servers_v6 = []").unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&ipv6_disabled).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.tcp_servers[0],
+            "txt:stun-tcp.easytier.cn"
+        );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
     }
 
     #[test]
@@ -934,5 +1004,26 @@ data_compress_algo = "Zstd"
                 CompressionAlgoPb::None as i32
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod host_capability_tests {
+    use super::CoreInstanceHostConfig;
+
+    #[test]
+    fn set_smoltcp_stack_marks_the_host_as_capable_and_dependent() {
+        let mut config = CoreInstanceHostConfig::default();
+        config.set_smoltcp_stack(true);
+        assert!(config.smoltcp_available);
+        assert!(config.requires_smoltcp);
+    }
+
+    #[test]
+    fn set_smoltcp_stack_does_not_claim_a_missing_stack() {
+        let mut config = CoreInstanceHostConfig::default();
+        config.set_smoltcp_stack(false);
+        assert!(!config.smoltcp_available);
+        assert!(!config.requires_smoltcp);
     }
 }

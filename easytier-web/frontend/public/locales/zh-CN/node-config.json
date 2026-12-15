@@ -75,7 +75,14 @@
     "socks5_mode": "SOCKS5 监听方式",
     "socks5_proxy": "SOCKS5 完整监听地址",
     "ipv6_public_addr_provider": "提供公网 IPv6 地址",
-    "ipv6_public_addr_prefix": "公网 IPv6 前缀"
+    "ipv6_public_addr_prefix": "公网 IPv6 前缀",
+    "enable_udp_fec": "UDP FEC",
+    "enable_udp_fec_kcp": "FEC / KCP",
+    "enable_udp_fec_quic": "FEC / QUIC",
+    "dhcpv6": "自动分配 IPv6",
+    "dhcp_ipv4_cidr": "IPv4 自动分配网段",
+    "dhcp_ipv6_cidr": "IPv6 自动分配网段",
+    "comment": "备注"
   },
   "sections": {
     "connection": "连接与运行",
@@ -130,7 +137,7 @@
     "ipv4Cidr": "请输入有效的 IPv4 CIDR",
     "uplinkMode": "请选择自动识别或手动指定",
     "uplinkInterfaces": "手动模式至少指定一个接口；名称不能重复、包含控制字符或首尾空白",
-    "compression": "请选择 Core 默认、关闭或 Zstd",
+    "compression": "请选择 Core 默认、关闭、Zstd 或 LZO",
     "namespace": "命名空间须不超过 255 字节，不能为路径、点号或包含首尾空白",
     "encryption": "请选择有效的加密算法",
     "transport": "请选择有效的连接协议",
@@ -186,5 +193,26 @@
   "socks": {
     "port": "端口模式",
     "custom": "自定义监听地址"
+  },
+  "dns": {
+    "title": "DNS",
+    "mode": "配置方式",
+    "domain": "节点域名",
+    "origin": "区域",
+    "name": "名称",
+    "type": "类型",
+    "value": "值",
+    "remove": "删除记录",
+    "addRecord": "添加记录",
+    "removeZone": "删除区域",
+    "addZone": "添加区域"
+  },
+  "fecStats": {
+    "recovered": "恢复 {{value}}",
+    "tx_repairs": "发送冗余包",
+    "rx_repairs": "接收冗余包",
+    "tx_repair_bytes": "冗余流量",
+    "duplicates": "重复包",
+    "invalid_packets": "无效包"
   }
 }

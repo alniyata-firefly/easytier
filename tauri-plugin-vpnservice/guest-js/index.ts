@@ -17,6 +17,7 @@ export interface StartVpnRequest {
   requestId?: string;
   instanceId?: string;
   ipv4Addr?: string;
+  ipv4Addrs?: string[];
   routes?: string[];
   dns?: string;
   disallowedApplications?: string[];
@@ -33,6 +34,7 @@ export interface VpnStatusResponse {
   errorMsg?: string;
   stopReason?: 'system_revoked';
   ipv4Addr?: string;
+  ipv4Addrs?: string[];
   routes?: string[];
   dns?: string;
 }

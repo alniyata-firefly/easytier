@@ -578,6 +578,9 @@ fn build_heartbeat_request(
         support_heartbeat_policy: true,
         support_auth_state: true,
         runtime_control,
+        support_manual_routes_patch: true,
+        support_dns_config_patch: Some(true),
+        support_port_forward_comments: true,
     }
 }
 

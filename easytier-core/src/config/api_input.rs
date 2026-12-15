@@ -3,13 +3,20 @@
 use std::net::SocketAddr;
 
 use anyhow::Context;
-use easytier_proto::api::manage;
+use easytier_proto::{api::manage, common::FlagsPatch};
+
+#[cfg(all(
+    feature = "browser-config",
+    any(test, all(target_arch = "wasm32", target_os = "unknown"))
+))]
+use easytier_proto::common::Flags;
+use optionize::{Optionizable, Optionized};
 
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, ManagedCredentialConfig, NetworkIdentity, PeerConfig, PortForwardConfig,
-        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig, gen_default_flags,
+        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, PortForwardRule,
+        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
     },
 };
 
@@ -51,32 +58,58 @@ pub fn add_proxy_network_to_config(
 pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
-pub(crate) fn managed_credential_from_proto(
-    credential: &manage::ManagedCredentialConfig,
-) -> ManagedCredentialConfig {
-    ManagedCredentialConfig {
-        credential_id: credential.credential_id.clone(),
-        credential_secret: credential.credential_secret.clone(),
-        groups: credential.groups.clone(),
-        allow_relay: credential.allow_relay,
-        allowed_proxy_cidrs: credential.allowed_proxy_cidrs.clone(),
-        expiry_unix: credential.expiry_unix,
-        reusable: credential.reusable.unwrap_or(true),
+pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
+    result.prefer_ipv6 = flags.prefer_ipv6;
+    result.latency_first = flags.latency_first;
+    result.dev_name = flags.dev_name;
+    result.use_smoltcp = flags.use_smoltcp;
+    result.disable_ipv6 = flags.enable_ipv6.map(|enabled| !enabled);
+    result.enable_kcp_proxy = flags.enable_kcp_proxy;
+    result.disable_kcp_input = flags.disable_kcp_input;
+    result.enable_quic_proxy = flags.enable_quic_proxy;
+    result.disable_quic_input = flags.disable_quic_input;
+    result.disable_p2p = flags.disable_p2p;
+    result.p2p_only = flags.p2p_only;
+    result.lazy_p2p = flags.lazy_p2p;
+    result.bind_device = flags.bind_device;
+    result.socket_mark = flags.socket_mark;
+    result.no_tun = flags.no_tun;
+    result.enable_exit_node = flags.enable_exit_node;
+    result.relay_all_peer_rpc = flags.relay_all_peer_rpc;
+    result.need_p2p = flags.need_p2p;
+    result.multi_thread = flags.multi_thread;
+    result.proxy_forward_by_system = flags.proxy_forward_by_system;
+    result.disable_encryption = flags.enable_encryption.map(|enabled| !enabled);
+    result.disable_tcp_hole_punching = flags.disable_tcp_hole_punching;
+    result.disable_udp_hole_punching = flags.disable_udp_hole_punching;
+    result.disable_upnp = flags.disable_upnp;
+    result.disable_relay_data = flags.disable_relay_data;
+    result.prefer_peer_relay = flags.prefer_peer_relay;
+    result.enable_udp_broadcast_relay = flags.enable_udp_broadcast_relay;
+    result.enable_udp_fec = flags.enable_udp_fec;
+    result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
+    result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
+    result.enable_magic_dns = flags.accept_dns;
+    #[allow(deprecated)]
+    {
+        result.tld_dns_zone = flags.tld_dns_zone;
     }
-}
+    result.mtu = flags.mtu.map(|mtu| mtu as i32);
+    result.data_compress_algo = flags.data_compress_algo;
+    result.encryption_algorithm = flags.encryption_algorithm;
+    result.instance_recv_bps_limit = flags.instance_recv_bps_limit;
+    result.enable_private_mode = flags.private_mode;
 
-pub(crate) fn managed_credential_to_proto(
-    credential: ManagedCredentialConfig,
-) -> manage::ManagedCredentialConfig {
-    manage::ManagedCredentialConfig {
-        credential_id: credential.credential_id,
-        credential_secret: credential.credential_secret,
-        groups: credential.groups,
-        allow_relay: credential.allow_relay,
-        allowed_proxy_cidrs: credential.allowed_proxy_cidrs,
-        expiry_unix: credential.expiry_unix,
-        reusable: Some(credential.reusable),
-    }
+    result.enable_relay_network_whitelist = flags
+        .relay_network_whitelist
+        .as_ref()
+        .map(|list| list != "*");
+    result.relay_network_whitelist = flags
+        .relay_network_whitelist
+        .filter(|list| list != "*")
+        .map(|list| list.split_whitespace().map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
 }
 
 pub trait NetworkConfigExt {
@@ -90,6 +123,7 @@ pub trait NetworkConfigExt {
 ))]
 const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "hostname",
+    "dns",
     "instance_name",
     "instance_id",
     "ipv4",
@@ -99,6 +133,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "ipv6_public_addr_auto",
     "ipv6_public_addr_prefix",
     "dhcp",
+    "dhcpv6",
     "network_identity",
     "listeners",
     "mapped_listeners",
@@ -119,55 +154,6 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "stun_servers_v6",
     "tcp_whitelist",
     "udp_whitelist",
-];
-
-#[cfg(all(
-    feature = "browser-config",
-    any(test, all(target_arch = "wasm32", target_os = "unknown"))
-))]
-const FORM_MANAGED_FLAG_FIELDS: &[&str] = &[
-    "default_protocol",
-    "latency_first",
-    "dev_name",
-    "use_smoltcp",
-    "enable_ipv6",
-    "prefer_ipv6",
-    "enable_kcp_proxy",
-    "disable_kcp_input",
-    "enable_quic_proxy",
-    "disable_quic_input",
-    "disable_relay_kcp",
-    "disable_relay_quic",
-    "enable_relay_foreign_network_kcp",
-    "enable_relay_foreign_network_quic",
-    "foreign_relay_bps_limit",
-    "tld_dns_zone",
-    "disable_p2p",
-    "p2p_only",
-    "lazy_p2p",
-    "bind_device",
-    "socket_mark",
-    "no_tun",
-    "enable_exit_node",
-    "relay_all_peer_rpc",
-    "need_p2p",
-    "multi_thread",
-    "proxy_forward_by_system",
-    "enable_encryption",
-    "relay_network_whitelist",
-    "disable_tcp_hole_punching",
-    "disable_udp_hole_punching",
-    "disable_upnp",
-    "disable_relay_data",
-    "prefer_peer_relay",
-    "enable_udp_broadcast_relay",
-    "disable_sym_hole_punching",
-    "accept_dns",
-    "mtu",
-    "instance_recv_bps_limit",
-    "private_mode",
-    "encryption_algorithm",
-    "data_compress_algo",
 ];
 
 #[cfg(all(
@@ -201,7 +187,22 @@ pub(crate) fn merge_network_config_toml(
         .remove("flags")
         .and_then(|value| value.try_into().ok())
         .unwrap_or_default();
-    for key in FORM_MANAGED_FLAG_FIELDS {
+
+    // Normalize any camelCase aliases in original [flags] to their canonical field names
+    // so each field appears at most once in the merged table.
+    for field in Flags::flags() {
+        if let (Some(name), Some(json_name)) = (field.name.as_deref(), field.json_name.as_deref()) {
+            if name != json_name
+                && let Some(val) = merged_flags.remove(json_name)
+            {
+                merged_flags.entry(name.to_owned()).or_insert(val);
+            }
+        }
+    }
+
+    // The keys a config form owns are the flags it offers a control for, which
+    // the schema declares with `(easytier.flag)`.
+    for key in Flags::form() {
         if let Some(value) = generated_flags.get(*key) {
             merged_flags.insert((*key).to_owned(), value.clone());
         } else {
@@ -320,6 +321,8 @@ fn parse_socks5_proxy(value: &str) -> anyhow::Result<Option<url::Url>> {
 /// TOML presence so absent defaults cannot turn into explicitly disabled STUN.
 pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut NetworkConfig) {
     let flags = config.get_flags();
+    result.prefer_ipv6 = Some(flags.prefer_ipv6);
+    result.uplink = Some(config.get_uplink().into());
     result.default_protocol = Some(flags.default_protocol);
     result.stun_servers = config
         .get_stun_servers()
@@ -335,7 +338,7 @@ pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut 
     result.disable_relay_quic = Some(flags.disable_relay_quic);
     result.enable_relay_foreign_network_kcp = Some(flags.enable_relay_foreign_network_kcp);
     result.enable_relay_foreign_network_quic = Some(flags.enable_relay_foreign_network_quic);
-    result.tld_dns_zone = Some(flags.tld_dns_zone);
+    result.tld_dns_zone = (!flags.tld_dns_zone.is_empty()).then_some(flags.tld_dns_zone);
     result.virtual_ipv6 = config.get_ipv6().map(|address| address.to_string());
     result.tcp_whitelist = config
         .get_tcp_whitelist_config()
@@ -348,10 +351,37 @@ pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut 
     result.netns = config.get_netns();
 }
 
+impl From<PortForwardConfig> for manage::PortForwardConfig {
+    fn from(config: PortForwardConfig) -> Self {
+        fn host(addr: SocketAddr) -> String {
+            match addr {
+                SocketAddr::V6(ipv6) if ipv6.scope_id() != 0 => {
+                    format!("[{}%{}]", ipv6.ip(), ipv6.scope_id())
+                }
+                _ => addr.ip().to_string(),
+            }
+        }
+
+        let rule = config.rule;
+        Self {
+            comment: config.comment,
+            proto: rule.proto,
+            bind_ip: host(rule.bind_addr),
+            bind_port: rule.bind_addr.port() as u32,
+            dst_ip: host(rule.dst_addr),
+            dst_port: rule.dst_addr.port() as u32,
+        }
+    }
+}
+
 impl NetworkConfigExt for NetworkConfig {
     #[allow(deprecated)]
     fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
+        if let Some(dns) = &self.dns {
+            super::dns::compile_dns(dns)?;
+        }
         let cfg = TomlConfigLoader::default();
+        cfg.set_dns(self.dns.clone());
         cfg.set_id(
             self.instance_id
                 .clone()
@@ -361,7 +391,19 @@ impl NetworkConfigExt for NetworkConfig {
         );
         cfg.set_uplink(self.uplink.clone().unwrap_or_default().try_into()?);
         cfg.set_hostname(self.hostname.clone());
-        cfg.set_dhcp(self.dhcp.unwrap_or_default());
+        cfg.set_dhcp(self.dhcp.unwrap_or(self.dhcp_ipv4_cidr.is_some()));
+        if cfg.get_dhcp()
+            && let Some(cidr) = &self.dhcp_ipv4_cidr
+        {
+            cfg.set_dhcp_config(super::DhcpConfig::from_cidr(cidr)?);
+        }
+        cfg.set_dhcpv6(self.dhcpv6.unwrap_or(self.dhcp_ipv6_cidr.is_some()));
+        if cfg.get_dhcpv6()
+            && let Some(cidr) = &self.dhcp_ipv6_cidr
+        {
+            cfg.set_dhcpv6_config(super::DhcpConfig::from_cidr(cidr)?);
+        }
+
         if let Some(instance_name) = &self.instance_name {
             anyhow::ensure!(
                 instance_name.len() <= 255 && !instance_name.chars().any(char::is_control),
@@ -525,21 +567,16 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_port_forwards(
                 self.port_forwards
                     .iter()
-                    .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
-
-                        match (bind_addr, dst_addr) {
-                            (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
+                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
+                        Some(PortForwardConfig {
+                            comment: pf.comment.clone(),
+                            rule: PortForwardRule {
                                 bind_addr,
                                 dst_addr,
                                 proto: pf.proto.clone(),
-                            }),
-                            _ => None,
-                        }
+                            },
+                        })
                     })
                     .collect::<Vec<_>>(),
             );
@@ -631,8 +668,8 @@ impl NetworkConfigExt for NetworkConfig {
         cfg.set_managed_credentials(
             self.managed_credentials
                 .iter()
-                .map(managed_credential_from_proto)
-                .collect(),
+                .map(|credential| credential.clone().upgrade())
+                .collect::<Result<Vec<_>, _>>()?,
         );
 
         if let Some(credential_secret) = credential_secret {
@@ -650,48 +687,6 @@ impl NetworkConfigExt for NetworkConfig {
                     .map(normalize_secure_mode_config)
                     .transpose()?,
             );
-        }
-
-        let mut flags = gen_default_flags();
-        if let Some(protocol) = &self.default_protocol {
-            anyhow::ensure!(
-                matches!(
-                    protocol.as_str(),
-                    "tcp" | "udp" | "wg" | "quic" | "ws" | "wss" | "faketcp"
-                ),
-                "invalid default_protocol"
-            );
-            flags.default_protocol = protocol.clone();
-        }
-        if let Some(zone) = &self.tld_dns_zone {
-            anyhow::ensure!(valid_dns_name(zone), "invalid tld_dns_zone");
-            flags.tld_dns_zone = zone.clone();
-        }
-        if let Some(limit) = self.foreign_relay_bps_limit {
-            flags.foreign_relay_bps_limit = limit;
-        }
-        if let Some(value) = self.disable_relay_kcp {
-            flags.disable_relay_kcp = value;
-        }
-        if let Some(value) = self.disable_relay_quic {
-            flags.disable_relay_quic = value;
-        }
-        if let Some(value) = self.enable_relay_foreign_network_kcp {
-            flags.enable_relay_foreign_network_kcp = value;
-        }
-        if let Some(value) = self.enable_relay_foreign_network_quic {
-            flags.enable_relay_foreign_network_quic = value;
-        }
-        if let Some(latency_first) = self.latency_first {
-            flags.latency_first = latency_first;
-        }
-
-        if let Some(dev_name) = self.dev_name.clone() {
-            flags.dev_name = dev_name;
-        }
-
-        if let Some(use_smoltcp) = self.use_smoltcp {
-            flags.use_smoltcp = use_smoltcp;
         }
 
         if let Some(ipv6_public_addr_provider) = self.ipv6_public_addr_provider {
@@ -712,155 +707,88 @@ impl NetworkConfigExt for NetworkConfig {
             )?));
         }
 
-        if let Some(disable_ipv6) = self.disable_ipv6 {
-            flags.enable_ipv6 = !disable_ipv6;
-        }
-
-        if let Some(prefer_ipv6) = self.prefer_ipv6 {
-            flags.prefer_ipv6 = prefer_ipv6;
-        }
-
-        if let Some(enable_kcp_proxy) = self.enable_kcp_proxy {
-            flags.enable_kcp_proxy = enable_kcp_proxy;
-        }
-
-        if let Some(disable_kcp_input) = self.disable_kcp_input {
-            flags.disable_kcp_input = disable_kcp_input;
-        }
-
-        if let Some(enable_quic_proxy) = self.enable_quic_proxy {
-            flags.enable_quic_proxy = enable_quic_proxy;
-        }
-
-        if let Some(disable_quic_input) = self.disable_quic_input {
-            flags.disable_quic_input = disable_quic_input;
-        }
-
-        if let Some(disable_p2p) = self.disable_p2p {
-            flags.disable_p2p = disable_p2p;
-        }
-
-        if let Some(p2p_only) = self.p2p_only {
-            flags.p2p_only = p2p_only;
-        }
-
-        if let Some(lazy_p2p) = self.lazy_p2p {
-            flags.lazy_p2p = lazy_p2p;
-        }
-
-        if let Some(bind_device) = self.bind_device {
-            flags.bind_device = bind_device;
-        }
-
-        if self.socket_mark.is_some() {
-            flags.socket_mark = self.socket_mark;
-        }
-
-        if let Some(no_tun) = self.no_tun {
-            flags.no_tun = no_tun;
-        }
-
-        if let Some(enable_exit_node) = self.enable_exit_node {
-            flags.enable_exit_node = enable_exit_node;
-        }
-
-        if let Some(relay_all_peer_rpc) = self.relay_all_peer_rpc {
-            flags.relay_all_peer_rpc = relay_all_peer_rpc;
-        }
-
-        if let Some(need_p2p) = self.need_p2p {
-            flags.need_p2p = need_p2p;
-        }
-
-        if let Some(multi_thread) = self.multi_thread {
-            flags.multi_thread = multi_thread;
-        }
-
-        if let Some(proxy_forward_by_system) = self.proxy_forward_by_system {
-            flags.proxy_forward_by_system = proxy_forward_by_system;
-        }
-
-        if let Some(disable_encryption) = self.disable_encryption {
-            flags.enable_encryption = !disable_encryption;
-        }
-
-        if self.enable_relay_network_whitelist.unwrap_or_default() {
-            if !self.relay_network_whitelist.is_empty() {
-                flags.relay_network_whitelist = self.relay_network_whitelist.join(" ");
-            } else {
-                flags.relay_network_whitelist = "".to_string();
-            }
-        }
-
-        if let Some(disable_tcp_hole_punching) = self.disable_tcp_hole_punching {
-            flags.disable_tcp_hole_punching = disable_tcp_hole_punching;
-        }
-
-        if let Some(disable_udp_hole_punching) = self.disable_udp_hole_punching {
-            flags.disable_udp_hole_punching = disable_udp_hole_punching;
-        }
-
-        if let Some(disable_upnp) = self.disable_upnp {
-            flags.disable_upnp = disable_upnp;
-        }
-
-        if let Some(disable_relay_data) = self.disable_relay_data {
-            flags.disable_relay_data = disable_relay_data;
-        }
-
-        if let Some(prefer_peer_relay) = self.prefer_peer_relay {
-            flags.prefer_peer_relay = prefer_peer_relay;
-        }
-
-        if let Some(enable_udp_broadcast_relay) = self.enable_udp_broadcast_relay {
-            flags.enable_udp_broadcast_relay = enable_udp_broadcast_relay;
-        }
-
-        if let Some(disable_sym_hole_punching) = self.disable_sym_hole_punching {
-            flags.disable_sym_hole_punching = disable_sym_hole_punching;
-        }
-
-        if let Some(enable_magic_dns) = self.enable_magic_dns {
-            flags.accept_dns = enable_magic_dns;
-        }
-
-        if let Some(mtu) = self.mtu {
-            flags.mtu = mtu as u32;
-        }
-
-        if let Some(instance_recv_bps_limit) = self.instance_recv_bps_limit {
-            flags.instance_recv_bps_limit = instance_recv_bps_limit;
-        }
-
-        if let Some(enable_private_mode) = self.enable_private_mode {
-            flags.private_mode = enable_private_mode;
-        }
-
-        if let Some(encryption_algorithm) = self.encryption_algorithm.clone() {
-            anyhow::ensure!(
-                encryption_algorithm
-                    .parse::<crate::config::EncryptionAlgorithm>()
-                    .is_ok(),
-                "invalid encryption_algorithm"
-            );
-            flags.encryption_algorithm = encryption_algorithm;
-        }
-
         if let Some(acl) = self.acl.as_ref()
             && !acl.is_empty()
         {
             cfg.set_acl(Some(acl.clone()));
         }
 
-        if let Some(data_compress_algo) = self.data_compress_algo {
-            if data_compress_algo < 1 {
-                flags.data_compress_algo = 1;
-            } else {
-                flags.data_compress_algo = data_compress_algo
-            }
+        if let Some(protocol) = &self.default_protocol {
+            anyhow::ensure!(
+                matches!(
+                    protocol.as_str(),
+                    "tcp" | "udp" | "wg" | "quic" | "ws" | "wss" | "faketcp"
+                ),
+                "invalid default_protocol"
+            );
         }
-
-        cfg.set_flags(flags);
+        if let Some(zone) = &self.tld_dns_zone {
+            anyhow::ensure!(valid_dns_name(zone), "invalid tld_dns_zone");
+        }
+        if let Some(algorithm) = &self.encryption_algorithm {
+            algorithm
+                .parse::<crate::config::EncryptionAlgorithm>()
+                .context("invalid encryption_algorithm")?;
+        }
+        cfg.patch_flags(FlagsPatch {
+            prefer_ipv6: self.prefer_ipv6,
+            default_protocol: self.default_protocol.clone(),
+            foreign_relay_bps_limit: self.foreign_relay_bps_limit,
+            disable_relay_kcp: self.disable_relay_kcp,
+            disable_relay_quic: self.disable_relay_quic,
+            enable_relay_foreign_network_kcp: self.enable_relay_foreign_network_kcp,
+            enable_relay_foreign_network_quic: self.enable_relay_foreign_network_quic,
+            dev_name: self.dev_name.clone(),
+            enable_ipv6: self.disable_ipv6.map(|disabled| !disabled),
+            socket_mark: self.socket_mark,
+            enable_encryption: self.disable_encryption.map(|disabled| !disabled),
+            relay_network_whitelist: self.enable_relay_network_whitelist.map(|enabled| {
+                if enabled {
+                    self.relay_network_whitelist.join(" ")
+                } else {
+                    "*".to_owned()
+                }
+            }),
+            accept_dns: self.enable_magic_dns,
+            #[allow(deprecated)]
+            tld_dns_zone: self.tld_dns_zone.clone(),
+            mtu: self
+                .mtu
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid mtu: expected a non-negative integer")?,
+            private_mode: self.enable_private_mode,
+            encryption_algorithm: self.encryption_algorithm.clone(),
+            data_compress_algo: self.data_compress_algo.map(|algorithm| algorithm.max(1)),
+            latency_first: self.latency_first,
+            use_smoltcp: self.use_smoltcp,
+            enable_kcp_proxy: self.enable_kcp_proxy,
+            disable_kcp_input: self.disable_kcp_input,
+            enable_quic_proxy: self.enable_quic_proxy,
+            disable_quic_input: self.disable_quic_input,
+            disable_p2p: self.disable_p2p,
+            p2p_only: self.p2p_only,
+            lazy_p2p: self.lazy_p2p,
+            bind_device: self.bind_device,
+            no_tun: self.no_tun,
+            enable_exit_node: self.enable_exit_node,
+            relay_all_peer_rpc: self.relay_all_peer_rpc,
+            need_p2p: self.need_p2p,
+            multi_thread: self.multi_thread,
+            proxy_forward_by_system: self.proxy_forward_by_system,
+            disable_tcp_hole_punching: self.disable_tcp_hole_punching,
+            disable_udp_hole_punching: self.disable_udp_hole_punching,
+            disable_upnp: self.disable_upnp,
+            disable_relay_data: self.disable_relay_data,
+            prefer_peer_relay: self.prefer_peer_relay,
+            enable_udp_broadcast_relay: self.enable_udp_broadcast_relay,
+            enable_udp_fec: self.enable_udp_fec,
+            enable_udp_fec_kcp: self.enable_udp_fec_kcp,
+            enable_udp_fec_quic: self.enable_udp_fec_quic,
+            disable_sym_hole_punching: self.disable_sym_hole_punching,
+            instance_recv_bps_limit: self.instance_recv_bps_limit,
+            ..Default::default()
+        });
         Ok(cfg)
     }
 
@@ -871,12 +799,19 @@ impl NetworkConfigExt for NetworkConfig {
             ..Default::default()
         };
 
+        result.dns = config.get_dns();
         result.instance_id = Some(config.get_id().to_string());
         if config.get_hostname() != default_config.get_hostname() {
             result.hostname = Some(config.get_hostname());
         }
 
         result.dhcp = Some(config.get_dhcp());
+        result.dhcp_ipv4_cidr = config.get_dhcp_config().cidr().map(|cidr| cidr.to_string());
+        result.dhcpv6 = Some(config.get_dhcpv6());
+        result.dhcp_ipv6_cidr = config
+            .get_dhcpv6_config()
+            .cidr()
+            .map(|cidr| cidr.to_string());
 
         let network_identity = config.get_network_identity();
         result.network_name = Some(network_identity.network_name.clone());
@@ -932,16 +867,7 @@ impl NetworkConfigExt for NetworkConfig {
 
         let port_forwards = config.get_port_forwards();
         if !port_forwards.is_empty() {
-            result.port_forwards = port_forwards
-                .iter()
-                .map(|f| manage::PortForwardConfig {
-                    proto: f.proto.clone(),
-                    bind_ip: f.bind_addr.ip().to_string(),
-                    bind_port: f.bind_addr.port() as u32,
-                    dst_ip: f.dst_addr.ip().to_string(),
-                    dst_port: f.dst_addr.port() as u32,
-                })
-                .collect();
+            result.port_forwards = port_forwards.into_iter().map(Into::into).collect();
         }
 
         if let Some(vpn_config) = config.get_vpn_portal_config() {
@@ -961,9 +887,7 @@ impl NetworkConfigExt for NetworkConfig {
             });
         }
 
-        if let Some(routes) = config.get_routes()
-            && !routes.is_empty()
-        {
+        if let Some(routes) = config.get_routes() {
             result.enable_manual_routes = Some(true);
             result.routes = routes.iter().map(|r| r.to_string()).collect();
         }
@@ -990,67 +914,10 @@ impl NetworkConfigExt for NetworkConfig {
         result.managed_credentials = config
             .get_managed_credentials()
             .into_iter()
-            .map(managed_credential_to_proto)
+            .map(|credential| credential.downgrade())
             .collect();
-        let flags = config.get_flags();
-        let default_flags = default_config.get_flags();
-        result.latency_first = Some(flags.latency_first);
-        result.dev_name = Some(flags.dev_name.clone());
-        result.use_smoltcp = Some(flags.use_smoltcp);
-        result.disable_ipv6 = Some(!flags.enable_ipv6);
-        result.prefer_ipv6 = Some(flags.prefer_ipv6);
-        result.enable_kcp_proxy = Some(flags.enable_kcp_proxy);
-        result.disable_kcp_input = Some(flags.disable_kcp_input);
-        result.enable_quic_proxy = Some(flags.enable_quic_proxy);
-        result.disable_quic_input = Some(flags.disable_quic_input);
-        result.disable_p2p = Some(flags.disable_p2p);
-        result.p2p_only = Some(flags.p2p_only);
-        result.lazy_p2p = Some(flags.lazy_p2p);
-        result.uplink = Some(config.get_uplink().into());
-        result.bind_device = Some(flags.bind_device);
-        result.socket_mark = flags.socket_mark;
-        result.no_tun = Some(flags.no_tun);
-        result.enable_exit_node = Some(flags.enable_exit_node);
-        result.relay_all_peer_rpc = Some(flags.relay_all_peer_rpc);
-        result.need_p2p = Some(flags.need_p2p);
-        result.multi_thread = Some(flags.multi_thread);
-        result.proxy_forward_by_system = Some(flags.proxy_forward_by_system);
-        result.disable_encryption = Some(!flags.enable_encryption);
-        result.disable_tcp_hole_punching = Some(flags.disable_tcp_hole_punching);
-        result.disable_udp_hole_punching = Some(flags.disable_udp_hole_punching);
-        result.disable_upnp = Some(flags.disable_upnp);
-        result.disable_relay_data = Some(flags.disable_relay_data);
-        result.prefer_peer_relay = Some(flags.prefer_peer_relay);
-        result.enable_udp_broadcast_relay = Some(flags.enable_udp_broadcast_relay);
-        result.disable_sym_hole_punching = Some(flags.disable_sym_hole_punching);
-        result.enable_magic_dns = Some(flags.accept_dns);
-        result.mtu = Some(flags.mtu as i32);
-        result.data_compress_algo = (flags.data_compress_algo != default_flags.data_compress_algo)
-            .then_some(flags.data_compress_algo);
-        result.encryption_algorithm = (flags.encryption_algorithm
-            != default_flags.encryption_algorithm)
-            .then_some(flags.encryption_algorithm.clone());
-        result.instance_recv_bps_limit =
-            (flags.instance_recv_bps_limit != u64::MAX).then_some(flags.instance_recv_bps_limit);
-        result.enable_private_mode = Some(flags.private_mode);
-
+        set_network_flags(&mut result, config.get_flags_patch());
         result.acl = config.get_acl();
-
-        if flags.relay_network_whitelist == "*" {
-            result.enable_relay_network_whitelist = Some(false);
-        } else {
-            result.enable_relay_network_whitelist = Some(true);
-            if flags.relay_network_whitelist.is_empty() {
-                result.relay_network_whitelist = vec![];
-            } else {
-                result.relay_network_whitelist = flags
-                    .relay_network_whitelist
-                    .split_whitespace()
-                    .map(|s| s.to_string())
-                    .collect();
-            }
-        }
-
         populate_extended_config(&config, &mut result);
         Ok(result)
     }
@@ -1061,6 +928,222 @@ mod tests {
     #![allow(deprecated)]
 
     use super::*;
+    use easytier_proto::common::Flags;
+
+    #[test]
+    fn port_forward_comment_round_trips_through_toml() {
+        let input = NetworkConfig {
+            port_forwards: vec![manage::PortForwardConfig {
+                bind_ip: "127.0.0.1".into(),
+                bind_port: 8080,
+                dst_ip: "10.0.0.2".into(),
+                dst_port: 80,
+                proto: "tcp".into(),
+                comment: Some("管理页面".into()),
+            }],
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let output = NetworkConfig::new_from_config(&restored).unwrap();
+        assert_eq!(output.port_forwards, input.port_forwards);
+        #[cfg(feature = "proxy-smoltcp-stack")]
+        {
+            let gateway = crate::instance::CoreInstanceConfig::from_toml(&restored)
+                .unwrap()
+                .connectivity
+                .runtime
+                .gateway;
+            assert_eq!(
+                gateway.port_forwards,
+                vec![restored.get_port_forwards().remove(0).rule]
+            );
+        }
+    }
+
+    #[test]
+    fn dns_records_survive_toml_and_form_edits() {
+        for dns in [
+            "",
+            "[dns]\n",
+            "[dns]\ndomain = 'mesh.test.'\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nttl = 0\nrecords = [{ name = 'nas', type = 'A', value = '10.0.0.8' }, { name = 'nas', type = 'AAAA', value = 'fd00::8' }]\n",
+        ] {
+            let config = TomlConfigLoader::new_from_str(dns).unwrap();
+            let expected = config.get_dns();
+            config.set_hostname(Some("changed".to_owned()));
+            assert_eq!(config.get_dns(), expected);
+            #[cfg(feature = "config-write")]
+            assert_eq!(
+                TomlConfigLoader::new_from_str(&config.dump())
+                    .unwrap()
+                    .get_dns(),
+                expected
+            );
+            #[cfg(feature = "browser-config")]
+            {
+                let api = NetworkConfig::new_from_config(&config).unwrap();
+                let merged = merge_network_config_toml(dns, &api).unwrap();
+                let restored = TomlConfigLoader::new_from_str(&merged).unwrap();
+                assert_eq!(restored.get_dns(), expected);
+                assert_eq!(restored.get_hostname(), "changed");
+            }
+        }
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn dns_raw_presence_survives_management_json_and_file_roundtrips() {
+        for input in [
+            "",
+            "[dns]\n",
+            "[dns]\ndomain = 'mesh.test.'\n",
+            "[dns]\nzone = []\n",
+            "[[dns.zone]]\norigin = 'example.test.'\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nttl = 0\nrecords = []\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'A', value = '192.0.2.1' }]\n",
+            r#"[[dns.zone]]
+origin = 'example.test.'
+ttl = 60
+records = [
+    { name = '@', type = 'MX', value = '10 mail' },
+    { name = 'info', type = 'TXT', ttl = 0, value = '"quote\" slash\\ ;" "" "tail"' },
+]
+"#,
+        ] {
+            let config = TomlConfigLoader::new_from_str(input).unwrap();
+            let expected = config.get_dns();
+            let network = NetworkConfig::new_from_config(&config).unwrap();
+            assert_eq!(network.dns, expected, "{input}");
+            let json = serde_json::to_value(&network).unwrap();
+            if let Some(records) = expected.as_ref().and_then(|dns| dns.zone.as_ref()) {
+                assert_eq!(
+                    json["dns"]["zone"].as_array().unwrap().len(),
+                    records.items.len()
+                );
+            }
+            if let Some(domain) = expected.as_ref().and_then(|dns| dns.domain.as_deref()) {
+                assert_eq!(json["dns"]["domain"].as_str(), Some(domain));
+            }
+            let network: NetworkConfig = serde_json::from_value(json).unwrap();
+            let restored = network.gen_config().unwrap();
+            assert_eq!(restored.get_dns(), expected, "{input}");
+            assert_eq!(
+                TomlConfigLoader::new_from_str(&restored.dump())
+                    .unwrap()
+                    .get_dns(),
+                expected
+            );
+            let merged = merge_network_config_toml(input, &network).unwrap();
+            assert_eq!(
+                TomlConfigLoader::new_from_str(&merged).unwrap().get_dns(),
+                expected
+            );
+            #[cfg(feature = "web-client")]
+            assert_eq!(
+                crate::config::api::network_config_from_toml(&config).dns,
+                expected
+            );
+        }
+        let missing = TomlConfigLoader::new_from_str("[dns]\n")
+            .unwrap()
+            .get_dns()
+            .unwrap();
+        let empty = TomlConfigLoader::new_from_str("[dns]\nzone = []\n")
+            .unwrap()
+            .get_dns()
+            .unwrap();
+        assert!(missing.zone.is_none());
+        assert!(empty.zone.unwrap().items.is_empty());
+
+        let input = "[[dns.zone]]\norigin = 'example.test.'\nrecords = []\n";
+        let mut network =
+            NetworkConfig::new_from_config(TomlConfigLoader::new_from_str(input).unwrap()).unwrap();
+        network.dns = None;
+        let cleared = merge_network_config_toml(input, &network).unwrap();
+        assert!(
+            TomlConfigLoader::new_from_str(&cleared)
+                .unwrap()
+                .get_dns()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dns_file_input_rejects_unknown_fields_and_invalid_shapes() {
+        for input in [
+            "[dns]\nzoen = []\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecrods = []\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = {}\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nttl = -1\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'A', value = '192.0.2.1', txt = { segments = ['x'] } }]\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'UNKNOWN', value = 'x' }]\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'TXT', value = '' }]\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = ['@ IN A 192.0.2.1']\n",
+        ] {
+            assert!(
+                TomlConfigLoader::new_from_str(input).is_err(),
+                "accepted {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_alpn_errors_use_file_and_management_field_paths() {
+        let long_alpn = format!("1 . \"alpn=a ( {})\"", "b ".repeat(1500));
+        for kind in ["HTTPS", "SVCB"] {
+            for (value, valid) in [
+                ("1 . alpn=,", false),
+                ("1 . alpn=h2,,h3", false),
+                (r#"1 . alpn="h2,,h3""#, false),
+                (r"1 . alpn=\@,h2", false),
+                (r"1 . alpn=\(h2", false),
+                (r"1 . alpn=\$TTL", false),
+                (r#"1 . "alpn=;h2""#, false),
+                (r#"1 . "alpn= h2""#, false),
+                (r#"1 . alpn=\"unterminated"#, false),
+                ("1 . alpn=\\\"\\\\\u{0663}ab\\\"", false),
+                ("1 . alpn=\"\\\"\\\\\u{0663}ab\\\"\"", false),
+                ("1 . alpn=\"", false),
+                ("1 . port=\"", false),
+                (r#"1 target key65400="unterminated"#, false),
+                (r#"1 target key65400="tail\""#, false),
+                ("1 target alpn=h2,h3 port=443", true),
+                ("1 target alpn=h\u{0663} port=443", true),
+                (r#"1 target alpn="h2,h3" port=443"#, true),
+                (r#"1 target alpn="f\\\\oo\,bar,h2" port=443"#, true),
+                (r"1 target alpn=\, port=443", true),
+                ("1 target alpn=h2, port=443", true),
+                (long_alpn.as_str(), true),
+                (r#"1 target key65400="complete""#, true),
+                (r#"1 target key65400="tail\\""#, true),
+            ] {
+                let network: NetworkConfig = serde_json::from_value(serde_json::json!({
+                    "networking_method": NetworkingMethod::Standalone as i32,
+                    "dns": { "zone": [{
+                        "origin": "example.test.",
+                        "records": [{ "name": "svc", "type": kind, "value": value }]
+                    }] }
+                }))
+                .unwrap();
+                let file = format!(
+                    "[[dns.zone]]\norigin = 'example.test.'\nrecords = [\
+                     {{ name = 'svc', type = '{kind}', value = '{value}' }}]\n"
+                );
+                for result in [network.gen_config(), TomlConfigLoader::new_from_str(&file)] {
+                    if valid {
+                        assert!(result.is_ok(), "{kind} {value}: {result:?}");
+                    } else {
+                        let error = result.unwrap_err().to_string();
+                        assert!(
+                            error.contains("dns.zone[0].records[0].value"),
+                            "{kind} {value}: {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn api_portal_config() -> manage::VpnPortalConfig {
         manage::VpnPortalConfig {
@@ -1231,7 +1314,7 @@ mod tests {
         };
         let native = input.gen_config().unwrap();
         assert_eq!(native.get_inst_name(), "legacy-name");
-        assert_eq!(native.get_flags(), gen_default_flags());
+        assert_eq!(native.get_flags(), Flags::defaults());
         assert_eq!(native.get_stun_servers(), None);
         assert_eq!(native.get_tcp_stun_servers(), None);
         assert_eq!(native.get_stun_servers_v6(), None);
@@ -1392,7 +1475,7 @@ multi_thread_count = 3
         assert!(!native.get_flags().disable_relay_kcp);
         assert_eq!(
             native.get_flags().tld_dns_zone,
-            gen_default_flags().tld_dns_zone
+            Flags::defaults().tld_dns_zone
         );
         assert_eq!(
             native.get_flags().multi_thread_count,
@@ -1428,6 +1511,275 @@ multi_thread_count = 3
         let output = NetworkConfig::new_from_config(&config).unwrap();
         assert_eq!(output.prefer_ipv6, Some(true));
         assert_eq!(output.disable_ipv6, Some(true));
+    }
+
+    #[test]
+    fn udp_fec_flags_preserve_presence_through_api_and_toml() {
+        let values = |config: &NetworkConfig| {
+            [
+                config.enable_udp_fec,
+                config.enable_udp_fec_kcp,
+                config.enable_udp_fec_quic,
+            ]
+        };
+        for enabled in [
+            [None; 3],
+            [Some(false); 3],
+            [Some(true); 3],
+            [Some(true), None, None],
+            [None, Some(true), None],
+            [None, None, Some(true)],
+            [Some(true), Some(false), Some(true)],
+        ] {
+            let input = NetworkConfig {
+                enable_udp_fec: enabled[0],
+                enable_udp_fec_kcp: enabled[1],
+                enable_udp_fec_quic: enabled[2],
+                ..standalone_config()
+            };
+            let config = input.gen_config().unwrap();
+            let patch = config.get_flags_patch();
+            assert_eq!(
+                [
+                    patch.enable_udp_fec,
+                    patch.enable_udp_fec_kcp,
+                    patch.enable_udp_fec_quic,
+                ],
+                enabled
+            );
+            let flags = config.get_flags();
+            assert_eq!(
+                [
+                    flags.enable_udp_fec,
+                    flags.enable_udp_fec_kcp,
+                    flags.enable_udp_fec_quic,
+                ],
+                enabled.map(|value| value.unwrap_or(false))
+            );
+            #[cfg(feature = "config-write")]
+            {
+                let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+                assert_eq!(
+                    values(&NetworkConfig::new_from_config(restored).unwrap()),
+                    enabled
+                );
+            }
+            let output = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(values(&output), enabled);
+        }
+    }
+
+    #[test]
+    fn manual_routes_preserve_empty_and_automatic_modes() {
+        for routes in [Vec::new(), vec!["10.20.0.0/24".to_owned()]] {
+            for enabled in [None, Some(false), Some(true)] {
+                let mut input = standalone_config();
+                input.enable_manual_routes = enabled;
+                input.routes = routes.clone();
+                let config = input.gen_config().unwrap();
+                let expected = if enabled == Some(true) {
+                    Some(routes.iter().map(|route| route.parse().unwrap()).collect())
+                } else {
+                    None
+                };
+                assert_eq!(config.get_routes(), expected);
+                let readback = NetworkConfig::new_from_config(config.clone()).unwrap();
+                assert_eq!(
+                    readback.enable_manual_routes,
+                    enabled.filter(|value| *value)
+                );
+                assert_eq!(readback.gen_config().unwrap().get_routes(), expected);
+                assert_eq!(
+                    TomlConfigLoader::new_from_str(&config.dump())
+                        .unwrap()
+                        .get_routes(),
+                    expected
+                );
+                #[cfg(feature = "web-client")]
+                {
+                    let projected = super::super::api::network_config_from_toml(&config);
+                    assert_eq!(
+                        projected.enable_manual_routes,
+                        readback.enable_manual_routes
+                    );
+                    assert_eq!(projected.routes, readback.routes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dhcp_cidr_survives_api_and_toml_round_trips() {
+        let mut input = standalone_config();
+        input.dhcp_ipv4_cidr = Some("192.168.100.0/24".to_owned());
+        for enabled in [None, Some(true), Some(false)] {
+            input.dhcp = enabled;
+            let config = input.gen_config().unwrap();
+            assert_eq!(config.get_dhcp(), enabled.unwrap_or(true));
+            let readback = NetworkConfig::new_from_config(config.clone()).unwrap();
+            let expected_cidr = if enabled == Some(false) {
+                None
+            } else {
+                input.dhcp_ipv4_cidr.clone()
+            };
+            assert_eq!(readback.dhcp_ipv4_cidr, expected_cidr);
+            assert_eq!(
+                TomlConfigLoader::new_from_str(&config.dump())
+                    .unwrap()
+                    .get_dhcp_config(),
+                readback.gen_config().unwrap().get_dhcp_config()
+            );
+            #[cfg(feature = "web-client")]
+            assert_eq!(
+                super::super::api::network_config_from_toml(&config).dhcp_ipv4_cidr,
+                expected_cidr
+            );
+        }
+    }
+
+    #[test]
+    fn dhcpv6_cidr_survives_management_round_trips() {
+        let mut input = NetworkConfig {
+            dhcp: Some(true),
+            dhcp_ipv6_cidr: Some("fd12::/64".to_owned()),
+            ..standalone_config()
+        };
+        for enabled in [None, Some(true), Some(false)] {
+            input.dhcpv6 = enabled;
+            let config = input.gen_config().unwrap();
+            assert_eq!(config.get_dhcpv6(), enabled.unwrap_or(true));
+            let readback = NetworkConfig::new_from_config(&config).unwrap();
+            assert_eq!(readback.dhcpv6, Some(enabled.unwrap_or(true)));
+            assert_eq!(
+                readback.dhcp_ipv6_cidr,
+                if enabled == Some(false) {
+                    None
+                } else {
+                    input.dhcp_ipv6_cidr.clone()
+                }
+            );
+            assert_eq!(
+                readback.gen_config().unwrap().get_dhcpv6_config(),
+                config.get_dhcpv6_config()
+            );
+            assert_eq!(
+                super::super::api::network_config_from_toml(&config).dhcp_ipv6_cidr,
+                readback.dhcp_ipv6_cidr
+            );
+        }
+    }
+
+    #[test]
+    fn dhcp_api_rejects_invalid_or_unusable_subnets() {
+        let mut input = standalone_config();
+        for value in [
+            "true",
+            "false",
+            "yes",
+            "::/64",
+            "192.168.100.0/31",
+            "192.168.100.1/32",
+        ] {
+            input.dhcp_ipv4_cidr = Some(value.to_owned());
+            assert!(input.gen_config().is_err(), "accepted {value}");
+        }
+    }
+
+    /// The management API's name for a flag is the schema's to state, and the
+    /// projection is what actually names the fields. Turning the flag the
+    /// annotation names must turn the field it points at, in the direction the
+    /// annotation declares.
+    #[test]
+    fn declared_api_names_match_the_projection() {
+        use prost_reflect::{DescriptorPool, Value};
+
+        let pool = DescriptorPool::decode(easytier_proto::ALL_DESCRIPTOR_BYTES).unwrap();
+        let flags = pool.get_message_by_name("common.Flags").unwrap();
+        let extension = pool.get_extension_by_name("easytier.flag").unwrap();
+
+        // A patch states every field, so the values survive serialization:
+        // protobuf JSON omits a field holding its zero value.
+        let patch: FlagsPatch = Flags::defaults().downgrade();
+        let defaults = serde_json::to_value(&patch).unwrap();
+
+        for field in flags.fields() {
+            let name = field.name();
+            let options = field.options();
+            let annotation = options.get_extension(&extension).into_owned();
+            let Value::Message(meta) = annotation else {
+                panic!("{name}: the annotation is not a message");
+            };
+            if !meta.has_field_by_name("api") {
+                continue;
+            }
+            let Value::Message(spelling) = meta.get_field_by_name("api").unwrap().into_owned()
+            else {
+                panic!("{name}: the api spelling is not a message");
+            };
+            let api_field = match spelling.get_field_by_name("field").as_deref() {
+                Some(Value::String(api_field)) if !api_field.is_empty() => api_field.clone(),
+                _ => continue,
+            };
+            let negate = matches!(
+                spelling.get_field_by_name("negate").as_deref(),
+                Some(Value::Bool(true))
+            );
+
+            let declared = defaults[name]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name} is not a boolean flag"));
+
+            let mut flipped = defaults.clone();
+            flipped[name] = serde_json::json!(!declared);
+            let patch: FlagsPatch = serde_json::from_value(flipped).unwrap();
+
+            let mut projected = NetworkConfig::default();
+            set_network_flags(&mut projected, patch);
+
+            // Protobuf JSON omits a field holding its zero value.
+            let projected = serde_json::to_value(&projected).unwrap();
+            let value = projected[&api_field].as_bool().unwrap_or(false);
+            assert_eq!(
+                value,
+                if negate { declared } else { !declared },
+                "flipping {name} should leave {api_field} as the annotation declares"
+            );
+        }
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn api_flags_round_trip_preserves_missing_default_and_custom_values() {
+        for disabled in [None, Some(false), Some(true)] {
+            for whitelist in [None, Some(false), Some(true)] {
+                let input = NetworkConfig {
+                    disable_encryption: disabled,
+                    enable_relay_network_whitelist: whitelist,
+                    latency_first: Some(false),
+                    mtu: Some(0),
+                    instance_recv_bps_limit: Some(u64::MAX),
+                    ..standalone_config()
+                };
+                let config = input.gen_config().unwrap();
+                let config = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+                let output = NetworkConfig::new_from_config(&config).unwrap();
+                assert_eq!(output.disable_encryption, disabled);
+                assert_eq!(output.enable_relay_network_whitelist, whitelist);
+                assert_eq!(output.latency_first, Some(false));
+                assert_eq!(output.mtu, Some(0));
+                assert_eq!(output.instance_recv_bps_limit, Some(u64::MAX));
+                assert_eq!(output.disable_ipv6, None);
+                assert_eq!(output.encryption_algorithm, None);
+            }
+        }
+        assert!(
+            NetworkConfig {
+                mtu: Some(-1),
+                ..standalone_config()
+            }
+            .gen_config()
+            .is_err()
+        );
     }
 
     #[test]
@@ -1605,12 +1957,75 @@ disable_p2p = true
             Some("edited-network")
         );
         assert_eq!(merged["flags"]["default_protocol"].as_str(), Some("udp"));
-        assert!(
-            !merged["flags"]
-                .as_table()
-                .unwrap()
-                .contains_key("disable_p2p")
+        assert_eq!(merged["flags"]["disable_p2p"].as_bool(), Some(false));
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn browser_merge_normalizes_camel_case_flag_aliases() {
+        let original = r#"
+[flags]
+disableP2p = true
+enableEncryption = false
+foreignRelayBpsLimit = 1234
+"#;
+        let parsed_orig = TomlConfigLoader::new_from_str(original).unwrap();
+        let mut network_config = NetworkConfig::new_from_config(&parsed_orig).unwrap();
+        network_config.disable_p2p = Some(false);
+
+        let merged = merge_network_config_toml(original, &network_config).unwrap();
+        let parsed = TomlConfigLoader::new_from_str(&merged)
+            .expect("merged config should be parseable without duplicate-field error");
+        assert!(!parsed.get_flags().disable_p2p);
+        assert!(!parsed.get_flags().enable_encryption);
+        assert_eq!(parsed.get_flags().foreign_relay_bps_limit, 1234);
+
+        let merged_table: toml::Table = toml::from_str(&merged).unwrap();
+        let flags = merged_table["flags"].as_table().unwrap();
+        assert_eq!(
+            flags.get("disable_p2p").and_then(toml::Value::as_bool),
+            Some(false)
         );
+        assert!(flags.get("disableP2p").is_none());
+        assert_eq!(
+            flags
+                .get("enable_encryption")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert!(flags.get("enableEncryption").is_none());
+        assert_eq!(
+            flags
+                .get("foreign_relay_bps_limit")
+                .and_then(toml::Value::as_integer),
+            Some(1234)
+        );
+        assert!(flags.get("foreignRelayBpsLimit").is_none());
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn browser_merge_repro_camel_case_disable_p2p_collision() {
+        let original = r#"
+[flags]
+disableP2p = false
+"#;
+        let mut network_config = standalone_config();
+        network_config.hostname = Some("new-hostname".to_owned());
+        network_config.disable_p2p = Some(false);
+
+        let merged = merge_network_config_toml(original, &network_config).unwrap();
+        let parsed = TomlConfigLoader::new_from_str(&merged)
+            .expect("saving config with camelCase alias must not fail on reload");
+        assert!(!parsed.get_flags().disable_p2p);
+
+        let merged_table: toml::Table = toml::from_str(&merged).unwrap();
+        let flags = merged_table["flags"].as_table().unwrap();
+        assert_eq!(
+            flags.get("disable_p2p").and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert!(flags.get("disableP2p").is_none());
     }
 }
 

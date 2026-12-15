@@ -5,11 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"runtime/debug"
 	"sync"
 	"time"
 
-	"github.com/easytier/easytier/easytier-go/internal/artifact"
 	"github.com/easytier/easytier/easytier-go/internal/contextutil"
 	"github.com/easytier/easytier/easytier-go/internal/coreabi"
 	"github.com/easytier/easytier/easytier-go/internal/hostabi"
@@ -27,6 +27,7 @@ type Options struct {
 	Services            platform.Services
 	PacketQueueCapacity int
 	Management          reactor.ManagementHandler
+	LogWriter           io.Writer
 }
 
 type Host struct {
@@ -37,6 +38,7 @@ type Host struct {
 	module  api.Module
 	reactor *reactor.Reactor
 	options Options
+	adapter *hostabi.Adapter
 
 	guestMu sync.Mutex
 
@@ -66,7 +68,7 @@ func NewHost(ctx context.Context, options Options) (_ *Host, err error) {
 	}
 
 	lifetime, cancel := context.WithCancel(contextutil.WithoutCancel(ctx))
-	runtime := wazero.NewRuntime(lifetime)
+	runtime := newRuntime(lifetime)
 	var module api.Module
 	var hostReactor *reactor.Reactor
 	defer func() {
@@ -97,12 +99,16 @@ func NewHost(ctx context.Context, options Options) (_ *Host, err error) {
 	if err = adapter.Instantiate(ctx, runtime); err != nil {
 		return nil, fmt.Errorf("instantiate EasyTier host ABI: %w", err)
 	}
-	compiled, err := runtime.CompileModule(ctx, artifact.Core())
+	compiled, release, err := compileCore(ctx, runtime)
 	if err != nil {
 		return nil, fmt.Errorf("compile embedded EasyTier core: %w", err)
 	}
-	defer compiled.Close(contextutil.WithoutCancel(ctx))
-	module, err = runtime.InstantiateModule(ctx, compiled, newModuleConfig())
+	defer release()
+	moduleConfig := newModuleConfig()
+	if options.LogWriter != nil {
+		moduleConfig = moduleConfig.WithStdout(options.LogWriter)
+	}
+	module, err = runtime.InstantiateModule(withGuestMemoryAllocator(ctx), compiled, moduleConfig)
 	if err != nil {
 		return nil, fmt.Errorf("instantiate embedded EasyTier core: %w", err)
 	}
@@ -120,6 +126,7 @@ func NewHost(ctx context.Context, options Options) (_ *Host, err error) {
 		module:    module,
 		reactor:   hostReactor,
 		options:   options,
+		adapter:   adapter,
 		instances: make(map[*Instance]struct{}),
 		closeDone: make(chan struct{}),
 	}
@@ -190,6 +197,7 @@ func (host *Host) CreateInstance(
 
 	lifetime, cancel := context.WithCancel(host.ctx)
 	instance := &Instance{
+		guestHandle:       core.Handle(),
 		host:              host,
 		ctx:               lifetime,
 		cancel:            cancel,
@@ -313,6 +321,9 @@ func (host *Host) removeWebClient(client *WebClient) {
 
 func (host *Host) removeInstance(instance *Instance) {
 	host.mu.Lock()
+	if instance.guestHandle != 0 {
+		host.adapter.DropEnvironment(instance.guestHandle)
+	}
 	delete(host.instances, instance)
 	host.mu.Unlock()
 }

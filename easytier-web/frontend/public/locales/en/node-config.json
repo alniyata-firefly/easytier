@@ -75,7 +75,14 @@
     "socks5_mode": "SOCKS5 listener mode",
     "socks5_proxy": "Full SOCKS5 listener URL",
     "ipv6_public_addr_provider": "Provide public IPv6 addresses",
-    "ipv6_public_addr_prefix": "Public IPv6 prefix"
+    "ipv6_public_addr_prefix": "Public IPv6 prefix",
+    "enable_udp_fec": "UDP FEC",
+    "enable_udp_fec_kcp": "FEC / KCP",
+    "enable_udp_fec_quic": "FEC / QUIC",
+    "dhcpv6": "Automatic IPv6",
+    "dhcp_ipv4_cidr": "IPv4 allocation subnet",
+    "dhcp_ipv6_cidr": "IPv6 allocation subnet",
+    "comment": "Comment"
   },
   "sections": {
     "connection": "Connection and runtime",
@@ -130,7 +137,7 @@
     "ipv4Cidr": "Enter a valid IPv4 CIDR",
     "uplinkMode": "Select automatic or manual uplink selection",
     "uplinkInterfaces": "Manual selection requires at least one interface. Names must be unique and contain no surrounding whitespace or control characters.",
-    "compression": "Select Core default, disabled, or Zstd",
+    "compression": "Select Core default, Off, Zstd or LZO",
     "namespace": "Use a namespace of at most 255 bytes without paths, dot segments, or surrounding whitespace",
     "encryption": "Select a supported encryption algorithm",
     "transport": "Select a supported connection protocol",
@@ -186,5 +193,26 @@
   "socks": {
     "port": "Port mode",
     "custom": "Custom listener URL"
+  },
+  "dns": {
+    "title": "DNS",
+    "mode": "Configuration",
+    "domain": "Node domain",
+    "origin": "Zone",
+    "name": "Name",
+    "type": "Type",
+    "value": "Value",
+    "remove": "Remove record",
+    "addRecord": "Add record",
+    "removeZone": "Remove zone",
+    "addZone": "Add zone"
+  },
+  "fecStats": {
+    "recovered": "Recovered {{value}}",
+    "tx_repairs": "Repair packets sent",
+    "rx_repairs": "Repair packets received",
+    "tx_repair_bytes": "Repair traffic",
+    "duplicates": "Duplicates",
+    "invalid_packets": "Invalid packets"
   }
 }

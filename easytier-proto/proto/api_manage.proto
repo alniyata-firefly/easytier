@@ -4,6 +4,7 @@ import "common.proto";
 import "peer_rpc.proto";
 import "api_instance.proto";
 import "acl.proto";
+import "core_config.proto";
 
 package api.manage;
 
@@ -128,6 +129,13 @@ message NetworkConfig {
   optional string socks5_proxy = 88;
   optional string instance_name = 89;
   optional string netns = 90;
+  optional string dhcp_ipv4_cidr = 91;
+  optional bool dhcpv6 = 92;
+  optional string dhcp_ipv6_cidr = 93;
+  core_config.DnsConfigRaw dns = 94;
+  optional bool enable_udp_fec = 95;
+  optional bool enable_udp_fec_kcp = 96;
+  optional bool enable_udp_fec_quic = 97;
 }
 
 message ConfigStringList {
@@ -179,6 +187,7 @@ message PortForwardConfig {
   string dst_ip = 3;
   uint32 dst_port = 4;
   string proto = 5;
+  optional string comment = 6;
 }
 
 message MyNodeInfo {
@@ -190,6 +199,7 @@ message MyNodeInfo {
   repeated common.Url listeners = 6;
   optional string vpn_portal_cfg = 7 [deprecated = true];
   uint32 peer_id = 8;
+  common.Ipv6Inet virtual_ipv6 = 9;
 }
 
 message NetworkInstanceRunningInfo {

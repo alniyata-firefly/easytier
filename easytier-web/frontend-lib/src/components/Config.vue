@@ -6,9 +6,12 @@ import InputGroupAddon from 'primevue/inputgroupaddon'
 import {
   addRow,
   DEFAULT_NETWORK_CONFIG,
+  defaultFlagValue,
+  formFlags,
   NetworkConfig,
   normalizeMemberNetworkConfig,
   normalizeNetworkConfig,
+  PEER_PROTOCOLS as protos,
   removeRow,
 } from '../types/network'
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
@@ -87,20 +90,6 @@ const secureModeEnabled = computed({
 
 const { t } = useI18n()
 
-const protos: { [proto: string]: number } = {
-  tcp: 11010,
-  udp: 11010,
-  wg: 11011,
-  ws: 11011,
-  wss: 11012,
-  quic: 11012,
-  faketcp: 11013,
-  http: 80,
-  https: 443,
-  txt: 0,
-  srv: 0,
-}
-
 const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv'])
 const listenerProtos: { [proto: string]: number } = Object.fromEntries(
   Object.entries(protos).filter(([proto]) => !listenerExcludedProtos.has(proto))
@@ -147,28 +136,6 @@ const bool_flags: BoolFlag[] = [
   { field: 'disable_ipv6', help: 'disable_ipv6_help' },
   { field: 'prefer_ipv6', help: 'prefer_ipv6_help' },
   { field: 'ipv6_public_addr_auto', help: 'ipv6_public_addr_auto_help' },
-  { field: 'enable_kcp_proxy', help: 'enable_kcp_proxy_help' },
-  { field: 'disable_kcp_input', help: 'disable_kcp_input_help' },
-  { field: 'enable_quic_proxy', help: 'enable_quic_proxy_help' },
-  { field: 'disable_quic_input', help: 'disable_quic_input_help' },
-  { field: 'disable_p2p', help: 'disable_p2p_help' },
-  { field: 'p2p_only', help: 'p2p_only_help' },
-  { field: 'lazy_p2p', help: 'lazy_p2p_help' },
-  { field: 'bind_device', help: 'bind_device_help' },
-  { field: 'no_tun', help: 'no_tun_help' },
-  { field: 'enable_exit_node', help: 'enable_exit_node_help' },
-  { field: 'relay_all_peer_rpc', help: 'relay_all_peer_rpc_help' },
-  { field: 'need_p2p', help: 'need_p2p_help' },
-  { field: 'multi_thread', help: 'multi_thread_help' },
-  { field: 'proxy_forward_by_system', help: 'proxy_forward_by_system_help' },
-  { field: 'disable_encryption', help: 'disable_encryption_help' },
-  { field: 'disable_tcp_hole_punching', help: 'disable_tcp_hole_punching_help' },
-  { field: 'disable_udp_hole_punching', help: 'disable_udp_hole_punching_help' },
-  { field: 'enable_udp_broadcast_relay', help: 'enable_udp_broadcast_relay_help' },
-  { field: 'disable_upnp', help: 'disable_upnp_help' },
-  { field: 'disable_sym_hole_punching', help: 'disable_sym_hole_punching_help' },
-  { field: 'enable_magic_dns', help: 'enable_magic_dns_help' },
-  { field: 'enable_private_mode', help: 'enable_private_mode_help' },
 ]
 
 const visibleBoolFlags = computed(() => isCentralMemberConfig.value
@@ -661,14 +628,18 @@ function removeVpnPortalClient(index: number) {
                     </div>
                     <!-- Small screen view -->
                     <div v-else class="flex justify-between items-center p-2 border-b">
-                      <span>{{ row.proto }}://{{ row.bind_ip }}:{{ row.bind_port }}/{{ row.dst_ip }}:{{
-                        row.dst_port }}</span>
+                      <div class="min-w-0 break-all">
+                        <span>{{ row.proto }}://{{ row.bind_ip }}:{{ row.bind_port }}/{{ row.dst_ip }}:{{ row.dst_port }}</span>
+                        <small v-if="row.comment" class="block">{{ row.comment }}</small>
+                      </div>
                       <div class="flex gap-2">
                         <Button icon="pi pi-pencil" class="p-button-sm" @click="openPortForwardEditor(index)" />
                         <Button icon="pi pi-trash" class="p-button-sm p-button-danger"
                           @click="removeRow(index, curNetwork.port_forwards)" />
                       </div>
                     </div>
+                    <InputText v-if="!isCompact" v-model="row.comment" class="mt-2 w-full"
+                      :aria-label="t('port_forwards_comment')" :placeholder="t('port_forwards_comment')" />
                   </div>
 
                   <div class="flex justify-content-end mt-4">
@@ -698,6 +669,8 @@ function removeVpnPortalClient(index: number) {
                         <InputNumber v-model="editingPortForwardData.dst_port" :format="false" :step="1" mode="decimal"
                           :min="1" :max="65535" class="max-w-20" />
                       </InputGroup>
+                      <InputText v-model="editingPortForwardData.comment" :aria-label="t('port_forwards_comment')"
+                        :placeholder="t('port_forwards_comment')" />
                     </div>
                     <template #footer>
                       <Button :label="t('web.common.cancel')" icon="pi pi-times" @click="editingPortForward = false"

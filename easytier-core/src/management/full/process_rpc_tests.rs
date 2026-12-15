@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::{
-    gateway::dhcp::{DhcpIpv4ApplyOutcome, DhcpIpv4Host},
+    gateway::dhcp::{DhcpApplyOutcome, DhcpHost},
     host::testkit::{TestDns, TestHost},
     instance::{CoreHostAdapters, CoreInstanceState, CorePacketPlane, InstanceRuntimeHost},
     management::InstanceManagementRpc,
@@ -36,17 +36,13 @@ struct TestFactory(Arc<CoreProcessRuntime>);
 struct TestRuntime;
 
 #[async_trait::async_trait]
-impl DhcpIpv4Host for TestRuntime {
+impl DhcpHost for TestRuntime {
     fn take_interface_closed(&self) -> bool {
         false
     }
 
-    async fn apply_dhcp_ipv4(
-        &self,
-        _previous: Option<cidr::Ipv4Inet>,
-        next: Option<cidr::Ipv4Inet>,
-    ) -> DhcpIpv4ApplyOutcome {
-        DhcpIpv4ApplyOutcome::applied(next)
+    async fn apply_dhcp(&self, next: crate::gateway::dhcp::DhcpAddresses) -> DhcpApplyOutcome {
+        DhcpApplyOutcome::applied(next)
     }
 }
 
@@ -55,7 +51,7 @@ impl InstanceRuntimeHost for TestRuntime {
     async fn prepare(
         &self,
         _packet_plane: Arc<CorePacketPlane>,
-    ) -> anyhow::Result<Option<Arc<dyn DhcpIpv4Host>>> {
+    ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
         Ok(Some(Arc::new(TestRuntime)))
     }
 

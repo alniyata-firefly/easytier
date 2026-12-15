@@ -830,6 +830,9 @@ mod tests {
         let manager = manager(factory.clone());
         let mut intent = gateway_intent(Uuid::new_v4(), "transport-replacement");
         intent.transport = NetworkTransportSettings {
+            enable_udp_fec: None,
+            enable_udp_fec_kcp: None,
+            enable_udp_fec_quic: None,
             data_compress_algo: Some(1),
             enable_kcp_proxy: Some(true),
             disable_kcp_input: Some(false),

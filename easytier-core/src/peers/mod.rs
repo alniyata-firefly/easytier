@@ -97,6 +97,11 @@ impl PeerPacketEnvelope {
 pub struct PacketRecvChan(tokio::sync::mpsc::Sender<PeerPacketEnvelope>);
 
 impl PacketRecvChan {
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn try_send(&self, packet: ZCPacket) -> bool {
+        self.0.try_send(PeerPacketEnvelope::local(packet)).is_ok()
+    }
+
     /// Injects a packet produced by a local subsystem. Local injection never carries
     /// the privileges of an attached peer connection.
     pub async fn send(&self, packet: ZCPacket) -> Result<(), SendError<ZCPacket>> {
@@ -159,18 +164,36 @@ pub async fn recv_packet_from_chan(
         .map(|envelope| envelope.packet)
 }
 
+/// Returned packets continue at the next peer-packet filter.
+#[derive(Debug)]
+pub enum PeerPacketFilterResult {
+    Consumed,
+    Pass(ZCPacket),
+    PassBatch(Vec<ZCPacket>),
+}
+
+impl From<Option<ZCPacket>> for PeerPacketFilterResult {
+    fn from(packet: Option<ZCPacket>) -> Self {
+        match packet {
+            Some(packet) => Self::Pass(packet),
+            None => Self::Consumed,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait PeerPacketFilter {
-    async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> Option<ZCPacket> {
-        Some(zc_packet)
+    async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
+        PeerPacketFilterResult::Pass(zc_packet)
     }
 }
 
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait NicPacketFilter {
-    async fn try_process_packet_from_nic(&self, data: &mut ZCPacket) -> bool;
+    /// Return the packet to continue forwarding, or consume it.
+    async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket>;
 
     fn id(&self) -> String {
         format!("{:p}", self)

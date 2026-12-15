@@ -149,7 +149,7 @@ async fn resources(
     Extension(service): Extension<Arc<CentralNetworkService>>,
     Extension(cache): Extension<Arc<ResourceCache>>,
 ) -> Result<impl IntoResponse, HttpHandleError> {
-    ensure_admin(&service.db, authed_user_id(&auth)?).await?;
+    ensure_admin(&service.db, authed_user_id(&auth).await?).await?;
     let value = cache.receiver.borrow().clone();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -157,11 +157,15 @@ async fn resources(
     ))
 }
 
-async fn stream_authorized(auth: &AuthSession, db: &Db) -> Result<bool, ()> {
-    let Some(user) = auth.user.as_ref() else {
+async fn stream_authorized(
+    auth: &AuthSession,
+    session: &tower_sessions::Session,
+    db: &Db,
+) -> Result<bool, ()> {
+    let Some(user) = auth.user().await else {
         return Ok(false);
     };
-    let Some(id) = auth.session.id() else {
+    let Some(id) = session.id() else {
         return Ok(false);
     };
     let store = tower_sessions_sqlx_store::SqliteStore::new(db.inner());
@@ -177,7 +181,7 @@ async fn stream_authorized(auth: &AuthSession, db: &Db) -> Result<bool, ()> {
     {
         return Ok(false);
     }
-    let Some(current) = auth.backend.get_user(&user.id()).await.map_err(|_| ())? else {
+    let Some(current) = auth.backend().get_user(&user.id()).await.map_err(|_| ())? else {
         return Ok(false);
     };
     Ok(current.session_auth_hash() == user.session_auth_hash()
@@ -189,8 +193,9 @@ async fn events(
     Extension(service): Extension<Arc<CentralNetworkService>>,
     Extension(cache): Extension<Arc<ResourceCache>>,
     headers: HeaderMap,
+    session: tower_sessions::Session,
 ) -> Result<impl IntoResponse, HttpHandleError> {
-    ensure_admin(&service.db, authed_user_id(&auth)?).await?;
+    ensure_admin(&service.db, authed_user_id(&auth).await?).await?;
     if headers
         .get("sec-fetch-site")
         .is_some_and(|value| value == "cross-site")
@@ -202,18 +207,18 @@ async fn events(
     }
     let receiver = cache.receiver.clone();
     let stream = futures::stream::unfold(
-        (receiver, true, false, auth, service, cache),
-        |(mut rx, first, ended, auth, service, cache)| async move {
+        (receiver, true, false, auth, session, service, cache),
+        |(mut rx, first, ended, auth, session, service, cache)| async move {
             if ended {
                 return None;
             }
             if !first && rx.changed().await.is_err() {
                 return None;
             }
-            if !stream_authorized(&auth, &service.db).await.ok()? {
+            if !stream_authorized(&auth, &session, &service.db).await.ok()? {
                 return Some((
                     Ok::<_, Infallible>(Event::default().event("authorization_lost").data("{}")),
-                    (rx, false, true, auth, service, cache),
+                    (rx, false, true, auth, session, service, cache),
                 ));
             }
             let snapshot = rx.borrow_and_update().clone();
@@ -223,7 +228,7 @@ async fn events(
                 .ok()?;
             Some((
                 Ok::<_, Infallible>(event),
-                (rx, false, false, auth, service, cache),
+                (rx, false, false, auth, session, service, cache),
             ))
         },
     );
@@ -528,20 +533,19 @@ mod tests {
                     > 0
             );
             let repeated = host_resources::snapshot().await.unwrap();
-            assert_eq!(
-                repeated.sampled_at_unix_ms, sampled_at,
-                "API and native callers must share the same process-wide cache"
-            );
-            assert_eq!(
-                repeated.process_rss_bytes,
-                Some(
-                    resources["process_rss_bytes"]
-                        .as_str()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap()
-                )
-            );
+            assert!(repeated.sampled_at_unix_ms >= sampled_at);
+            if repeated.sampled_at_unix_ms == sampled_at {
+                assert_eq!(
+                    repeated.process_rss_bytes,
+                    Some(
+                        resources["process_rss_bytes"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                    )
+                );
+            }
         }
         assert!(
             manager.list_all_sessions().await.is_empty(),

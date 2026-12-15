@@ -119,7 +119,8 @@ export interface ParseConfigResponse {
 }
 
 export interface CentralNetworkTransport {
-    data_compress_algo?: 1 | 2;
+    enable_udp_fec?: boolean; enable_udp_fec_kcp?: boolean; enable_udp_fec_quic?: boolean;
+    data_compress_algo?: 1 | 2 | 3;
     encryption_algorithm?: string;
     disable_encryption?: boolean;
     default_protocol?: string;
@@ -217,6 +218,7 @@ export interface NodeRouteInfo {
 }
 
 export interface NodePeerConn {
+    fec?: { active?: boolean; recovered?: number | string | bigint; tx_repairs?: number | string | bigint; rx_repairs?: number | string | bigint; tx_repair_bytes?: number | string | bigint; duplicates?: number | string | bigint; invalid_packets?: number | string | bigint } | null;
     conn_id: string;
     tunnel?: { tunnel_type?: string, local_addr?: any, remote_addr?: any } | null;
     stats?: { latency_us?: number | string, rx_bytes?: number | string, tx_bytes?: number | string } | null;
@@ -308,6 +310,9 @@ export interface ConsoleInfo {
     registration_enabled?: boolean;
     config_server_protocol: string;
     config_server_port: number;
+    /// Operator-configured address for the enrollment command; absent when the
+    /// dashboard should use the browser origin.
+    config_server_host?: string | null;
     webhook_auth: boolean;
     server_logs_access?: boolean;
 }
