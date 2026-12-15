@@ -896,6 +896,12 @@ fn create_test_instance_config(
     let config = TomlConfigLoader::default();
     config.set_inst_name(inst_name.to_owned());
     config.set_netns(netns.map(ToOwned::to_owned));
+    if let Some(namespace) = netns {
+        config.set_uplink(easytier_core::config::uplink::UplinkConfig {
+            mode: easytier_core::config::uplink::UplinkMode::Manual,
+            interfaces: vec![super::get_guest_veth_name(namespace).to_owned()],
+        });
+    }
     config.set_ipv4(Some(ipv4.parse().unwrap()));
     config.set_ipv6(Some(ipv6.parse().unwrap()));
     config.set_listeners(vec!["udp://0.0.0.0:11010".parse().unwrap()]);
