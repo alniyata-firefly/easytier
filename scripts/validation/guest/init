@@ -1,0 +1,90 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin TMPDIR=/tmp
+ulimit -c 0
+set -e
+trap 'echo FAILURE; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/net
+sh -e /load-modules
+[ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200
+ip link set lo up
+mkdir -p /run/netns
+set -e
+ip netns add b
+ip link add eth0 type veth peer name eth1
+ip link set eth1 netns b
+ip addr add 192.168.55.1/24 dev eth0
+ip link set eth0 up
+B="ip netns exec b"
+$B ip link set lo up
+$B ip addr add 192.168.55.2/24 dev eth1
+$B ip link set eth1 up
+seed=$(sed -n "s/.*trial=\([a-z0-9]*\).*/\1/p" /proc/cmdline)
+echo SEED $seed
+
+profile=$(sed -n "s/.*profile=\([a-z]*\).*/\1/p" /proc/cmdline)
+algo=$(sed -n "s/.*codec=\([A-Za-z]*\).*/\1/p" /proc/cmdline)
+case "$algo" in Zstd|Lzo|None) ;; *) exit 1 ;; esac
+groups="true false"
+left=20261215
+right=417521
+case "$profile" in
+    forward) ;;
+    reverse) groups="false true"; left=63489; right=125739 ;;
+    proxy) groups="false true" ;;
+    loss|long) groups=true ;;
+    *) exit 1 ;;
+esac
+for flag in $groups; do
+    fec=$flag
+    if [ "$profile" = proxy ]; then
+        fec=true
+        echo "extra=$flag"
+    fi
+    echo CASE "$algo" "$fec"
+for i in 1 2; do
+cat >/tmp/$i.toml <<END
+ipv4="10.77.0.$i/24"
+ipv6="fd77::$i/64"
+listeners=["udp://0.0.0.0:11010"]
+rpc_portal="127.0.0.1:15888"
+stun_servers=[]
+[uplink]
+mode="manual"
+interfaces=["eth$((i-1))"]
+[flags]
+data_compress_algo="$algo"
+enable_udp_fec=$fec
+disable_p2p=true
+disable_upnp=true
+END
+done
+if [ "$profile" = proxy ]; then
+    case "$seed" in kcp|quic) ;; *) exit 1 ;; esac
+    echo "enable_${seed}_proxy=true" >>/tmp/1.toml
+    for i in 1 2; do echo "enable_udp_fec_${seed}=$flag" >>/tmp/$i.toml; done
+fi
+echo '[[peer]]'  >>/tmp/2.toml
+echo 'uri="udp://192.168.55.1:11010"' >>/tmp/2.toml
+/bin/easytier-core -c /tmp/1.toml >/tmp/a 2>&1 &
+a=$!
+$B /bin/easytier-core -c /tmp/2.toml >/tmp/b 2>&1 &
+b=$!
+sleep 4
+ping -c1 -W2 10.77.0.2 || { cat /tmp/a; cat /tmp/b; poweroff -f; }
+ping -6 -c1 -W2 fd77::2
+
+case "$profile" in
+    loss|long) . /loss.sh ;;
+    *) . /business.sh ;;
+esac
+kill "$a" "$b"
+wait "$a" || true
+wait "$b" || true
+sleep 2
+done
+trap - EXIT
+echo FINISHED
+poweroff -f

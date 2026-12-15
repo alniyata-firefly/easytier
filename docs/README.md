@@ -4,6 +4,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [定制版回归测试方案](validation/regression.md) | 源码分组、隔离网络复测、性能基线与发布验收 |
 | [安装与接入](installation.md) | 本仓库包格式、Web 启动、管理令牌与客户端接入 |
 | [GitHub Actions](github-actions.md) | 当前平台、签名、产物与验证边界 |
 | [中央组网](central-network-connectivity.md) | 双栈、网关、网络传输配置及确认下发 |
