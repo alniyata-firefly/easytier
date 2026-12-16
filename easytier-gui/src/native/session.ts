@@ -3,7 +3,7 @@ import * as Utils from '../../../easytier-web/frontend-lib/src/modules/utils'
 import { normalizeVpnFailureCode, type Mode, type ServiceMode, type ServiceOptions, type SessionSnapshot, type VpnFailureCode } from './types'
 import * as backend from './backend'
 import { listenGlobalEvents } from './events'
-import { loadEnabledNetworks, loadMode, loadStoredConfigs, saveMode, loadLastNetworkInstanceId, saveLastNetworkInstanceId, saveLocalClientPaused } from './storage'
+import { bootstrapAndroidManagement, loadEnabledNetworks, loadMode, loadStoredConfigs, saveMode, loadLastNetworkInstanceId, saveLastNetworkInstanceId, saveLocalClientPaused } from './storage'
 import { applyServiceConfiguration, ServiceConfigurationError } from './service_configuration'
 import { cancelPendingMobileVpnStart, consumePendingMobileVpnTileAction, disposeMobileVpnService, getMobileVpnError, getMobileVpnFailureCode, initMobileVpnService, initMobileManagementService, observeMobileVpnService, setMobileVpnTileActionHandler, syncMobileVpnService, suspendMobileVpnService, resumeMobileVpnService, isMobileVpnConnected, waitForMobileVpnInstance } from './mobile_vpn'
 import { executeVpnTileAction } from './mobile_vpn_tile'
@@ -84,12 +84,15 @@ export class NativeSession {
     this.initializing = this.serial(async () => {
       try {
         if (this.snapshot.platform === 'android') {
+          const bootstrappedMode = await bootstrapAndroidManagement()
+          if (this.disposed) return
+          this.patch({ mode: cloneMode(bootstrappedMode) })
           try { this.retainCleanup(await initMobileVpnService()) }
           catch (error) { this.captureVpnFailure(error, 'vpn_listener_failed'); throw error }
         }
         if (this.disposed) return
         this.retainCleanup(await listenGlobalEvents({
-          android: this.snapshot.platform === 'android', persist: () => this.persistLocal,
+          android: this.snapshot.platform === 'android', persist: () => this.persistLocal && this.snapshot.platform !== 'android',
           changed: () => this.patch({}), error: code => this.patch({ errorCode: code }),
         }))
         this.patch({ version: await backend.getEasytierVersion() })

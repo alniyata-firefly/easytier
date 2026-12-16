@@ -33,12 +33,14 @@ impl RpcServerHook for ManagementRpcServerHook {
             .ok_or_else(|| anyhow::anyhow!("remote_addr is None"))?;
         let url = url::Url::parse(&remote_url.url)
             .map_err(|error| anyhow::anyhow!("failed to parse remote URL: {error}"))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("remote URL has no host"))?;
-        let ip_addr: IpAddr = host
-            .parse()
-            .map_err(|error| anyhow::anyhow!("failed to parse client IP {host}: {error}"))?;
+        let ip_addr: IpAddr = match url.host() {
+            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+            Some(url::Host::Domain(host)) => host
+                .parse()
+                .map_err(|error| anyhow::anyhow!("failed to parse client IP {host}: {error}"))?,
+            None => return Err(anyhow::anyhow!("remote URL has no host")),
+        };
 
         if self.whitelist.iter().any(|cidr| cidr.contains(&ip_addr)) {
             return Ok(Some(tunnel_info));

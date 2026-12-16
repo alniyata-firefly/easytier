@@ -1193,11 +1193,21 @@ where
             };
             let config = match self.management.instances.config(instance_id) {
                 Some(config) => config,
-                None => {
-                    self.management
-                        .saved_network_instance_config(instance_id)
-                        .await?
-                }
+                None => match self
+                    .management
+                    .saved_network_instance_config(instance_id)
+                    .await
+                {
+                    Ok(config) => config,
+                    Err(error) => {
+                        tracing::warn!(
+                            %instance_id,
+                            ?error,
+                            "skipping unreadable stopped instance in list_network_instance_meta"
+                        );
+                        continue;
+                    }
+                },
             };
             metas.push(NetworkMeta {
                 inst_id: Some(instance_id.into()),

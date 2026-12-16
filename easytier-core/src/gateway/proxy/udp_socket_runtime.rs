@@ -186,15 +186,18 @@ where
         entry_id: UdpNatEntryId,
         response_sink: Weak<dyn UdpProxyResponseSink>,
         receive_timeout: Duration,
+        entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+        slot: Weak<UdpSocketEntrySlot<S>>,
     ) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
 
         let socket = self.socket.clone();
+        let entry_weak = Arc::downgrade(self);
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
             loop {
-                let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
                 let (length, source) =
                     match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
                         Ok(Ok(received)) => received,
@@ -218,6 +221,13 @@ where
                         Bytes::copy_from_slice(&buffer[..length]),
                     )
                     .await;
+            }
+            if let Some(entry) = entry_weak.upgrade() {
+                entry.closed.store(true, Ordering::Release);
+            }
+            if let Some(slot) = slot.upgrade() {
+                slot.closed.store(true, Ordering::Release);
+                remove_entry_slot(&entries, entry_id, &slot);
             }
         }));
 
@@ -325,7 +335,13 @@ where
                     "UDP proxy socket entry was closed while being created"
                 )));
             }
-            candidate.start_receive_task(entry_id, response_sink, self.receive_timeout);
+            candidate.start_receive_task(
+                entry_id,
+                response_sink,
+                self.receive_timeout,
+                self.entries.clone(),
+                Arc::downgrade(&slot),
+            );
             state.entry = Some(candidate.clone());
         }
         slot.changed.notify_waiters();

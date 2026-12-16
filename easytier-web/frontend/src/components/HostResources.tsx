@@ -32,7 +32,7 @@ export function HostResources({ resources, supported, loading = false, error, pr
     const rss = unknown('process_rss') ? undefined : resources?.process_rss_bytes;
     const labels: Record<string, string> = { cpu: t('resources.cpu'), memory: t('resources.memory'), process_rss: memoryLabel, disks: t('resources.disks') };
     return <div className="host-resources" data-testid="host-resources" data-stale={stale || disksStale || undefined} aria-busy={loading}>
-        {!retainLastSample && error && (!resources || stale) && <Alert tone="warning">{t('resources.readFailed', { error })}</Alert>}
+        {error && (!resources || (!retainLastSample && stale)) && <Alert tone="warning">{t('resources.readFailed', { error })}</Alert>}
         {!loading && !resources && !error && <Alert tone="info">{t(supported === false ? 'resources.unsupported' : supported === true ? 'resources.unavailable' : 'resources.unreported')}</Alert>}
         <dl className="resource-values">
             <div className="resource-value" data-testid="host-cpu"><dt>{t('resources.cpuUsage')}</dt><dd>{metricFormat.percent(cpu)}</dd><progress aria-label={t('resources.cpuUsage')} max={100} value={cpu ?? 0} aria-valuetext={cpu === undefined ? t('unknown') : metricFormat.percent(cpu)} /></div>
@@ -85,12 +85,18 @@ export function ServerResources({ api }: { api: ApiClient }) {
             stream = api.subscribe_server_resources(accept, networkError, hide);
         };
         void refresh().then(connect);
+        const onVisibility = () => {
+            if (!active || forbidden) return;
+            if (document.hidden) { stream?.close(); stream = undefined; }
+            else void refresh().then(connect);
+        };
+        document.addEventListener('visibilitychange', onVisibility);
         const watchdog = setInterval(() => {
-            if (active && !forbidden && stream && performance.now() - lastEventAt >= 20000) {
+            if (active && !forbidden && !document.hidden && stream && performance.now() - lastEventAt >= 20000) {
                 networkError(); connect();
             }
         }, 5000);
-        return () => { active = false; clearInterval(watchdog); stream?.close(); refreshRef.current = () => {}; };
+        return () => { active = false; document.removeEventListener('visibilitychange', onVisibility); clearInterval(watchdog); stream?.close(); refreshRef.current = () => {}; };
     }, [api]);
     if (hidden) return null;
     return <Panel title={t('resources.serverTitle')} className="server-resources" action={<Button tone="ghost" icon="refresh" busy={loading} onClick={() => refreshRef.current()}>{t('common:refresh')}</Button>}>

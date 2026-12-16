@@ -80,7 +80,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
     </label>;
     const textField = (key: string, numeric = false) => <Field label={field(key)} error={errorAt(key)}>
         <TextDraft label={field(key)} value={textValue(value[key])} numeric={numeric} busy={busy}
-            onChange={text => onPatch({ [key]: numeric ? integerDraft(text) : !text && ['tld_dns_zone', 'netns'].includes(key) ? undefined : text })} />
+            onChange={text => onPatch({ [key]: numeric ? integerDraft(text) : !text && ['tld_dns_zone', 'netns', 'dhcp_ipv4_cidr', 'dhcp_ipv6_cidr', 'instance_name'].includes(key) ? undefined : text })} />
     </Field>;
     const listField = (key: string) => <Field label={field(key)} error={errorAt(key)}>
         <TextDraft label={field(key)} value={listValue(value[key])} multiline busy={busy} onChange={text => onPatch({ [key]: nodeList(text) })} />

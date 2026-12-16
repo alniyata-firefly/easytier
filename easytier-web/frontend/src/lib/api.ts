@@ -450,7 +450,7 @@ export class ApiClient {
 
     public async logout() {
         this.clear_snapshots();
-        await this.client.get('/auth/logout');
+        await this.client.post('/auth/logout');
         if (this.authFailedCb) {
             this.authFailedCb();
         }

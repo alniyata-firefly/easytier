@@ -223,7 +223,11 @@ impl From<IpAddr> for std::net::IpAddr {
 
 impl Display for IpAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", std::net::IpAddr::from(*self))
+        match self.ip {
+            Some(ip_addr::Ip::Ipv4(v4)) => write!(f, "{}", std::net::Ipv4Addr::from(v4)),
+            Some(ip_addr::Ip::Ipv6(v6)) => write!(f, "{}", std::net::Ipv6Addr::from(v6)),
+            None => write!(f, "<invalid-ip>"),
+        }
     }
 }
 
@@ -257,7 +261,14 @@ impl From<Ipv4Inet> for cidr::Ipv4Cidr {
 
 impl fmt::Display for Ipv4Inet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", cidr::Ipv4Inet::from(*self))
+        let addr = std::net::Ipv4Addr::from(self.address.unwrap_or_default());
+        match u8::try_from(self.network_length)
+            .ok()
+            .and_then(|len| cidr::Ipv4Inet::new(addr, len).ok())
+        {
+            Some(inet) => write!(f, "{inet}"),
+            None => write!(f, "{addr}/{}", self.network_length),
+        }
     }
 }
 
@@ -292,7 +303,14 @@ impl From<Ipv6Inet> for cidr::Ipv6Inet {
 
 impl fmt::Display for Ipv6Inet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", cidr::Ipv6Inet::from(*self))
+        let addr = std::net::Ipv6Addr::from(self.address.unwrap_or_default());
+        match u8::try_from(self.network_length)
+            .ok()
+            .and_then(|len| cidr::Ipv6Inet::new(addr, len).ok())
+        {
+            Some(inet) => write!(f, "{inet}"),
+            None => write!(f, "{addr}/{}", self.network_length),
+        }
     }
 }
 

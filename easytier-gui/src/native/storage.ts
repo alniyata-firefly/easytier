@@ -1,7 +1,51 @@
 import { type as osType } from '@tauri-apps/plugin-os'
 import * as Network from '../../../easytier-web/frontend-lib/src/types/network'
 import type { ConfigSource, Mode } from './types'
+import * as backend from './backend'
 import { buildConfigServerUrl, splitConfigServerUrl } from './config_server_credentials'
+
+interface AndroidPrefsCache { profile: Mode; selected_network: string | null }
+let androidPrefs: AndroidPrefsCache | undefined
+let androidPrefsWrite: Promise<void> = Promise.resolve()
+
+export async function bootstrapAndroidManagement(): Promise<Mode> {
+  let snapshot = await backend.bootstrapAndroidManagementStorage(null)
+  if (!snapshot) {
+    const raw = localStorage.getItem('networkList')
+    const entries: unknown = JSON.parse(raw || '[]')
+    if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry !== 'object' || ('config' in entry && !entry.config))) {
+      throw new Error('Invalid legacy network storage; migration was not performed')
+    }
+    const configs = parseStoredConfigs(raw)
+    const legacyProfile = loadMode('android')
+    snapshot = await backend.bootstrapAndroidManagementStorage({
+      schema_version: 1,
+      configs: configs.map(({ config, source }) => ({
+        config: Network.toBackendNetworkConfig(config),
+        source,
+      })),
+      desired_enabled: [],
+      profile: legacyProfile as unknown as Record<string, unknown>,
+      selected_network: localStorage.getItem('last_network_instance_id'),
+    })
+  }
+  if (!snapshot) throw new Error('Android management storage was not initialized')
+  const mode = normalizeLoadedMode(snapshot.profile, 'android')
+  androidPrefs = { profile: mode, selected_network: snapshot.selected_network ?? null }
+  localStorage.removeItem('networkList')
+  localStorage.removeItem('app_mode')
+  localStorage.removeItem('last_network_instance_id')
+  return mode
+}
+
+function persistAndroidPrefs(change: Partial<AndroidPrefsCache>): void {
+  if (!androidPrefs) return
+  const next = { ...androidPrefs, ...change }
+  androidPrefs = next
+  androidPrefsWrite = androidPrefsWrite.catch(() => undefined).then(() =>
+    backend.saveAndroidManagementPreferences(next.profile as unknown as Record<string, unknown>, next.selected_network),
+  )
+}
 
 export interface StoredGuiConfig { config: Network.NetworkConfig; source: ConfigSource }
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -70,18 +114,23 @@ export function saveEnabledNetworks(ids: unknown): void {
   if (!Array.isArray(ids)) return
   localStorage.setItem('enabled_networks', JSON.stringify([...new Set(ids.filter(id => typeof id === 'string' && uuidPattern.test(id)))]))
 }
-export function loadLastNetworkInstanceId(): string | null { return localStorage.getItem('last_network_instance_id') }
-export function saveLastNetworkInstanceId(id: string): void { localStorage.setItem('last_network_instance_id', id) }
-export function saveMode(mode: Mode): void { localStorage.setItem('app_mode', JSON.stringify(mode)) }
+export function loadLastNetworkInstanceId(): string | null {
+  return androidPrefs ? androidPrefs.selected_network : localStorage.getItem('last_network_instance_id')
+}
+export function saveLastNetworkInstanceId(id: string): void {
+  if (androidPrefs) { persistAndroidPrefs({ selected_network: id }); return }
+  localStorage.setItem('last_network_instance_id', id)
+}
+export function saveMode(mode: Mode): void {
+  if (androidPrefs) { persistAndroidPrefs({ profile: { ...mode, mode: 'normal' } }); return }
+  localStorage.setItem('app_mode', JSON.stringify(mode))
+}
 export function loadLocalClientPaused(): boolean { return localStorage.getItem('local_client_paused') === 'true' }
 export function saveLocalClientPaused(paused: boolean): void { localStorage.setItem('local_client_paused', String(paused)) }
 
-export function loadMode(platform = osType()): Mode {
-  let mode: Mode
-  try {
-    const value = JSON.parse(localStorage.getItem('app_mode') || '{}')
-    mode = value && ['normal', 'service', 'remote'].includes(value.mode) ? value : { mode: 'normal' }
-  } catch { mode = { mode: 'normal' } }
+function normalizeLoadedMode(value: unknown, platform: string): Mode {
+  let mode: Mode = value && typeof value === 'object' && 'mode' in value && ['normal', 'service', 'remote'].includes(String((value as { mode?: unknown }).mode))
+    ? { ...(value as Mode) } : { mode: 'normal' }
   if (mode.config_server_url && typeof mode.config_server_url !== 'string') {
     mode.config_server_url = undefined
     mode.config_server_needs_credentials = true
@@ -97,4 +146,11 @@ export function loadMode(platform = osType()): Mode {
     }
   }
   return platform === 'android' ? { ...mode, mode: 'normal' } : mode
+}
+
+export function loadMode(platform = osType()): Mode {
+  if (platform === 'android' && androidPrefs) return { ...androidPrefs.profile }
+  let parsed: unknown = {}
+  try { parsed = JSON.parse(localStorage.getItem('app_mode') || '{}') } catch { parsed = {} }
+  return normalizeLoadedMode(parsed, platform)
 }

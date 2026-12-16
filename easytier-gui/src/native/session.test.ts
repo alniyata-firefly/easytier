@@ -33,6 +33,7 @@ vi.mock('./backend', () => ({
   isLocalClientEnabled: async () => fixture.nativeEnabled,
 }))
 vi.mock('./storage', () => ({
+  bootstrapAndroidManagement: async () => fixture.mode,
   loadMode: () => fixture.mode, saveMode: fixture.saveMode, loadStoredConfigs: () => fixture.configs,
   loadEnabledNetworks: () => fixture.enabled, loadLastNetworkInstanceId: () => undefined, saveLastNetworkInstanceId: vi.fn(),
   loadLocalClientPaused: () => fixture.paused, saveLocalClientPaused: (paused: boolean) => { fixture.paused = paused },

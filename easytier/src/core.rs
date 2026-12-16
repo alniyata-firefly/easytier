@@ -944,26 +944,28 @@ impl NetworkOptions {
                 local_public_key: None,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
-        {
-            // CLI key options replace the file's [secure_mode] keypair as a unit;
-            // without them the keys already loaded from the config file win.
-            let cli_private_key = self.local_private_key.clone().filter(|k| !k.is_empty());
-            let cli_public_key = self.local_public_key.clone().filter(|k| !k.is_empty());
-            let (local_private_key, local_public_key) =
-                if cli_private_key.is_some() || cli_public_key.is_some() {
-                    (cli_private_key, cli_public_key)
-                } else {
-                    cfg.get_secure_mode()
-                        .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
+        } else if let Some(secure_mode) = self.secure_mode {
+            if secure_mode {
+                // CLI key options replace the file's [secure_mode] keypair as a unit;
+                // without them the keys already loaded from the config file win.
+                let cli_private_key = self.local_private_key.clone().filter(|k| !k.is_empty());
+                let cli_public_key = self.local_public_key.clone().filter(|k| !k.is_empty());
+                let (local_private_key, local_public_key) =
+                    if cli_private_key.is_some() || cli_public_key.is_some() {
+                        (cli_private_key, cli_public_key)
+                    } else {
+                        cfg.get_secure_mode()
+                            .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
+                    };
+                let c = SecureModeConfig {
+                    enabled: true,
+                    local_private_key,
+                    local_public_key,
                 };
-            let c = SecureModeConfig {
-                enabled: secure_mode,
-                local_private_key,
-                local_public_key,
-            };
-            cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
+                cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
+            } else {
+                cfg.set_secure_mode(None);
+            }
         }
 
         let mut flags = self.flags.clone();
@@ -1375,7 +1377,7 @@ async fn run_main_with_shutdown(
                     config_server_url,
                     crate::common::MachineIdOptions {
                         explicit_machine_id: cli.machine_id.clone(),
-                        state_dir: None,
+                        state_dir: cli.state_dir.clone(),
                     },
                     cli.network_options.hostname.clone(),
                     cli.network_options.secure_mode.unwrap_or(false),

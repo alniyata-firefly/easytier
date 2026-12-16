@@ -84,7 +84,15 @@ export function createCloudflareApplication<Env>(
     }
 
     private runtime(): Promise<RuntimeAdapter> {
-      this.runtimePromise ??= this.initializeRuntime();
+      if (!this.runtimePromise) {
+        const pending = this.initializeRuntime().catch((error) => {
+          if (this.runtimePromise === pending) {
+            this.runtimePromise = undefined;
+          }
+          throw error;
+        });
+        this.runtimePromise = pending;
+      }
       return this.runtimePromise;
     }
 

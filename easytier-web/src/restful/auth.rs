@@ -27,7 +27,7 @@ pub fn router() -> Router<AppStateInner> {
     Router::new()
         .merge(r)
         .route("/api/v1/auth/login", post(self::post::login))
-        .route("/api/v1/auth/logout", get(self::get::logout))
+        .route("/api/v1/auth/logout", post(self::get::logout))
         .route("/api/v1/auth/captcha", get(self::get::get_captcha))
         .route("/api/v1/auth/register", post(self::post::register))
 }

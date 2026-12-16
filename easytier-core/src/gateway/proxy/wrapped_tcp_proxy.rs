@@ -22,6 +22,18 @@ use crate::{
 #[async_trait::async_trait]
 pub trait WrappedTcpPeerGroupResolver: Send + Sync {
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>>;
+
+    fn get_peer_groups(&self, _peer_id: u32) -> Option<Arc<Vec<String>>> {
+        None
+    }
+
+    /// Returns `Some(true)` if `src_ip` is owned by `peer_id` (virtual IP or
+    /// advertised proxy CIDR), `Some(false)` if owned by another peer or
+    /// rejected, and `None` when peer route metadata is unavailable and
+    /// `src_ip` is not owned by another peer.
+    async fn verify_peer_src_ip(&self, _peer_id: u32, _src_ip: &IpAddr) -> Option<bool> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -32,10 +44,49 @@ where
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
         Route::get_peer_groups_by_ip(self, ip).await
     }
+
+    fn get_peer_groups(&self, peer_id: u32) -> Option<Arc<Vec<String>>> {
+        Some(Route::get_peer_groups(self, peer_id))
+    }
+
+    async fn verify_peer_src_ip(&self, peer_id: u32, src_ip: &IpAddr) -> Option<bool> {
+        let ip_owner = Route::get_peer_id_by_ip(self, src_ip).await;
+        if ip_owner == Some(peer_id) {
+            return Some(true);
+        }
+        if let Some(info) = Route::get_peer_info(self, peer_id).await {
+            let matches_virtual_ip = match src_ip {
+                IpAddr::V4(v4) => info
+                    .ipv4_addr
+                    .is_some_and(|addr| std::net::Ipv4Addr::from(addr) == *v4),
+                IpAddr::V6(v6) => info
+                    .ipv6_addr
+                    .and_then(|inet| inet.address)
+                    .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6)
+                    || info
+                        .ipv6_public_addr_lease
+                        .and_then(|inet| inet.address)
+                        .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6),
+            };
+            if matches_virtual_ip {
+                return Some(true);
+            }
+            let matches_proxy_cidr = info.proxy_cidrs.iter().any(|raw| {
+                raw.parse::<cidr::IpCidr>()
+                    .is_ok_and(|cidr| cidr.contains(src_ip))
+            });
+            return Some(matches_proxy_cidr);
+        }
+        if ip_owner.is_some() {
+            return Some(false);
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct WrappedTcpDestinationRequest {
+    pub from_peer_id: Option<u32>,
     pub src: SocketAddr,
     pub dst: SocketAddr,
     pub initial_packet_size: usize,
@@ -66,10 +117,31 @@ where
 
     let src_ip = request.src.ip();
     let dst_ip = mapped_dst.ip();
-    let (src_groups, dst_groups) = tokio::join!(
-        group_resolver.get_peer_groups_by_ip(&src_ip),
-        group_resolver.get_peer_groups_by_ip(&dst_ip),
-    );
+    let (src_groups, dst_groups) = if let Some(from_peer_id) = request.from_peer_id {
+        match group_resolver.verify_peer_src_ip(from_peer_id, &src_ip).await {
+            Some(false) => {
+                anyhow::bail!(
+                    "wrapped TCP proxy rejected spoofed src ip {src_ip} from peer {from_peer_id}"
+                );
+            }
+            None if acl_filter.is_enabled() => {
+                anyhow::bail!(
+                    "wrapped TCP proxy could not verify src ip {src_ip} for peer {from_peer_id} while ACL is enabled"
+                );
+            }
+            _ => {}
+        }
+        let src_groups = group_resolver
+            .get_peer_groups(from_peer_id)
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let dst_groups = group_resolver.get_peer_groups_by_ip(&dst_ip).await;
+        (src_groups, dst_groups)
+    } else {
+        tokio::join!(
+            group_resolver.get_peer_groups_by_ip(&src_ip),
+            group_resolver.get_peer_groups_by_ip(&dst_ip),
+        )
+    };
 
     if runtime.should_deny_tcp_proxy(mapped_dst) {
         anyhow::bail!(
@@ -265,6 +337,7 @@ mod tests {
     ) -> anyhow::Result<WrappedTcpDestinationPlan> {
         plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
+                from_peer_id: None,
                 src: "10.20.0.2:40000".parse().unwrap(),
                 dst: dst.parse().unwrap(),
                 initial_packet_size: b"header".len(),

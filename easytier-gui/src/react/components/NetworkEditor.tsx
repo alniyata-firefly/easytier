@@ -3,6 +3,7 @@ import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NetworkTypes } from '../lib/shared';
 import { applyNodePatch, nodeList, prepareNodeParametersForBackend, validateNodeParameters, type NodeConfigRecord } from '../lib/node-config';
+import { isRemotePersistenceUnsupported } from '../../native/backend';
 import type { GUIRemoteClient } from '../../native/bridge';
 import { NodeParameters } from './NodeParameters';
 import { normalizeUplinkForTarget } from '../lib/uplink-capabilities';
@@ -28,8 +29,19 @@ export function NetworkEditor({ initial, onClose, onSaved, client, allowRemoteSa
     try {
       const next = prepareNodeParametersForBackend(normalizeUplinkForTarget(config as unknown as NodeConfigRecord, supportsUplinkSelection)) as unknown as NetworkTypes.NetworkConfig;
       await client.validate_config(next);
-      if (allowRemoteSave) await client.save_config(next);
-      if (start) await client.run_network(next, allowRemoteSave);
+      let persisted = allowRemoteSave;
+      if (allowRemoteSave) {
+        try {
+          await client.save_config(next);
+        } catch (err) {
+          if (start && isRemotePersistenceUnsupported(err)) {
+            persisted = false;
+          } else {
+            throw err;
+          }
+        }
+      }
+      if (start) await client.run_network(next, persisted);
       onSaved();
     } catch { setError(t('configError')); } finally { setBusy(false); }
   };

@@ -2,8 +2,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
+use dashmap::DashMap;
 use kcp_sys::{
-    endpoint::{KcpEndpoint, KcpPacketReceiver},
+    endpoint::{ConnId, KcpEndpoint, KcpPacketReceiver},
     ffi_safe::KcpConfig,
     packet_def::KcpPacket,
     stream::KcpStream,
@@ -134,6 +135,7 @@ impl KcpProxySrc {
 
 pub struct KcpProxyDst {
     kcp_endpoint: Arc<KcpEndpoint>,
+    conn_peers: Arc<DashMap<ConnId, u32>>,
     destination_ingress: WrappedTransportDestinationIngress,
     tasks: JoinSet<()>,
     accept_cancel: CancellationToken,
@@ -157,6 +159,7 @@ impl KcpProxyDst {
         ));
         Self {
             kcp_endpoint: Arc::new(kcp_endpoint),
+            conn_peers: Arc::new(DashMap::new()),
             destination_ingress,
             tasks,
             accept_cancel: CancellationToken::new(),
@@ -166,6 +169,7 @@ impl KcpProxyDst {
 
     #[tracing::instrument(ret, skip(destination_ingress))]
     async fn handle_one_in_stream(
+        from_peer_id: Option<u32>,
         kcp_stream: KcpStream,
         destination_ingress: WrappedTransportDestinationIngress,
     ) -> anyhow::Result<()> {
@@ -183,6 +187,7 @@ impl KcpProxyDst {
 
         destination_ingress
             .submit(WrappedTransportAcceptedStream {
+                from_peer_id,
                 src: src_socket,
                 dst: dst_socket,
                 initial_acl_packet_size: conn_data.len(),
@@ -193,6 +198,7 @@ impl KcpProxyDst {
 
     async fn run_accept_task(&mut self) {
         let kcp_endpoint = self.kcp_endpoint.clone();
+        let conn_peers = self.conn_peers.clone();
         let destination_ingress = self.destination_ingress.clone();
         let cancel = self.accept_cancel.clone();
         self.accept_task = Some(tokio::spawn(async move {
@@ -209,6 +215,7 @@ impl KcpProxyDst {
                             streams.shutdown().await;
                             break;
                         };
+                        let from_peer_id = conn_peers.remove(&conn).map(|(_, peer_id)| peer_id);
                         let Some(stream) = KcpStream::new(&kcp_endpoint, conn) else {
                             tracing::warn!("failed to create accepted kcp stream");
                             continue;
@@ -216,7 +223,7 @@ impl KcpProxyDst {
 
                         let destination_ingress = destination_ingress.clone();
                         streams.spawn(async move {
-                            let _ = Self::handle_one_in_stream(stream, destination_ingress).await;
+                            let _ = Self::handle_one_in_stream(from_peer_id, stream, destination_ingress).await;
                         });
                     }
                     _ = streams.join_next(), if !streams.is_empty() => {}
@@ -311,26 +318,45 @@ impl WrappedTransportEngine for KcpProxyService {
     async fn inject_peer_datagram(
         &self,
         role: WrappedTransportRole,
-        _from_peer_id: u32,
+        from_peer_id: u32,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        let endpoint = {
+        let (endpoint, dst_conn_peers) = {
             let state = self.state.lock().await;
             match (state.as_ref(), role) {
-                (Some(state), WrappedTransportRole::Source) => {
-                    state.src.as_ref().map(KcpProxySrc::get_kcp_endpoint)
+                (Some(state), WrappedTransportRole::Source) => (
+                    state.src.as_ref().map(KcpProxySrc::get_kcp_endpoint),
+                    None,
+                ),
+                (Some(state), WrappedTransportRole::Destination) => (
+                    state.dst.as_ref().map(|dst| dst.kcp_endpoint.clone()),
+                    state.dst.as_ref().map(|dst| dst.conn_peers.clone()),
+                ),
+                (None, _) => (None, None),
+            }
+        };
+        let endpoint = endpoint.ok_or_else(|| anyhow!("KCP {role:?} endpoint is not active"))?;
+
+        let packet = KcpPacket::from(bytes::BytesMut::from(payload));
+        if matches!(role, WrappedTransportRole::Destination) {
+            if packet.header().src_session_id() != from_peer_id {
+                anyhow::bail!(
+                    "KCP packet src_session_id {} does not match authenticated peer {}",
+                    packet.header().src_session_id(),
+                    from_peer_id
+                );
+            }
+            if let Some(conn_peers) = dst_conn_peers {
+                if conn_peers.len() >= 4096 {
+                    conn_peers.clear();
                 }
-                (Some(state), WrappedTransportRole::Destination) => {
-                    state.dst.as_ref().map(|dst| dst.kcp_endpoint.clone())
-                }
-                (None, _) => None,
+                conn_peers.insert(ConnId::from(&packet), from_peer_id);
             }
         }
-        .ok_or_else(|| anyhow!("KCP {role:?} endpoint is not active"))?;
 
         endpoint
             .input_sender_ref()
-            .send(KcpPacket::from(bytes::BytesMut::from(payload)))
+            .send(packet)
             .await
             .map_err(|error| anyhow!("failed to inject KCP datagram: {error}"))
     }

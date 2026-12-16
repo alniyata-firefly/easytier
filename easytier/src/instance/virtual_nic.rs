@@ -91,17 +91,24 @@ impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
+        const TUN_READ_SIZE: usize = 2500;
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
-        reserve_buf(self_mut.cur_buf, 2500, 4 * 1024);
+        let prefix = if self_mut.cur_buf.is_empty() {
+            *self_mut.payload_offset
+        } else {
+            0
+        };
+        reserve_buf(
+            self_mut.cur_buf,
+            prefix + TUN_READ_SIZE + TAIL_RESERVED_SIZE,
+            4 * 1024,
+        );
         if self_mut.cur_buf.is_empty() {
-            unsafe {
-                self_mut.cur_buf.set_len(*self_mut.payload_offset);
-            }
+            self_mut.cur_buf.resize(*self_mut.payload_offset, 0);
         }
-        let buf = self_mut.cur_buf.chunk_mut().as_mut_ptr();
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf, 2500) };
-        let mut buf = ReadBuf::new(buf);
+        let spare = &mut self_mut.cur_buf.spare_capacity_mut()[..TUN_READ_SIZE];
+        let mut buf = ReadBuf::uninit(spare);
 
         let ret = ready!(g.as_pin_mut().poll_read(cx, &mut buf));
         let len = buf.filled().len();

@@ -63,3 +63,15 @@ export async function getNetworkInterfaces(instanceId?: string) { return normali
 
 export interface MobileTunConfig { instance_ids: string[]; addresses: string[]; routes: string[]; dns?: string; rejected: { instance_id: string; error: string }[] }
 export const getMobileTunConfig = (instanceIds: string[]) => invoke<MobileTunConfig>('get_mobile_tun_config', { instanceIds })
+
+export interface AndroidManagementSnapshot {
+  schema_version: number
+  configs: unknown[]
+  desired_enabled: string[]
+  profile: Record<string, unknown>
+  selected_network: string | null
+}
+export const bootstrapAndroidManagementStorage = (legacy: AndroidManagementSnapshot | null) =>
+  invoke<AndroidManagementSnapshot | null>('bootstrap_android_management', { legacy })
+export const saveAndroidManagementPreferences = (profile: Record<string, unknown>, selectedNetwork: string | null) =>
+  invoke<void>('save_android_management_preferences', { profile, selectedNetwork })

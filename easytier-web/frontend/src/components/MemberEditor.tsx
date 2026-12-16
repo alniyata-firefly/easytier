@@ -20,6 +20,7 @@ export function MemberEditor({ api, network, member, onClose, onSaved, supportsU
     const { t } = useTranslation(['networks', 'node-config']);
     const [tab, setTab] = useState('basic');
     const [hostname, setHostname] = useState(''), [address, setAddress] = useState(''), [cidrs, setCidrs] = useState('');
+    const [basicDirty, setBasicDirty] = useState(false), [advancedDirty, setAdvancedDirty] = useState(false);
     const [config, setConfig] = useState<MemberConfig>();
     const [parametersValid, setParametersValid] = useState(true);
     const [raw, setRaw] = useState('');
@@ -36,6 +37,7 @@ export function MemberEditor({ api, network, member, onClose, onSaved, supportsU
     useEffect(() => {
         let active = true;
         setTab('basic'); setError(null); setConfig(undefined); setResetConfirm(false); setParametersValid(true);
+        setBasicDirty(false); setAdvancedDirty(false);
         if (!member) { setRaw(''); return; }
         setHostname(member.hostname_override ?? ''); setAddress(member.virtual_ipv4 ?? ''); setCidrs((member.proxy_cidrs ?? []).join('\n'));
         setLoading(true);
@@ -60,9 +62,14 @@ export function MemberEditor({ api, network, member, onClose, onSaved, supportsU
     const changeConfig = (patch: Record<string, unknown>) => {
         const next = normalizeUplinkForTarget(applyNodePatch(config ?? {}, patch), supportsUplinkSelection);
         setConfig(next); setRaw(JSON.stringify(next, null, 2));
+        setAdvancedDirty(true);
         if (Array.isArray(patch.proxy_cidrs)) setCidrs(patch.proxy_cidrs.join('\n'));
     };
     const changeTab = (next: string) => {
+        if (tab === 'basic' && next !== 'basic' && basicDirty && config) {
+            const synced = { ...config, proxy_cidrs: splitList(cidrs) };
+            setConfig(synced); setRaw(JSON.stringify(synced, null, 2));
+        }
         if (tab === 'json' && next !== 'json') {
             try { const parsed = JSON.parse(raw); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new NetworkValidationError('member.errors.jsonObject'); const normalized = normalizeUplinkForTarget(parsed, supportsUplinkSelection); setConfig(normalized); setRaw(JSON.stringify(normalized, null, 2)); if (Array.isArray(normalized.proxy_cidrs)) setCidrs(normalized.proxy_cidrs.join('\n')); setError(null); }
             catch (failure) { setError(failure); return; }
@@ -73,25 +80,30 @@ export function MemberEditor({ api, network, member, onClose, onSaved, supportsU
         event.preventDefault(); if (!member || busy) return; setError(null);
         try {
             setBusy(true);
-            if (tab === 'basic') {
-                const proxyCidrs = splitList(cidrs).map(value => {
-                    if (value.includes(':')) throw new NetworkValidationError('member.errors.ipv4Only');
-                    const parts = value.split('->');
-                    if (parts.length > 2) throw new NetworkValidationError('member.errors.invalidCidr', { value });
-                    return parts.map(part => {
-                        const normalized = RuntimeDisplay.networkCidr(part);
-                        if (!normalized) throw new NetworkValidationError('member.errors.invalidCidr', { value });
-                        return normalized;
-                    }).join('->');
-                });
-                await api.update_network_member(network.network_id, member.device_id, { hostname_override: hostname.trim(), virtual_ipv4: address.trim(), proxy_cidrs: [...new Set(proxyCidrs)] });
-            } else {
+            const saveBasic = tab === 'basic' || basicDirty;
+            const saveAdvanced = tab !== 'basic' || advancedDirty;
+            const parseProxyCidrs = () => splitList(cidrs).map(value => {
+                if (value.includes(':')) throw new NetworkValidationError('member.errors.ipv4Only');
+                const parts = value.split('->');
+                if (parts.length > 2) throw new NetworkValidationError('member.errors.invalidCidr', { value });
+                return parts.map(part => {
+                    const normalized = RuntimeDisplay.networkCidr(part);
+                    if (!normalized) throw new NetworkValidationError('member.errors.invalidCidr', { value });
+                    return normalized;
+                }).join('->');
+            });
+            const normalizedProxyCidrs = saveBasic ? [...new Set(parseProxyCidrs())] : undefined;
+            if (saveAdvanced && config) {
                 const draft: MemberConfig = tab === 'json' ? JSON.parse(raw) : { ...config };
                 if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw new NetworkValidationError('member.errors.jsonObject');
+                if (normalizedProxyCidrs && tab === 'basic') draft.proxy_cidrs = normalizedProxyCidrs;
                 const next = normalizeUplinkForTarget(draft, supportsUplinkSelection);
                 const issues = validateNodeParameters(next);
                 if (issues.length) throw new NodeParameterValidationError(issues[0]);
                 await api.set_member_config(network.network_id, member.device_id, prepareNodeParametersForBackend(next));
+            }
+            if (saveBasic) {
+                await api.update_network_member(network.network_id, member.device_id, { hostname_override: hostname.trim(), virtual_ipv4: address.trim(), proxy_cidrs: normalizedProxyCidrs ?? [] });
             }
             notice({ key: 'member.saved', ns: 'networks' }, 'success'); onSaved(); onClose();
         } catch (failure) { setError(failure); }
@@ -108,12 +120,12 @@ export function MemberEditor({ api, network, member, onClose, onSaved, supportsU
         {error !== null && <Alert tone="error">{error instanceof NodeParameterValidationError ? t(error.issue.key, { ns: 'node-config', ...error.issue.values }) : errorMessage(error)}{!config && !loading && tab !== 'basic' && <Button tone="ghost" onClick={() => setLoadAttempt(value => value + 1)}>{t('member.reloadConfig')}</Button>}</Alert>}
         <form className="form-stack" onSubmit={submit}>
             {tab === 'basic' ? <>
-                <Field label={t('member.hostname')}><input aria-label={t('member.hostname')} value={hostname} onChange={event => setHostname(event.target.value)} disabled={busy} /></Field>
-                <Field label={t('member.address')}><input aria-label={t('member.address')} className="mono" value={address} onChange={event => setAddress(event.target.value)} disabled={busy} /></Field>
-                <Field label={t('member.proxyCidrs')}><textarea aria-label={t('member.proxyCidrs')} className="mono" rows={3} value={cidrs} onChange={event => setCidrs(event.target.value)} disabled={busy} /></Field>
+                <Field label={t('member.hostname')}><input aria-label={t('member.hostname')} value={hostname} onChange={event => { setHostname(event.target.value); setBasicDirty(true); }} disabled={busy} /></Field>
+                <Field label={t('member.address')}><input aria-label={t('member.address')} className="mono" value={address} onChange={event => { setAddress(event.target.value); setBasicDirty(true); }} disabled={busy} /></Field>
+                <Field label={t('member.proxyCidrs')}><textarea aria-label={t('member.proxyCidrs')} className="mono" rows={3} value={cidrs} onChange={event => { setCidrs(event.target.value); setBasicDirty(true); }} disabled={busy} /></Field>
             </> : loading ? <p role="status" className="loading-lines">{t('member.loading')}</p> : !config ? <Button tone="ghost" onClick={() => setLoadAttempt(value => value + 1)}>{t('actions.reload')}</Button> : tab === 'json' ? <>
                 
-                <Field label={t('member.json')}><textarea aria-label={t('member.json')} className="mono code-editor" rows={16} value={raw} onChange={event => setRaw(event.target.value)} spellCheck={false} disabled={busy} /></Field>
+                <Field label={t('member.json')}><textarea aria-label={t('member.json')} className="mono code-editor" rows={16} value={raw} onChange={event => { setRaw(event.target.value); setAdvancedDirty(true); }} spellCheck={false} disabled={busy} /></Field>
             </> : <NodeParameters loadUplinkInventory={loadUplinkInventory} supportsUplinkSelection={supportsUplinkSelection} mode="member" value={config} onPatch={changeConfig} busy={busy} onValidityChange={setParametersValid} />}
             <div className="form-actions"><Button tone="ghost" type="button" onClick={onClose} disabled={busy}>{t('actions.cancel')}</Button><Button type="submit" busy={busy} disabled={tab !== 'basic' && (loading || !config || (tab === 'advanced' && !parametersValid))}>{t('member.save')}</Button></div>
         </form>

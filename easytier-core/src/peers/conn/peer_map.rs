@@ -81,14 +81,27 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
-            let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
-            new_peer.add_peer_conn(peer_conn).await?;
-            self.add_new_peer(new_peer).await;
-        } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
+        let (peer, is_new) = match self.peer_map.entry(peer_id) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let peer = Arc::new(Peer::new(
+                    peer_id,
+                    self.packet_send.clone(),
+                    self.context.clone(),
+                ));
+                entry.insert(peer.clone());
+                (peer, true)
+            }
+        };
+        if let Err(err) = peer.add_peer_conn(peer_conn).await {
+            if is_new && peer.has_no_conns() {
+                self.peer_map
+                    .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &peer));
+            }
+            return Err(err);
+        }
+        if is_new {
+            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
     }

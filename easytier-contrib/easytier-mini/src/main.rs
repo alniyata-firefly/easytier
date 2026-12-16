@@ -140,6 +140,10 @@ async fn main() -> anyhow::Result<()> {
     let local_instance_id = local_config
         .map(|config| instances.run_network_instance(config, ConfigFileControl::STATIC_CONFIG))
         .transpose()?;
+    let _daemon_guard = options
+        .config_server
+        .as_ref()
+        .map(|_| instances.register_daemon());
     let _web_client = if let Some(config_server) = options.config_server.as_deref() {
         Some(
             run_web_client(

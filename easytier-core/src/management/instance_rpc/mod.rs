@@ -60,6 +60,10 @@ pub trait ReadOnlyInstanceResolver: Clone + Send + Sync + 'static {
     fn has_pending_config_save(&self, _instance_id: uuid::Uuid) -> bool {
         false
     }
+
+    fn is_read_only(&self, _instance_id: uuid::Uuid) -> bool {
+        false
+    }
 }
 
 /// Resolver used by the public process-level management RPC type.
@@ -104,6 +108,12 @@ where
     #[cfg(feature = "web-client")]
     fn has_pending_config_save(&self, instance_id: uuid::Uuid) -> bool {
         self.manager.has_pending_config_save(instance_id)
+    }
+
+    fn is_read_only(&self, instance_id: uuid::Uuid) -> bool {
+        self.manager
+            .config_control(instance_id)
+            .is_some_and(|control| control.is_read_only())
     }
 }
 
@@ -254,10 +264,9 @@ where
 }
 
 #[cfg(feature = "web-client")]
-async fn persist_config_patch(
+async fn ensure_config_patch_writable(
     storage: &dyn ConfigFileStorage,
     control: &crate::instance::manager::ConfigFileControl,
-    config: &TomlConfig,
 ) -> anyhow::Result<()> {
     if control.is_read_only() {
         anyhow::bail!("configuration file is read-only");
@@ -271,6 +280,19 @@ async fn persist_config_patch(
             path.display()
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "web-client")]
+async fn persist_config_patch(
+    storage: &dyn ConfigFileStorage,
+    control: &crate::instance::manager::ConfigFileControl,
+    config: &TomlConfig,
+) -> anyhow::Result<()> {
+    ensure_config_patch_writable(storage, control).await?;
+    let Some(path) = control.path.as_deref() else {
+        return Ok(());
+    };
     storage
         .write_instance(path, config.get_id(), config.dump().as_bytes())
         .await
@@ -283,6 +305,14 @@ where
     F: InstanceFactory<Instance = CoreInstance<H>>,
     H: CoreInstanceHost,
 {
+    async fn ensure_writable(&self, instance_id: uuid::Uuid) -> anyhow::Result<()> {
+        let control = self
+            .manager
+            .config_control(instance_id)
+            .ok_or_else(|| anyhow::anyhow!("configuration file control is unavailable"))?;
+        ensure_config_patch_writable(self.storage.as_ref(), &control).await
+    }
+
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()> {
         let control = self
             .manager
@@ -301,7 +331,6 @@ mod config_patch_persistence_tests {
 
     use super::*;
     use crate::{
-        config::toml::ConfigLoader as _,
         instance::manager::{ConfigFileControl, ConfigFilePermission},
         management::ConfigFileStorage,
     };
@@ -627,7 +656,11 @@ where
         request: ShowNodeInfoRequest,
     ) -> rpc_types::error::Result<ShowNodeInfoResponse> {
         let instance = self.instance(request.instance.as_ref())?;
-        let config = projection::node_config(instance.as_ref())?;
+        let config = if self.resolver.is_read_only(instance.instance_id()) {
+            projection::node_config_redacted(instance.as_ref())?
+        } else {
+            projection::node_config(instance.as_ref())?
+        };
         let snapshot = instance.node_snapshot().await;
         Ok(ShowNodeInfoResponse {
             node_info: Some(NodeInfo {

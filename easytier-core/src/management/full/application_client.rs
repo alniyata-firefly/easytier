@@ -717,8 +717,16 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
-    pub async fn post_stop_network_instances_hook(&self, app: &H) -> Result<(), String> {
-        self.notify_vpn_stop_if_no_tun(app)?;
+    pub async fn post_stop_network_instances_hook(
+        &self,
+        app: &H,
+        ids: &[uuid::Uuid],
+    ) -> Result<(), String> {
+        for id in ids {
+            self.storage.record_running(*id, false);
+        }
+        let effect = self.notify_vpn_stop_if_no_tun(app);
+        self.complete(app, true, vec![effect]);
         Ok(())
     }
 

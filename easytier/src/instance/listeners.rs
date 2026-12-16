@@ -108,7 +108,9 @@ impl SocketListener for RuntimeUnixStreamListener {
 #[cfg(unix)]
 impl Drop for RuntimeUnixStreamListener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.url.path());
+        if self.inner.is_some() {
+            let _ = std::fs::remove_file(self.url.path());
+        }
     }
 }
 

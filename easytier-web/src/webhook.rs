@@ -326,7 +326,9 @@ impl WebhookConfig {
     }
 
     pub fn has_internal_auth(&self) -> bool {
-        self.internal_auth_token.is_some()
+        self.internal_auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
     }
 }
 

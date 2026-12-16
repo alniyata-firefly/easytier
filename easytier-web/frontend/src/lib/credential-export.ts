@@ -1,7 +1,7 @@
 import type { CentralNetworkDetail } from './api';
 import { shellQuote } from '../../../frontend-lib/src/modules/runtimeDisplay';
 
-const booleanFlags = ['enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input'] as const;
+const booleanFlags = ['enable_udp_fec', 'enable_udp_fec_kcp', 'enable_udp_fec_quic', 'enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input'] as const;
 const stringFlags = ['encryption_algorithm', 'default_protocol', 'tld_dns_zone'] as const;
 
 export function networkCredentialSnapshot(network: CentralNetworkDetail, secret: string, gatewayPeerUrl?: string): { cli: string; toml: string } {
@@ -11,8 +11,10 @@ export function networkCredentialSnapshot(network: CentralNetworkDetail, secret:
     const cli = ['easytier-core', `--network-name ${shellQuote(network.network_name)}`, '--secure-mode', `--credential ${shellQuote(secret)}`, ...peers.map(peer => `-p ${shellQuote(peer)}`), `--prefer-ipv6 ${network.prefer_ipv6 === true}`];
     const flags = [`prefer_ipv6 = ${network.prefer_ipv6 === true}`];
     if (transport.data_compress_algo !== undefined) {
-        cli.push(`--compression ${transport.data_compress_algo === 2 ? 'zstd' : 'none'}`);
-        flags.push(`data_compress_algo = ${JSON.stringify(transport.data_compress_algo === 2 ? 'Zstd' : 'None')}`);
+        const cliAlgo = transport.data_compress_algo === 2 ? 'zstd' : transport.data_compress_algo === 3 ? 'lzo' : 'none';
+        const tomlAlgo = transport.data_compress_algo === 2 ? 'Zstd' : transport.data_compress_algo === 3 ? 'Lzo' : 'None';
+        cli.push(`--compression ${cliAlgo}`);
+        flags.push(`data_compress_algo = ${JSON.stringify(tomlAlgo)}`);
     }
     for (const key of booleanFlags) if (transport[key] !== undefined) {
         cli.push(`--${key.replaceAll('_', '-')} ${transport[key]}`);

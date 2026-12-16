@@ -451,7 +451,7 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   const json = NetworkConfigPb.toJson(backend, {
     useProtoFieldName: true,
   }) as unknown as NetworkConfig
-  json.dns = dns
+  if (dns !== undefined) json.dns = dns
   // Message presence distinguishes inheritance from an explicitly empty list.
   // Retain values:[] in exported JSON rather than protobuf's equivalent {}.
   for (const key of ['stun_servers', 'tcp_stun_servers', 'stun_servers_v6', 'tcp_whitelist', 'udp_whitelist'] as const) {

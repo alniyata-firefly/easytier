@@ -20,7 +20,47 @@ use crate::{
 
 #[async_trait::async_trait]
 pub trait ConfigPatchPersistence: Send + Sync {
+    async fn ensure_writable(&self, _instance_id: uuid::Uuid) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()>;
+}
+
+fn try_ipv4_inet(value: easytier_proto::common::Ipv4Inet) -> anyhow::Result<cidr::Ipv4Inet> {
+    let prefix = u8::try_from(value.network_length)
+        .map_err(|_| anyhow::anyhow!("invalid IPv4 network_length: {}", value.network_length))?;
+    let addr = std::net::Ipv4Addr::from(value.address.unwrap_or_default());
+    cidr::Ipv4Inet::new(addr, prefix)
+        .map_err(|error| anyhow::anyhow!("invalid IPv4 CIDR {addr}/{prefix}: {error}"))
+}
+
+fn try_ipv4_cidr(value: easytier_proto::common::Ipv4Inet) -> anyhow::Result<cidr::Ipv4Cidr> {
+    let prefix = u8::try_from(value.network_length)
+        .map_err(|_| anyhow::anyhow!("invalid IPv4 network_length: {}", value.network_length))?;
+    let addr = std::net::Ipv4Addr::from(value.address.unwrap_or_default());
+    cidr::Ipv4Cidr::new(addr, prefix)
+        .map_err(|error| anyhow::anyhow!("invalid IPv4 network CIDR {addr}/{prefix}: {error}"))
+}
+
+fn try_ipv6_inet(value: easytier_proto::common::Ipv6Inet) -> anyhow::Result<cidr::Ipv6Inet> {
+    let prefix = u8::try_from(value.network_length)
+        .map_err(|_| anyhow::anyhow!("invalid IPv6 network_length: {}", value.network_length))?;
+    let addr = std::net::Ipv6Addr::from(value.address.unwrap_or_default());
+    cidr::Ipv6Inet::new(addr, prefix)
+        .map_err(|error| anyhow::anyhow!("invalid IPv6 CIDR {addr}/{prefix}: {error}"))
+}
+
+fn try_ip_addr(value: easytier_proto::common::IpAddr) -> anyhow::Result<std::net::IpAddr> {
+    match value.ip {
+        Some(easytier_proto::common::ip_addr::Ip::Ipv4(v4)) => {
+            Ok(std::net::IpAddr::V4(v4.into()))
+        }
+        Some(easytier_proto::common::ip_addr::Ip::Ipv6(v6)) => {
+            Ok(std::net::IpAddr::V6(v6.into()))
+        }
+        None => anyhow::bail!("missing IP address in patch"),
+    }
 }
 
 pub async fn apply_config_patch<H>(
@@ -96,7 +136,12 @@ where
         validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
         result?;
 
-        patch_connectors(instance, patch.connectors)?;
+        if !patch.connectors.is_empty() {
+            if let Some(persistence) = persistence {
+                persistence.ensure_writable(instance.instance_id()).await?;
+            }
+            patch_connectors(instance, patch.connectors)?;
+        }
 
         let mut provider_config_changed = false;
         if let Some(hostname) = patch.hostname {
@@ -108,12 +153,12 @@ where
         if let Some(ipv4) = patch.ipv4
             && !candidate.get_dhcp()
         {
-            candidate.set_ipv4(Some(ipv4.into()));
+            candidate.set_ipv4(Some(try_ipv4_inet(ipv4)?));
         }
         if let Some(ipv6) = patch.ipv6
             && !candidate.get_dhcpv6()
         {
-            candidate.set_ipv6(Some(ipv6.into()));
+            candidate.set_ipv6(Some(try_ipv6_inet(ipv6)?));
         }
         candidate.patch_flags(FlagsPatch {
             disable_relay_data: patch.disable_relay_data,
@@ -463,17 +508,20 @@ fn patch_proxy_networks(
     for patch in patches {
         match ConfigPatchAction::try_from(patch.action) {
             Ok(ConfigPatchAction::Add) => {
-                let Some(cidr) = patch.cidr.map(Into::into) else {
+                let Some(cidr) = patch.cidr else {
                     tracing::warn!("ignored proxy-network add without CIDR");
                     continue;
                 };
-                config.add_proxy_cidr(cidr, patch.mapped_cidr.map(Into::into))?;
+                let cidr = try_ipv4_cidr(cidr)?;
+                let mapped_cidr = patch.mapped_cidr.map(try_ipv4_cidr).transpose()?;
+                config.add_proxy_cidr(cidr, mapped_cidr)?;
             }
             Ok(ConfigPatchAction::Remove) => {
-                let Some(cidr) = patch.cidr.map(Into::into) else {
+                let Some(cidr) = patch.cidr else {
                     tracing::warn!("ignored proxy-network remove without CIDR");
                     continue;
                 };
+                let cidr = try_ipv4_cidr(cidr)?;
                 config.remove_proxy_cidr(cidr);
             }
             Ok(ConfigPatchAction::Clear) => config.clear_proxy_cidrs(),
@@ -493,6 +541,11 @@ fn patch_routes(
 ) -> anyhow::Result<()> {
     if patches.is_empty() && enable_manual_routes.is_none() {
         return Ok(());
+    }
+    for patch in &patches {
+        if let Some(cidr) = patch.cidr {
+            try_ipv4_cidr(cidr)?;
+        }
     }
     let mut current = config.get_routes().unwrap_or_default();
     let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
@@ -515,6 +568,11 @@ fn patch_exit_nodes_config(
     if patches.is_empty() {
         return Ok(config.get_exit_nodes());
     }
+    for patch in &patches {
+        if let Some(ip) = patch.node {
+            try_ip_addr(ip)?;
+        }
+    }
     let mut current = config.get_exit_nodes();
     let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
     trace_patchables(&patches);
@@ -526,6 +584,12 @@ fn patch_exit_nodes_config(
 fn patch_mapped_listeners(config: &TomlConfig, patches: Vec<UrlPatch>) -> anyhow::Result<()> {
     if patches.is_empty() {
         return Ok(());
+    }
+    for patch in &patches {
+        if let Some(url) = patch.url.as_ref() {
+            url::Url::parse(&url.url)
+                .with_context(|| format!("invalid mapped listener URL: {}", url.url))?;
+        }
     }
     let mut current = config.get_mapped_listeners();
     let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
@@ -608,20 +672,24 @@ where
     for patch in patches {
         match ConfigPatchAction::try_from(patch.action) {
             Ok(ConfigPatchAction::Add) => {
-                let Some(url) = patch.url.map(Into::<url::Url>::into) else {
+                let Some(raw_url) = patch.url else {
                     tracing::warn!("ignored connector add without URL");
                     continue;
                 };
+                let url = url::Url::parse(&raw_url.url)
+                    .with_context(|| format!("invalid connector URL: {}", raw_url.url))?;
                 if !instance.host_config().accepts_runtime_url(&url) {
                     continue;
                 }
                 instance.add_connector(url)?;
             }
             Ok(ConfigPatchAction::Remove) => {
-                let Some(url) = patch.url.map(Into::<url::Url>::into) else {
+                let Some(raw_url) = patch.url else {
                     tracing::warn!("ignored connector remove without URL");
                     continue;
                 };
+                let url = url::Url::parse(&raw_url.url)
+                    .with_context(|| format!("invalid connector URL: {}", raw_url.url))?;
                 if !instance.host_config().accepts_runtime_url(&url) {
                     continue;
                 }

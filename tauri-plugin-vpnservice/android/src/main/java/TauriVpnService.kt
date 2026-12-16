@@ -146,6 +146,15 @@ class TauriVpnService : VpnService() {
             // owner merely because an old queued intent was delivered late.
             if (state == "stopped" || state == "stopping") {
                 state = "stopping"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !foregroundActive) {
+                    try {
+                        startVpnForegroundService()
+                    } catch (_: Exception) {
+                        // Best-effort foreground promotion before stopping on Android O+.
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    foregroundActive = false
+                }
                 stopSelf()
             }
             return START_NOT_STICKY
@@ -187,18 +196,23 @@ class TauriVpnService : VpnService() {
 
     override fun onDestroy() {
         closeTunnel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        foregroundActive = false
-        if (self === this) {
+        val isCurrent = self === this
+        if (isCurrent) {
             self = null
             establishedFd = null
             state = "stopped"
             clearStatus()
             try {
+                // Start MainForegroundService while this FGS is still active to
+                // preserve foreground service launch eligibility on Android 12+.
                 clientForegroundPolicy(this).onVpnChanged(false)
             } catch (_: Exception) {
                 if (errorMsg == null) errorMsg = "client_foreground_start_failed"
             }
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundActive = false
+        if (isCurrent) {
             triggerCallback("vpn_service_stop", statusSnapshot())
         }
         EasyTierVpnTileService.requestStateUpdate(this)
@@ -224,6 +238,13 @@ class TauriVpnService : VpnService() {
             stopReason = "system_revoked"
         }
         closeTunnel()
+        if (revokedCurrent) {
+            try {
+                clientForegroundPolicy(this).onVpnChanged(false)
+            } catch (_: Exception) {
+                if (errorMsg == null) errorMsg = "client_foreground_start_failed"
+            }
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundActive = false
         try {
@@ -326,7 +347,7 @@ class TauriVpnService : VpnService() {
                 .setSession("TauriVpnService")
                 .setBlocking(false)
         
-        var mtu = args?.getInt(MTU) ?: 1500
+        var mtu = args?.getInt(MTU, 1500)?.takeIf { it > 0 } ?: 1500
         var ipv4Addrs = getIpv4Addrs(args)
         var dns: String? = args?.getString(DNS)
         var routes = args?.getStringArray(ROUTES) ?: emptyArray()

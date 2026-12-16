@@ -640,6 +640,7 @@ mod tests {
         let _ = stream.next().await.unwrap().unwrap();
         app.oneshot(
             Request::builder()
+                .method("POST")
                 .uri("/api/v1/auth/logout")
                 .header(header::COOKIE, &admin_cookie)
                 .body(Body::empty())

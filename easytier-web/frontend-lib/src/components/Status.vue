@@ -3,11 +3,10 @@ import { useTimeAgo } from '@vueuse/core'
 import { NetworkInstance, type NetworkConfig, type TunnelInfo, type NodeInfo, type PeerRoutePair } from '../types/network'
 import type { RemoteClient } from '../modules/api'
 import { useI18n } from 'vue-i18n';
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ipv4InetToString, ipv4ToString, ipv6ToString } from '../modules/utils';
 import * as RuntimeDisplay from '../modules/runtimeDisplay';
-import { CounterRate } from '../modules/runtimeDisplay';
-import { latencyMs, lossRate, peerConns } from '../modules/statusDisplay';
+import { latencyMs, lossRate, peerConns, udpNatTypeName } from '../modules/statusDisplay';
 import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
 import NetworkChart from './NetworkChart.vue';
 import VpnPortalDialog from './VpnPortalDialog.vue';
@@ -238,30 +237,75 @@ const peerCount = computed(() => {
   return peerRouteInfos.value.length
 })
 
-const txCounter = new CounterRate(), rxCounter = new CounterRate()
-const txRate = ref('—'), rxRate = ref('—'), sampleTime = ref(0)
+interface ConnCounters {
+  tx: bigint
+  rx: bigint
+}
+let prevCounters: { at: number, byConn: Map<string, ConnCounters> } | undefined
+const txRate = ref('0 B'), rxRate = ref('0 B'), sampleTime = ref(0)
 const showNodeDetails = ref(false)
-// Sample on a new runtime response, not a wall timer that reuses stale counters.
-watch(() => props.curNetworkInst?.detail, detail => {
-  const scope = `${props.curNetworkInst?.instance_id ?? ''}:${detail?.my_node_info?.peer_id ?? ''}:${(detail?.peers ?? []).flatMap(peer => peer.conns ?? []).map(conn => conn.conn_id).sort().join(',')}`
-  const values = (field: 'tx_bytes' | 'rx_bytes') => {
-    const conns = detail?.peers?.flatMap(peer => peer.conns ?? []) ?? []
-    if (!conns.length) return undefined
-    let sum = 0n
-    for (const conn of conns) {
-      const value = RuntimeDisplay.counter(conn.stats?.[field])
-      if (value === undefined) return undefined
-      sum += value
-    }
-    return sum
+
+function collectConnCounters(): Map<string, ConnCounters> {
+  const detail = props.curNetworkInst?.detail
+  const conns = detail?.peer_route_pairs?.length
+    ? detail.peer_route_pairs.flatMap(pair => pair.peer?.conns ?? [])
+    : (detail?.peers?.flatMap(peer => peer.conns ?? []) ?? [])
+  const byConn = new Map<string, ConnCounters>()
+  for (const conn of conns) {
+    if (!conn.conn_id)
+      continue
+    const tx = RuntimeDisplay.counter(conn.stats?.tx_bytes)
+    const rx = RuntimeDisplay.counter(conn.stats?.rx_bytes)
+    if (tx === undefined || rx === undefined)
+      continue
+    byConn.set(conn.conn_id, { tx, rx })
   }
-  const time = performance.now()
-  sampleTime.value = Date.now()
-  const tx = txCounter.sample(values('tx_bytes'), time, scope)
-  const rx = rxCounter.sample(values('rx_bytes'), time, scope)
-  txRate.value = tx === undefined ? '—' : humanFileSize(tx)
-  rxRate.value = rx === undefined ? '—' : humanFileSize(rx)
-}, { immediate: true })
+  return byConn
+}
+
+function sampleTrafficRates() {
+  const now = Date.now()
+  sampleTime.value = now
+  const current = collectConnCounters()
+  if (!prevCounters) {
+    prevCounters = { at: now, byConn: current }
+    txRate.value = '0 B'
+    rxRate.value = '0 B'
+    return
+  }
+  const elapsedSec = (now - prevCounters.at) / 1000
+  if (elapsedSec <= 0) {
+    prevCounters = { at: now, byConn: current }
+    txRate.value = '0 B'
+    rxRate.value = '0 B'
+    return
+  }
+  let txDelta = 0n
+  let rxDelta = 0n
+  for (const [connId, counters] of current.entries()) {
+    const prev = prevCounters.byConn.get(connId)
+    if (!prev)
+      continue
+    if (counters.tx > prev.tx)
+      txDelta += counters.tx - prev.tx
+    if (counters.rx > prev.rx)
+      rxDelta += counters.rx - prev.rx
+  }
+  prevCounters = { at: now, byConn: current }
+  txRate.value = humanFileSize(Number(txDelta) / elapsedSec)
+  rxRate.value = humanFileSize(Number(rxDelta) / elapsedSec)
+}
+
+let rateTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  rateTimer = setInterval(sampleTrafficRates, 2000)
+})
+onUnmounted(() => {
+  if (rateTimer !== undefined) {
+    clearInterval(rateTimer)
+    rateTimer = undefined
+  }
+})
 
 const dialogVisible = ref(false)
 const dialogContent = ref<any>('')
@@ -275,6 +319,8 @@ const vpnPortalEnabled = computed(() => props.curNetworkInst?.running
 watch(() => props.curNetworkInst?.instance_id, async (instanceId, _, onCleanup) => {
   let active = true
   prevCounters = undefined
+  txRate.value = '0 B'
+  rxRate.value = '0 B'
   vpnPortalVisible.value = false
   networkConfig.value = undefined
   if (!instanceId) return

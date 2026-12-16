@@ -552,8 +552,9 @@ impl QuicStreamReceiver {
                                     };
 
                                     let destination_ingress = destination_ingress.clone();
+                                    let from_peer_id = QuicAddr::try_from(addr).map(|q| q.peer_id).ok();
                                     tasks.spawn(async move {
-                                        if let Err(e) = Self::submit_stream(stream, destination_ingress).await {
+                                        if let Err(e) = Self::submit_stream(from_peer_id, stream, destination_ingress).await {
                                             warn!("failed to submit quic stream: {:?}", e);
                                         }
                                     });
@@ -608,6 +609,7 @@ impl QuicStreamReceiver {
     }
 
     async fn submit_stream(
+        from_peer_id: Option<u32>,
         mut stream: QuicStream,
         destination_ingress: WrappedTransportDestinationIngress,
     ) -> Result<(), Error> {
@@ -626,6 +628,7 @@ impl QuicStreamReceiver {
 
         destination_ingress
             .submit(WrappedTransportAcceptedStream {
+                from_peer_id,
                 src: src_socket,
                 dst: dst_socket,
                 initial_acl_packet_size: conn_data.len(),

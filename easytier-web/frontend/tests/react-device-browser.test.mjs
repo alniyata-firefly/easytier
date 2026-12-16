@@ -248,7 +248,7 @@ try {
   if (page && authenticated) {
     try { await page.keyboard.press('Escape'); } catch { /* no input is persisted */ }
     try { await page.getByRole('button', { name: '账户菜单', exact: true }).click(); await page.getByRole('button', { name: '退出登录', exact: true }).click(); await page.getByRole('button', { name: '登录', exact: true }).waitFor(); cleanup.own_session_logged_out = true; }
-    catch { try { const response = await context.request.get(`${base.origin}/api/v1/auth/logout`); cleanup.own_session_logged_out = response.ok(); } catch { /* fixed cleanup status below */ } }
+    catch { try { const response = await context.request.post(`${base.origin}/api/v1/auth/logout`); cleanup.own_session_logged_out = response.ok(); } catch { /* fixed cleanup status below */ } }
   }
   if (context) { try { await context.close(); cleanup.context_closed = true; } catch { /* status only */ } }
   if (browser) { try { await browser.close(); cleanup.browser_closed = true; } catch { /* status only */ } }

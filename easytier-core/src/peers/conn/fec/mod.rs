@@ -63,6 +63,17 @@ impl DeliveryWindow {
         }
     }
 
+    fn contains(&self, id: u64) -> bool {
+        if self
+            .highest
+            .is_some_and(|highest| id < highest.saturating_sub((DELIVERY_WINDOW - 1) as u64))
+        {
+            return true;
+        }
+        let slot = id as usize % DELIVERY_WINDOW;
+        self.ids[slot] == Some(id)
+    }
+
     fn insert(&mut self, id: u64) -> bool {
         if self
             .highest
@@ -271,12 +282,13 @@ impl PeerConnFec {
         }
     }
 
-    fn receive(&self, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
+    fn receive(&self, packet: ZCPacket, now: Instant) -> Option<PendingFecPacket> {
         let mut state = self.state.lock();
         if wire::classify(&packet) == wire::FrameKind::Invalid {
             state.stats.invalid_packets += 1;
             return None;
         }
+        let prev_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
@@ -294,12 +306,56 @@ impl PeerConnFec {
             }
             Phase::Disabled | Phase::Closed => None,
         };
+        let next_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
+        let should_wake = match (prev_deadline, next_deadline) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(next)) if next < prev => true,
+            _ => false,
+        };
         drop(state);
-        self.writer_wake.notify_one();
+        if should_wake {
+            self.writer_wake.notify_one();
+        }
         result
     }
 
-    fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
+    fn commit_authenticated(&self, meta: AuthenticatedFecMeta, now: Instant) {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return;
+        }
+        let prev_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
+        let Some(rx) = state.rx.as_mut() else {
+            return;
+        };
+        rx.decoder.expire(now);
+        match meta {
+            AuthenticatedFecMeta::Source { id, peer } => {
+                rx.decoder.source(id, &peer, now);
+                rx.delivered.insert(id);
+            }
+            AuthenticatedFecMeta::Recovered { id } => {
+                if rx.delivered.insert(id) {
+                    state.stats.recovered += 1;
+                    if let Some(metrics) = &state.metrics {
+                        metrics.recovered.inc();
+                    }
+                }
+            }
+        }
+        let next_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
+        let should_wake = match (prev_deadline, next_deadline) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(next)) if next < prev => true,
+            _ => false,
+        };
+        drop(state);
+        if should_wake {
+            self.writer_wake.notify_one();
+        }
+    }
+
+    fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<PendingFecPacket> {
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
         if wire::classify(&packet) == wire::FrameKind::Source {
@@ -314,13 +370,18 @@ impl PeerConnFec {
                     .rx_source_bytes
                     .add(packet.tunnel_payload().len() as u64);
             }
-            rx.decoder.source(id, peer, now);
-            if rx.delivered.insert(id) {
-                wire::restore_peer(peer)
-            } else {
+            if rx.delivered.contains(id) {
                 state.stats.duplicates += 1;
-                None
+                return None;
             }
+            let restored = wire::restore_peer(peer)?;
+            Some(PendingFecPacket {
+                packet: restored,
+                meta: AuthenticatedFecMeta::Source {
+                    id,
+                    peer: peer.to_vec(),
+                },
+            })
         } else {
             let Some((first, count, repair, symbol)) = wire::parse_repair(&packet, MAX_SYMBOL_SIZE)
             else {
@@ -339,7 +400,7 @@ impl PeerConnFec {
         }
     }
 
-    fn take_received(&self, now: Instant) -> Option<ZCPacket> {
+    fn take_received(&self, now: Instant) -> Option<PendingFecPacket> {
         let mut state = self.state.lock();
         if state.phase != Phase::Active {
             return None;
@@ -348,24 +409,34 @@ impl PeerConnFec {
             let rx = state.rx.as_mut()?;
             rx.decoder.expire(now);
             while let Some((id, peer, _)) = rx.decoder.take_recovered() {
+                if rx.delivered.contains(id) {
+                    continue;
+                }
                 let Some(packet) = wire::restore_peer(peer) else {
                     continue;
                 };
-                if rx.delivered.insert(id) {
-                    state.stats.recovered += 1;
-                    if let Some(metrics) = &state.metrics {
-                        metrics.recovered.inc();
-                    }
-                    return Some(packet);
-                }
+                return Some(PendingFecPacket {
+                    packet,
+                    meta: AuthenticatedFecMeta::Recovered { id },
+                });
             }
             let (at, packet) = rx.early.pop_front()?;
             if at + codec::RECOVERY_LIFETIME <= now {
                 continue;
             }
-            if let Some(packet) = Self::decode(&mut state, packet, at) {
-                return Some(packet);
+            if let Some(pending) = Self::decode(&mut state, packet, at) {
+                return Some(pending);
             }
         }
     }
+}
+
+pub(super) struct PendingFecPacket {
+    pub(super) packet: ZCPacket,
+    pub(super) meta: AuthenticatedFecMeta,
+}
+
+pub(super) enum AuthenticatedFecMeta {
+    Source { id: u64, peer: Vec<u8> },
+    Recovered { id: u64 },
 }

@@ -1,8 +1,12 @@
-use std::sync::Arc;
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use easytier_proto::acl::{Action, ChainType};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::io::InspectReader;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{
     gateway::relay::{RelayPolicy, relay_tcp},
@@ -16,19 +20,52 @@ pub struct ProxyAclHandler {
     pub chain_type: ChainType,
 }
 
+struct AclCheckedReader<R> {
+    inner: R,
+    handler: ProxyAclHandler,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for AclCheckedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let read_len = buf.filled().len().saturating_sub(before);
+                if read_len > 0
+                    && let Err(error) = self.handler.handle_packet_size(read_len)
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        error.to_string(),
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
 impl ProxyAclHandler {
     pub fn handle_packet(&self, buf: &[u8]) -> anyhow::Result<()> {
         self.handle_packet_size(buf.len())
     }
 
     pub fn handle_packet_size(&self, packet_size: usize) -> anyhow::Result<()> {
+        if !self.acl_filter.is_enabled() {
+            return Ok(());
+        }
         let mut packet_info = self.packet_info.clone();
         packet_info.packet_size = packet_size;
         let processor = self.acl_filter.get_processor();
         let ret = processor.process_packet(&packet_info, self.chain_type);
         self.acl_filter
             .handle_acl_result(&ret, &packet_info, self.chain_type, &processor);
-        if !matches!(ret.action, Action::Allow) {
+        if !matches!(ret.action, Action::Allow | Action::Noop) {
             anyhow::bail!("acl denied");
         }
 
@@ -45,9 +82,10 @@ impl ProxyAclHandler {
         policy: RelayPolicy,
     ) -> anyhow::Result<()> {
         let (src_reader, src_writer) = tokio::io::split(src);
-        let src_reader = InspectReader::new(src_reader, |buf| {
-            let _ = self.handle_packet(buf);
-        });
+        let src_reader = AclCheckedReader {
+            inner: src_reader,
+            handler: self.clone(),
+        };
         let mut src = tokio::io::join(src_reader, src_writer);
 
         relay_tcp(&mut src, &mut dst, policy).await?;

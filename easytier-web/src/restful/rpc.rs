@@ -17,6 +17,7 @@ use easytier::proto::{
         },
         manage::{
             DeleteNetworkInstanceRequest, RetainNetworkInstanceRequest, RunNetworkInstanceRequest,
+            SaveNetworkInstanceConfigRequest, StopNetworkInstanceRequest,
         },
     },
     rpc_types::controller::BaseController,
@@ -339,6 +340,33 @@ async fn ensure_runtime_mutation_allowed(
                     .any(|id| uuid::Uuid::from(*id) == config.instance_id)
             })
         }
+        ("api.manage.WebClientService", "stop_network_instance" | "StopNetworkInstance") => {
+            let request: StopNetworkInstanceRequest = parse(req)?;
+            request.inst_id.is_some_and(|id| {
+                let id = uuid::Uuid::from(id);
+                central.iter().any(|config| config.instance_id == id)
+            })
+        }
+        (
+            "api.manage.WebClientService",
+            "save_network_instance_config" | "SaveNetworkInstanceConfig",
+        ) => {
+            let request: SaveNetworkInstanceConfigRequest = parse(req)?;
+            central.iter().any(|config| {
+                request
+                    .inst_id
+                    .is_some_and(|id| uuid::Uuid::from(id) == config.instance_id)
+                    || request.config.as_ref().is_some_and(|requested| {
+                        requested
+                            .instance_id
+                            .as_deref()
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                            == Some(config.instance_id)
+                            || requested.network_name.as_deref()
+                                == Some(config.network_name.as_str())
+                    })
+            })
+        }
         ("api.config.ConfigRpcService", "patch_config" | "PatchConfig") => {
             return ensure_instance_mutation_allowed(req, central, client).await;
         }
@@ -361,6 +389,10 @@ fn proxy_rpc_mutates_runtime_config(service_name: &str, method_name: &str) -> bo
                 | "RetainNetworkInstance"
                 | "delete_network_instance"
                 | "DeleteNetworkInstance"
+                | "stop_network_instance"
+                | "StopNetworkInstance"
+                | "save_network_instance_config"
+                | "SaveNetworkInstanceConfig"
         ) | (
             "api.config.ConfigRpcService",
             "patch_config" | "PatchConfig"
@@ -885,6 +917,10 @@ mod tests {
             ("api.manage.WebClientService", "run_network_instance"),
             ("api.manage.WebClientService", "RetainNetworkInstance"),
             ("api.manage.WebClientService", "delete_network_instance"),
+            ("api.manage.WebClientService", "stop_network_instance"),
+            ("api.manage.WebClientService", "StopNetworkInstance"),
+            ("api.manage.WebClientService", "save_network_instance_config"),
+            ("api.manage.WebClientService", "SaveNetworkInstanceConfig"),
             ("api.config.ConfigRpcService", "PatchConfig"),
             (
                 "api.instance.CredentialManageRpcService",
@@ -920,6 +956,46 @@ mod tests {
                 !proxy_rpc_mutates_runtime_config(service, method),
                 "{service}/{method} must remain read-only"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn central_owned_instance_blocks_stop_and_save_rpc() {
+        let owned_id = uuid::Uuid::new_v4();
+        let central = [CentralOwnedRuntimeConfig {
+            instance_id: owned_id,
+            network_name: "central-net".into(),
+        }];
+        let mut client = ConfigClient::default();
+
+        for (method, payload) in [
+            (
+                "StopNetworkInstance",
+                serde_json::to_value(StopNetworkInstanceRequest {
+                    inst_id: Some(owned_id.into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "SaveNetworkInstanceConfig",
+                serde_json::to_value(SaveNetworkInstanceConfigRequest {
+                    inst_id: Some(owned_id.into()),
+                    config: None,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        ] {
+            let mut req = ProxyRpcRequest {
+                service_name: "api.manage.WebClientService".into(),
+                method_name: method.into(),
+                payload,
+                scope: None,
+            };
+            let err = ensure_runtime_mutation_allowed(&mut req, &central, &mut client)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT, "{method} must return 409");
         }
     }
 }

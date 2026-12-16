@@ -20,21 +20,35 @@ export async function openLogDirectory() { if (osType() !== 'android') await ope
 export interface TrayLabels { show: string; exit: string }
 let trayQueue: Promise<void> = Promise.resolve()
 let trayVersion = ''
+let cachedUsesUserTray: boolean | undefined
+const supportsTrayTooltip = () => osType() !== 'macos'
+async function isUserTrayManaged(): Promise<boolean> {
+  if (cachedUsesUserTray === undefined) {
+    cachedUsesUserTray = await invoke<boolean>('uses_user_tray').catch(() => false)
+  }
+  return cachedUsesUserTray
+}
 async function toggleWindow() {
   const window = getCurrentWindow()
   if (await window.isVisible()) await window.hide()
   else { await window.show(); await window.setFocus() }
 }
 async function configureTray(labels: TrayLabels, tooltip?: string) {
+  const fullTooltip = `EasyTier ${trayVersion}${tooltip ? `\n${tooltip}` : ''}`
+  if (await isUserTrayManaged()) {
+    await invoke('update_user_tray', { update: { type: 'menu', show: labels.show, quit: labels.exit } })
+    await invoke('update_user_tray', { update: { type: 'tooltip', tooltip: fullTooltip } })
+    return
+  }
   let tray = await TrayIcon.getById('main')
-  if (!tray) tray = await TrayIcon.new({ id: 'main', tooltip: `EasyTier ${trayVersion}`, action: () => { void toggleWindow().catch(() => undefined) } })
+  if (!tray) tray = await TrayIcon.new({ id: 'main', ...(supportsTrayTooltip() ? { tooltip: `EasyTier ${trayVersion}` } : {}), action: () => { void toggleWindow().catch(() => undefined) } })
   await tray.setMenuOnLeftClick(false)
   await tray.setMenu(await Menu.new({ items: [
     await MenuItem.new({ id: 'show', text: labels.show, action: () => { void toggleWindow().catch(() => undefined) } }),
     await PredefinedMenuItem.new({ item: 'Separator' }),
     await PredefinedMenuItem.new({ text: labels.exit, item: 'Quit' }),
   ] }))
-  await tray.setTooltip(`EasyTier ${trayVersion}${tooltip ? `\n${tooltip}` : ''}`)
+  if (supportsTrayTooltip()) await tray.setTooltip(fullTooltip)
 }
 export async function initializeDesktopTray(version: string, labels: TrayLabels = { show: 'Show / Hide', exit: 'Exit' }): Promise<void> {
   if (osType() === 'android') return

@@ -130,13 +130,27 @@ interface BoolFlag {
   help: string
 }
 
-const bool_flags: BoolFlag[] = [
-  { field: 'latency_first', help: 'latency_first_help' },
-  { field: 'use_smoltcp', help: 'use_smoltcp_help' },
-  { field: 'disable_ipv6', help: 'disable_ipv6_help' },
-  { field: 'prefer_ipv6', help: 'prefer_ipv6_help' },
-  { field: 'ipv6_public_addr_auto', help: 'ipv6_public_addr_auto_help' },
-]
+const bool_flags: BoolFlag[] = (() => {
+  const seen = new Set<keyof NetworkConfig>()
+  const result: BoolFlag[] = []
+  for (const flag of [...formFlags(), { field: 'ipv6_public_addr_auto' as keyof NetworkConfig, help: 'ipv6_public_addr_auto_help' }]) {
+    if (!seen.has(flag.field)) {
+      seen.add(flag.field)
+      result.push(flag)
+    }
+  }
+  return result
+})()
+
+function flagChecked(field: keyof NetworkConfig): boolean {
+  const value = curNetwork.value[field]
+  if (typeof value === 'boolean') return value
+  return defaultFlagValue(field) === true
+}
+
+function setFlag(field: keyof NetworkConfig, checked: boolean) {
+  ;(curNetwork.value as Record<string, unknown>)[field as string] = checked
+}
 
 const visibleBoolFlags = computed(() => isCentralMemberConfig.value
   ? bool_flags.filter((flag) => flag.field !== 'prefer_ipv6')
@@ -388,8 +402,8 @@ function removeVpnPortalClient(index: number) {
                   <label> {{ t('flags_switch') }} </label>
                   <div class="flex flex-row flex-wrap">
 
-                    <div class="basis-[20rem] flex items-center" v-for="flag in visibleBoolFlags">
-                      <Checkbox v-model="curNetwork[flag.field]" :input-id="flag.field" :binary="true" />
+                    <div class="basis-[20rem] flex items-center" v-for="flag in visibleBoolFlags" :key="flag.field">
+                      <Checkbox :model-value="flagChecked(flag.field)" @update:model-value="setFlag(flag.field, $event)" :input-id="flag.field" :binary="true" />
                       <label :for="flag.field" class="ml-2"> {{ t(flag.field) }} </label>
                       <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t(flag.help)"></span>
                     </div>

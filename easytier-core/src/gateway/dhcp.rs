@@ -153,7 +153,8 @@ impl DhcpAllocator<Ipv4Inet> {
                 (offset..span).chain(1..offset).find_map(|offset| {
                     let candidate =
                         Ipv4Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    (!used.contains(&candidate)).then_some(candidate)
+                    (!used.iter().any(|peer| peer.address() == candidate.address()))
+                        .then_some(candidate)
                 })
             },
         )
@@ -234,11 +235,19 @@ impl DhcpRouteSource for PeerManagerCore {
             has_routes: !routes.is_empty(),
             used_ipv4: routes
                 .iter()
-                .filter_map(|route| route.ipv4_addr.map(Into::into))
+                .filter_map(|route| {
+                    let inet = route.ipv4_addr?;
+                    let prefix = u8::try_from(inet.network_length).ok()?;
+                    Ipv4Inet::new(inet.address.unwrap_or_default().into(), prefix).ok()
+                })
                 .collect(),
             used_ipv6: routes
                 .iter()
-                .filter_map(|route| route.ipv6_addr.map(Ipv6Inet::from))
+                .filter_map(|route| {
+                    let inet = route.ipv6_addr?;
+                    let prefix = u8::try_from(inet.network_length).ok()?;
+                    Ipv6Inet::new(inet.address.unwrap_or_default().into(), prefix).ok()
+                })
                 .collect(),
         }
     }

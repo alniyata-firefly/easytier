@@ -943,3 +943,9 @@ disable_relay_data: Disable Data Relay
 disable_relay_data_help: Do not relay data packets for other peers, so this node carries no traffic it did not originate.
 prefer_peer_relay: Prefer Peer Relay
 prefer_peer_relay_help: Prefer a credential peer that already relays to a destination over advertising another direct edge to the same destination.
+enable_udp_fec: Enable UDP FEC
+enable_udp_fec_help: Enable forward error correction on UDP tunnels to recover packet loss at the cost of extra bandwidth. Applies to new connections.
+enable_udp_fec_kcp: Include KCP Proxy in UDP FEC
+enable_udp_fec_kcp_help: Protect built-in KCP proxy packets with UDP FEC when UDP FEC is enabled.
+enable_udp_fec_quic: Include QUIC Proxy in UDP FEC
+enable_udp_fec_quic_help: Protect built-in QUIC proxy packets with UDP FEC when UDP FEC is enabled.

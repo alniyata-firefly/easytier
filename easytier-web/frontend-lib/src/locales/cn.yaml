@@ -943,3 +943,9 @@ disable_relay_data: 不转发数据
 disable_relay_data_help: 不转发其他节点的数据包，本节点不承载自身以外的流量。
 prefer_peer_relay: 优先凭证节点转发
 prefer_peer_relay_help: 优先通过已经转发到目标节点的凭证节点转发，而不是为同一目标再通告一条直连路径。
+enable_udp_fec: 启用 UDP FEC
+enable_udp_fec_help: 在 UDP 隧道上启用前向纠错（FEC），弱网下提升抗丢包能力，但会增加额外带宽开销。仅对新建连接生效。
+enable_udp_fec_kcp: KCP 代理纳入 UDP FEC
+enable_udp_fec_kcp_help: 启用 UDP FEC 时将内置 KCP 代理流量也纳入 FEC 保护。
+enable_udp_fec_quic: QUIC 代理纳入 UDP FEC
+enable_udp_fec_quic_help: 启用 UDP FEC 时将内置 QUIC 代理流量也纳入 FEC 保护。

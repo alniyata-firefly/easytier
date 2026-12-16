@@ -320,10 +320,10 @@ fn parse_socks5_proxy(value: &str) -> anyhow::Result<Option<url::Url>> {
 /// Shared by native and portable management projections. Lists retain their
 /// TOML presence so absent defaults cannot turn into explicitly disabled STUN.
 pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut NetworkConfig) {
-    let flags = config.get_flags();
-    result.prefer_ipv6 = Some(flags.prefer_ipv6);
+    let patch = config.get_flags_patch();
+    result.prefer_ipv6 = Some(config.get_flags().prefer_ipv6);
     result.uplink = Some(config.get_uplink().into());
-    result.default_protocol = Some(flags.default_protocol);
+    result.default_protocol = patch.default_protocol;
     result.stun_servers = config
         .get_stun_servers()
         .map(|values| manage::ConfigStringList { values });
@@ -333,12 +333,15 @@ pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut 
     result.stun_servers_v6 = config
         .get_stun_servers_v6()
         .map(|values| manage::ConfigStringList { values });
-    result.foreign_relay_bps_limit = Some(flags.foreign_relay_bps_limit);
-    result.disable_relay_kcp = Some(flags.disable_relay_kcp);
-    result.disable_relay_quic = Some(flags.disable_relay_quic);
-    result.enable_relay_foreign_network_kcp = Some(flags.enable_relay_foreign_network_kcp);
-    result.enable_relay_foreign_network_quic = Some(flags.enable_relay_foreign_network_quic);
-    result.tld_dns_zone = (!flags.tld_dns_zone.is_empty()).then_some(flags.tld_dns_zone);
+    result.foreign_relay_bps_limit = patch.foreign_relay_bps_limit;
+    result.disable_relay_kcp = patch.disable_relay_kcp;
+    result.disable_relay_quic = patch.disable_relay_quic;
+    result.enable_relay_foreign_network_kcp = patch.enable_relay_foreign_network_kcp;
+    result.enable_relay_foreign_network_quic = patch.enable_relay_foreign_network_quic;
+    #[allow(deprecated)]
+    {
+        result.tld_dns_zone = patch.tld_dns_zone.filter(|zone| !zone.is_empty());
+    }
     result.virtual_ipv6 = config.get_ipv6().map(|address| address.to_string());
     result.tcp_whitelist = config
         .get_tcp_whitelist_config()
@@ -487,6 +490,7 @@ impl NetworkConfigExt for NetworkConfig {
         } else {
             self.secure_mode
                 .as_ref()
+                .filter(|mode| mode.enabled)
                 .and_then(|mode| mode.local_private_key.clone())
                 .filter(|s| !s.is_empty())
         };
@@ -564,22 +568,27 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         if !self.port_forwards.is_empty() {
-            cfg.set_port_forwards(
-                self.port_forwards
-                    .iter()
-                    .filter_map(|pf| {
-                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
-                        Some(PortForwardConfig {
-                            comment: pf.comment.clone(),
-                            rule: PortForwardRule {
-                                bind_addr,
-                                dst_addr,
-                                proto: pf.proto.clone(),
-                            },
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let mut port_forwards = Vec::with_capacity(self.port_forwards.len());
+            for pf in &self.port_forwards {
+                let (bind_addr, dst_addr) = pf.socket_addrs().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid port forward entry: {}:{} -> {}:{}",
+                        pf.bind_ip,
+                        pf.bind_port,
+                        pf.dst_ip,
+                        pf.dst_port
+                    )
+                })?;
+                port_forwards.push(PortForwardConfig {
+                    comment: pf.comment.clone(),
+                    rule: PortForwardRule {
+                        bind_addr,
+                        dst_addr,
+                        proto: pf.proto.clone(),
+                    },
+                });
+            }
+            cfg.set_port_forwards(port_forwards);
         }
 
         if self.enable_vpn_portal == Some(true) {

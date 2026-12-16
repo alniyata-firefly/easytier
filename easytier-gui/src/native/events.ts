@@ -24,6 +24,7 @@ export async function listenGlobalEvents(options: { android: boolean; persist: (
     if (options.android) {
       await add('pre_run_network_instance', () => options.changed())
       await add('post_run_network_instance', payload => onNetworkInstanceChange(normalizeInstanceIdPayload(payload), { passive: true }))
+      await add('vpn_service_config_changed', () => syncMobileVpnService())
       await add('vpn_service_stop', () => syncMobileVpnService())
       for (const event of ['dhcp_ip_changed', 'proxy_cidrs_updated', 'event_lagged']) {
         await add(event, payload => onNetworkInstanceUpdate(normalizeInstanceIdPayload(payload)))

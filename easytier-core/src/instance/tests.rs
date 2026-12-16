@@ -3947,6 +3947,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    from_peer_id: None,
                     src: "10.0.0.2:40000".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -4001,6 +4002,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    from_peer_id: None,
                     src: "10.0.0.2:40001".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -4046,6 +4048,7 @@ virtual_ip = "10.82.0.2/24"
             ingress
                 .submit(
                     crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                        from_peer_id: None,
                         src: "10.0.0.2:40002".parse().unwrap(),
                         dst: destination,
                         initial_acl_packet_size: 16,

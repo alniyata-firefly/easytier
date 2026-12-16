@@ -628,12 +628,10 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
             reason: "stateful is only supported for TCP".to_owned(),
         });
     }
-    if matches!(target.protocol, AclProtocol::Icmp | AclProtocol::Icmpv6)
-        && !target.ports.is_empty()
-    {
+    if !matches!(target.protocol, AclProtocol::Tcp | AclProtocol::Udp) && !target.ports.is_empty() {
         return Err(CompileError::InvalidAclRule {
             rule_id: rule_id.to_owned(),
-            reason: "ICMP protocols do not accept ports".to_owned(),
+            reason: "only TCP and UDP protocols accept ports".to_owned(),
         });
     }
     for port in &target.ports {

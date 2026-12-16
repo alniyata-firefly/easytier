@@ -27,7 +27,7 @@ const presentString = (value: unknown): boolean => typeof value === 'string' && 
 const textValue = (value: unknown) => value == null ? '' : String(value);
 const listValue = (value: unknown) => Array.isArray(value) ? value.filter(entry => typeof entry === 'string').join('\n') : '';
 const integerDraft = (text: string): unknown => !text.trim() ? undefined : /^\d+$/.test(text.trim()) ? Number(text) : text;
-const NETWORK_TRANSPORT_FLAGS = new Set(['enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input', 'disable_encryption']);
+const NETWORK_TRANSPORT_FLAGS = new Set(['enable_udp_fec', 'enable_udp_fec_kcp', 'enable_udp_fec_quic', 'dhcpv6', 'enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input', 'disable_encryption']);
 const RELAY_FLAGS = new Set(['relay_all_peer_rpc', 'disable_relay_data', 'prefer_peer_relay', 'disable_relay_kcp', 'disable_relay_quic', 'enable_relay_foreign_network_kcp', 'enable_relay_foreign_network_quic']);
 
 function OptionalListField({ label, value, onChange, busy, error }: {
@@ -80,7 +80,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
     </label>;
     const textField = (key: string, numeric = false) => <Field label={field(key)} error={errorAt(key)}>
         <TextDraft label={field(key)} value={textValue(value[key])} numeric={numeric} busy={busy}
-            onChange={text => onPatch({ [key]: numeric ? integerDraft(text) : !text && ['tld_dns_zone', 'netns'].includes(key) ? undefined : text })} />
+            onChange={text => onPatch({ [key]: numeric ? integerDraft(text) : !text && ['tld_dns_zone', 'netns', 'dhcp_ipv4_cidr', 'dhcp_ipv6_cidr', 'instance_name'].includes(key) ? undefined : text })} />
     </Field>;
     const listField = (key: string) => <Field label={field(key)} error={errorAt(key)}>
         <TextDraft label={field(key)} value={listValue(value[key])} multiline busy={busy} onChange={text => onPatch({ [key]: nodeList(text) })} />
@@ -135,7 +135,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
             </Field>}
             {supportsUplinkSelection && uplinkMode === 'manual' && <UplinkInterfaces value={Array.isArray(uplink?.interfaces) ? uplink.interfaces.filter((name): name is string => typeof name === 'string') : []}
                 onChange={interfaces => onPatch({ uplink: { mode: 'manual', interfaces } })} load={loadUplinkInventory} busy={busy} error={errorAt('uplink.interfaces')}/>}
-            <div className="form-grid">{textField('dev_name')}{textField('mtu', true)}{textField('instance_name')}{textField('virtual_ipv6')}{textField('dhcp_ipv4_cidr')}{textField('dhcp_ipv6_cidr')}{supportsUplinkSelection && textField('socket_mark', true)}{supportsUplinkSelection && textField('netns')}</div>
+            <div className="form-grid">{textField('dev_name')}{textField('mtu', true)}{textField('instance_name')}{textField('virtual_ipv6')}{mode === 'instance' && textField('dhcp_ipv4_cidr')}{mode === 'instance' && textField('dhcp_ipv6_cidr')}{supportsUplinkSelection && textField('socket_mark', true)}{supportsUplinkSelection && textField('netns')}</div>
             <div className="settings-options">{check('ipv6_public_addr_provider')}</div>
             {value.ipv6_public_addr_provider === true && textField('ipv6_public_addr_prefix')}
             {rateField('instance_recv_bps_limit')}

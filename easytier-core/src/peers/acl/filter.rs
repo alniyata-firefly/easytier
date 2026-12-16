@@ -136,6 +136,10 @@ impl AclFilter {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.acl_enabled.load(Ordering::Relaxed)
+    }
+
     /// Hot reload ACL rules by creating a new processor instance
     /// Preserves connection tracking and rate limiting state across reloads
     /// Now lock-free and doesn't require &mut self!
@@ -144,6 +148,8 @@ impl AclFilter {
 
         let Some(acl_config) = acl_config else {
             self.acl_enabled.store(false, Ordering::Relaxed);
+            self.acl_processor
+                .store(Arc::new(AclProcessor::new(Acl::default())));
             return;
         };
 
@@ -194,8 +200,12 @@ impl AclFilter {
         let payload = packet.payload();
 
         let parsed = parse_ip_packet(payload)?;
-        let (src_port, dst_port) =
-            parse_transport_ports(parsed.protocol, parsed.transport_payload)?;
+        let (src_port, dst_port) = if parsed.is_non_initial_fragment {
+            // Non-initial fragments do not contain transport-layer port headers.
+            (None, None)
+        } else {
+            parse_transport_ports(parsed.protocol, parsed.transport_payload)?
+        };
         let acl_protocol = acl_protocol(parsed.protocol);
 
         let src_groups = packet
@@ -332,8 +342,27 @@ impl AclFilter {
                         if is_in { "inbound" } else { "outbound" },
                         packet.peer_manager_header()
                     );
-                    // allow all unknown packets
-                    return true;
+                    let processor = self.get_processor();
+                    let allowed = if !is_in {
+                        processor.default_action(ChainType::Outbound) != Action::Drop
+                    } else if let Some(parsed) = parse_ip_packet(packet.payload()) {
+                        let is_local_dst = parsed.dst_ip == my_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)
+                            || matches!(parsed.dst_ip, IpAddr::V6(dst) if is_local_ipv6(dst));
+                        let chain = if is_local_dst {
+                            ChainType::Inbound
+                        } else {
+                            ChainType::Forward
+                        };
+                        processor.default_action(chain) != Action::Drop
+                    } else {
+                        processor.default_action(ChainType::Inbound) != Action::Drop
+                            && processor.default_action(ChainType::Forward) != Action::Drop
+                    };
+                    if !allowed {
+                        processor.increment_stat(AclStatKey::PacketsDropped);
+                        processor.increment_stat(AclStatKey::PacketsTotal);
+                    }
+                    return allowed;
                 }
             };
 
@@ -866,5 +895,68 @@ mod tests {
         filter.reload_rules(None);
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn ipv4_non_initial_fragment_and_truncated_packet_fail_closed() {
+        let mut acl = Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    default_action: Action::Drop as i32,
+                    enabled: true,
+                    rules: vec![Rule {
+                        name: "allow-tcp-443".into(),
+                        priority: 100,
+                        enabled: true,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Tcp as i32,
+                        ports: vec!["443".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                group: None,
+            }),
+        };
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&acl));
+
+        // IPv4 non-initial fragment (fragment offset = 1 -> 8 bytes), payload starts with ports 12345 -> 443.
+        let mut frag = vec![0u8; 28];
+        let frag_len = frag.len() as u16;
+        frag[0] = 0x45;
+        frag[2..4].copy_from_slice(&frag_len.to_be_bytes());
+        frag[6..8].copy_from_slice(&0x0001u16.to_be_bytes()); // frag_offset = 1
+        frag[8] = 64;
+        frag[9] = IP_PROTO_TCP;
+        frag[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        frag[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        frag[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        frag[22..24].copy_from_slice(&443u16.to_be_bytes());
+        let local_v4 = Some(Ipv4Addr::new(10, 0, 0, 2));
+        let mut frag_pkt = ZCPacket::new_with_payload(&frag);
+        frag_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            !filter.process_packet_with_acl(&frag_pkt, true, local_v4, |_| false, &TestRoute),
+            "non-initial IPv4 fragment must not spoof TCP port 443"
+        );
+
+        // Truncated IPv4 header (< 20 bytes) must fail-closed under Drop default action.
+        let mut truncated = ZCPacket::new_with_payload(&[0x45, 0x00, 0x00, 0x08]);
+        truncated.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            !filter.process_packet_with_acl(&truncated, true, local_v4, |_| false, &TestRoute),
+            "truncated packet must follow chain default Drop action"
+        );
+
+        // Under Allow default action, truncated packet follows default Allow.
+        acl.acl_v1.as_mut().unwrap().chains[0].default_action = Action::Allow as i32;
+        filter.reload_rules(Some(&acl));
+        assert!(
+            filter.process_packet_with_acl(&truncated, true, local_v4, |_| false, &TestRoute),
+            "truncated packet must follow chain default Allow action"
+        );
     }
 }

@@ -28,7 +28,14 @@ use sea_orm::{
     SqlxSqliteConnector, TransactionTrait as _, sea_query::OnConflict,
 };
 use sea_orm_migration::MigratorTrait as _;
-use sqlx::{Sqlite, SqlitePool, migrate::MigrateDatabase as _, types::chrono};
+use sqlx::{
+    Sqlite, SqlitePool,
+    migrate::MigrateDatabase as _,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
+    types::chrono,
+};
+use std::str::FromStr as _;
+use std::time::Duration;
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -275,10 +282,17 @@ impl Db {
         }
         restrict_database_file_permissions(db_path)?;
 
+        let mut options = SqliteConnectOptions::from_str(db_path)?
+            .busy_timeout(Duration::from_secs(5));
+        if db_path != ":memory:" {
+            options = options
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal);
+        }
         let db = sqlx::pool::PoolOptions::new()
             .max_lifetime(None)
             .idle_timeout(None)
-            .connect(db_path)
+            .connect_with(options)
             .await?;
 
         Ok(db)

@@ -23,8 +23,8 @@ use crate::{
 pub const TCP_MTU_BYTES: usize = 2000;
 
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
-    if buf.capacity() < min_size {
-        buf.reserve(max_size);
+    if buf.capacity().saturating_sub(buf.len()) < min_size {
+        buf.reserve(max_size.max(min_size));
     }
 }
 
@@ -110,12 +110,11 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
+            let needed = TCP_TUNNEL_HEADER_SIZE + *this.max_packet_size;
+            let spare_min = needed.saturating_sub(this.buf.len()).max(1);
+            reserve_buf(this.buf, spare_min, needed * 2);
 
-            let cap = this.buf.capacity() - this.buf.len();
-            let buf = this.buf.chunk_mut().as_mut_ptr();
-            let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            let mut buf = ReadBuf::new(buf);
+            let mut buf = ReadBuf::uninit(this.buf.spare_capacity_mut());
 
             let ret = ready!(this.reader.as_mut().poll_read(cx, &mut buf));
             let len = buf.filled().len();

@@ -273,12 +273,11 @@ const editNetwork = async () => {
 
     try {
         let ret = await props.api.get_network_config(instanceId.value!);
-        console.debug("editNetwork", ret);
         currentNetworkConfig.value = ret;
         isEditingNetwork.value = true; // Switch to editing mode instead
     } catch (e: any) {
         console.error(e);
-        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to edit network, error: ' + JSON.stringify(e.response.data), life: 2000 });
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to edit network, error: ' + JSON.stringify(e?.response?.data ?? e?.message ?? String(e)), life: 2000 });
         return;
     }
 }
@@ -338,7 +337,7 @@ const exportConfig = async () => {
         exportTomlFile(tomlConfig ?? '', instanceId.value + '.toml');
     } catch (e: any) {
         console.error(e);
-        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to export network config, error: ' + JSON.stringify(e.response.data), life: 2000 });
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to export network config, error: ' + JSON.stringify(e?.response?.data ?? e?.message ?? String(e)), life: 2000 });
         return;
     }
 }

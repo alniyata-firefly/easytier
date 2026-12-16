@@ -340,6 +340,7 @@ impl WgPeerData {
                     "Failed to prepare routine packet for WireGuard endpoint: {:?}",
                     e
                 );
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
             TunnResult::Done => {
                 // Sleep for a bit

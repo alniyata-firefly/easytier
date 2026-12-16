@@ -55,13 +55,28 @@ where
         _: BaseController,
         request: GetConfigRequest,
     ) -> rpc_types::error::Result<GetConfigResponse> {
-        let config = self
-            .instance(request.instance.as_ref())?
+        let instance = self.instance(request.instance.as_ref())?;
+        let config = instance
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
+        let read_only = self.resolver.is_read_only(instance.instance_id());
+        let mut network_config = network_config_from_toml(&config);
+        let toml_config = if read_only {
+            network_config.network_secret = None;
+            if let Some(secure_mode) = network_config.secure_mode.as_mut() {
+                secure_mode.local_private_key = None;
+            }
+            network_config.managed_credentials.clear();
+            if let Some(portal) = network_config.vpn_portal_config.as_mut() {
+                portal.wireguard_private_key = None;
+            }
+            config.dump_redacted()
+        } else {
+            config.dump()
+        };
         Ok(GetConfigResponse {
-            config: Some(network_config_from_toml(&config)),
-            toml_config: config.dump(),
+            config: Some(network_config),
+            toml_config,
         })
     }
 }

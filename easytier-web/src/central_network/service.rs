@@ -319,9 +319,25 @@ impl CentralNetworkService {
             .await;
         for machine in [&result.old_machine_id, &result.new_machine_id] {
             if let Ok(machine) = Uuid::parse_str(machine) {
-                self.client_manager
-                    .invalidate_applied_config_revision(user_id, machine)
-                    .await;
+                if let Ok(Some(revision)) = self
+                    .db
+                    .get_managed_config_revision((user_id, machine))
+                    .await
+                {
+                    self.client_manager
+                        .notify_published_config_revision(user_id, machine, &revision)
+                        .await;
+                } else {
+                    self.client_manager
+                        .invalidate_applied_config_revision(user_id, machine)
+                        .await;
+                }
+                if machine.to_string() == result.old_machine_id
+                    && result.old_machine_id != result.new_machine_id
+                {
+                    self.client_manager
+                        .clear_managed_runtime_state(user_id, machine);
+                }
                 self.publication_errors
                     .write()
                     .await
@@ -595,73 +611,110 @@ impl CentralNetworkService {
         machine_id: Uuid,
         block: bool,
     ) -> Result<bool, CentralNetworkServiceError> {
+        let stop_wait = {
+            let _mutation = self.mutation_lock.lock().await;
+            if let Some(session) = self
+                .client_manager
+                .get_session_by_machine_id(user_id, &machine_id)
+                && session.management_access_valid().await
+            {
+                let owned = self
+                    .db
+                    .central_owned_runtime_configs(user_id, machine_id)
+                    .await?;
+                if !owned.is_empty() {
+                    let (revision, _) = self
+                        .db
+                        .publish_central_device_configs(user_id, machine_id, Vec::new())
+                        .await?;
+                    self.client_manager
+                        .notify_published_config_revision(user_id, machine_id, &revision)
+                        .await;
+                    Some((session, owned, revision))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let mut stop_context: Option<(std::collections::HashSet<Uuid>, String)> = None;
+        if let Some((session, owned, revision)) = stop_wait {
+            let owned_ids = owned
+                .iter()
+                .map(|config| config.instance_id)
+                .collect::<std::collections::HashSet<_>>();
+            let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if !session.is_running()
+                        || !session.management_access_valid().await
+                        || !self
+                            .client_manager
+                            .get_session_by_machine_id(user_id, &machine_id)
+                            .is_some_and(|current| Arc::ptr_eq(&current, &session))
+                    {
+                        return Err(CentralNetworkServiceError::Conflict(
+                            "device disconnected before its managed instances stopped".into(),
+                        ));
+                    }
+                    if session.applied_config_revision().await.as_deref() == Some(&revision) {
+                        let running = self
+                            .client_manager
+                            .get_rpc_client((user_id, machine_id))
+                            .ok_or_else(|| {
+                                CentralNetworkServiceError::Conflict("device disconnected".into())
+                            })?
+                            .list_network_instance(
+                                easytier::proto::rpc_types::controller::BaseController::default(),
+                                easytier::proto::api::manage::ListNetworkInstanceRequest::default(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                CentralNetworkServiceError::Conflict(error.to_string())
+                            })?;
+                        if !owned
+                            .iter()
+                            .any(|config| running.inst_ids.contains(&config.instance_id.into()))
+                        {
+                            return Ok(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(CentralNetworkServiceError::Conflict(
+                    "timed out waiting for managed instances to stop".into(),
+                ))
+            });
+            if let Err(error) = stopped {
+                let _mutation = self.mutation_lock.lock().await;
+                self.publish_user(user_id).await;
+                return Err(error);
+            }
+            stop_context = Some((owned_ids, revision));
+        }
+
         let _mutation = self.mutation_lock.lock().await;
-        if let Some(session) = self
-            .client_manager
-            .get_session_by_machine_id(user_id, &machine_id)
-            && session.management_access_valid().await
-        {
-            let owned = self
+        if let Some((owned_ids, stop_revision)) = stop_context {
+            let current_revision = self
+                .db
+                .get_managed_config_revision((user_id, machine_id))
+                .await?;
+            let current_owned = self
                 .db
                 .central_owned_runtime_configs(user_id, machine_id)
                 .await?;
-            if !owned.is_empty() {
-                let (revision, _) = self
-                    .db
-                    .publish_central_device_configs(user_id, machine_id, Vec::new())
-                    .await?;
-                self.client_manager
-                    .invalidate_applied_config_revision(user_id, machine_id)
-                    .await;
-                let stopped = tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        if !session.is_running()
-                            || !session.management_access_valid().await
-                            || !self
-                                .client_manager
-                                .get_session_by_machine_id(user_id, &machine_id)
-                                .is_some_and(|current| Arc::ptr_eq(&current, &session))
-                        {
-                            return Err(CentralNetworkServiceError::Conflict(
-                                "device disconnected before its managed instances stopped".into(),
-                            ));
-                        }
-                        if session.applied_config_revision().await.as_deref() == Some(&revision) {
-                            let running = self.client_manager
-                                .get_rpc_client((user_id, machine_id))
-                                .ok_or_else(|| CentralNetworkServiceError::Conflict("device disconnected".into()))?
-                                .list_network_instance(
-                                    easytier::proto::rpc_types::controller::BaseController::default(),
-                                    easytier::proto::api::manage::ListNetworkInstanceRequest::default(),
-                                ).await
-                                .map_err(|error| {
-                                    CentralNetworkServiceError::Conflict(error.to_string())
-                                })?;
-                            if !owned.iter().any(|config| {
-                                running
-                                    .inst_ids
-                                    .contains(&config.instance_id.into())
-                            }) {
-                                return Ok(());
-                            }
-                            // A restored/failed instance can outlive an older
-                            // heartbeat's applied acknowledgement. Keep the
-                            // device and its intent until the actual Core list
-                            // is clear, within this operation's existing deadline.
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CentralNetworkServiceError::Conflict(
-                        "timed out waiting for managed instances to stop".into(),
-                    ))
-                });
-                if let Err(error) = stopped {
-                    self.publish_user(user_id).await;
-                    return Err(error);
-                }
+            if current_revision.as_deref() != Some(stop_revision.as_str())
+                || current_owned
+                    .iter()
+                    .any(|config| !owned_ids.contains(&config.instance_id))
+            {
+                return Err(CentralNetworkServiceError::Conflict(
+                    "device membership changed while deleting".into(),
+                ));
             }
         }
         let deleted = match self
@@ -1561,13 +1614,13 @@ impl CentralNetworkService {
                 .publish_central_device_configs(user_id, device_id, configs)
                 .await
             {
-                Ok((_, true)) => {
+                Ok((revision, true)) => {
                     self.publication_errors
                         .write()
                         .await
                         .remove(&(user_id, Some(device_id)));
                     self.client_manager
-                        .invalidate_applied_config_revision(user_id, device_id)
+                        .notify_published_config_revision(user_id, device_id, &revision)
                         .await
                 }
                 Ok((_, false)) => {

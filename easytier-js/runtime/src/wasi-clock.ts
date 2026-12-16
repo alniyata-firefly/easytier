@@ -70,7 +70,10 @@ export class WasiClock {
     });
     this.interruptPoll = undefined;
     if (resolution === "timer") {
-      this.nowNanos = selected.deadlineNanos;
+      this.nowNanos =
+        boundedWait < waitMillis
+          ? this.nowNanos + BigInt(boundedWait) * NANOS_PER_MILLI
+          : selected.deadlineNanos;
       this.syncWallClock();
     }
     this.writeClockEvent(eventsPointer, selected.userdata);

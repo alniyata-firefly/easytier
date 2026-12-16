@@ -399,12 +399,16 @@ impl Peer {
         Ok(None)
     }
 
+    pub fn has_no_conns(&self) -> bool {
+        self.conns.is_empty()
+    }
+
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
         let has_key = self.conns.contains_key(conn_id);
         if !has_key {
             return Err(Error::NotFound);
         }
-        self.close_event_sender.send(*conn_id).await.unwrap();
+        let _ = self.close_event_sender.send(*conn_id).await;
         Ok(())
     }
 

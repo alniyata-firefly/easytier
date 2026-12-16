@@ -25,6 +25,14 @@ where
     Ok(String::new())
 }
 
+#[cfg(not(feature = "management"))]
+pub(super) fn node_config_redacted<H>(_instance: &CoreInstance<H>) -> anyhow::Result<String>
+where
+    H: CoreInstanceHost,
+{
+    Ok(String::new())
+}
+
 #[cfg(feature = "management")]
 pub(super) fn node_config<H>(instance: &CoreInstance<H>) -> anyhow::Result<String>
 where
@@ -36,4 +44,17 @@ where
         .toml_config()
         .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))
         .map(|config| config.dump())
+}
+
+#[cfg(feature = "management")]
+pub(super) fn node_config_redacted<H>(instance: &CoreInstance<H>) -> anyhow::Result<String>
+where
+    H: CoreInstanceHost,
+{
+    use crate::config::toml::ConfigLoader as _;
+
+    instance
+        .toml_config()
+        .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))
+        .map(|config| config.dump_redacted())
 }

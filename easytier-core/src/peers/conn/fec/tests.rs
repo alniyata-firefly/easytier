@@ -584,3 +584,68 @@ async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     assert!(fec.state.lock().rx.is_none());
     assert!(sender.send(source(2, 32)).await.is_err());
 }
+
+#[test]
+fn unauthenticated_repair_large_jump_does_not_evict_valid_source() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[FEATURE.to_owned()]);
+    let now = Instant::now();
+
+    let s10 = fec
+        .receive(wire::wrap_source(10, &source(10, 32)), now)
+        .expect("initial source 10 must decode");
+    fec.commit_authenticated(s10.meta, now);
+
+    // Spoofed/unauthenticated repair packet far ahead of window must not evict valid state.
+    assert!(
+        fec.receive(wire::wrap_repair(10_000, 2, 0, &[0xaa; 34]), now)
+            .is_none()
+    );
+
+    let s11 = fec
+        .receive(wire::wrap_source(11, &source(11, 32)), now)
+        .expect("subsequent source 11 must still decode after spoofed repair");
+    fec.commit_authenticated(s11.meta, now);
+
+    // Source 10 replay must still be deduplicated (delivery window was not evicted).
+    assert!(
+        fec.receive(wire::wrap_source(10, &source(10, 32)), now)
+            .is_none()
+    );
+}
+
+#[test]
+fn authenticated_source_large_jump_commits_and_deduplicates() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[FEATURE.to_owned()]);
+    let now = Instant::now();
+
+    let s10 = fec
+        .receive(wire::wrap_source(10, &source(10, 32)), now)
+        .expect("source 10 must decode");
+    fec.commit_authenticated(s10.meta, now);
+
+    // Legitimate authenticated source after a long pause / large sequence gap must commit cleanly.
+    let s10000 = fec
+        .receive(wire::wrap_source(10_000, &source(12, 32)), now)
+        .expect("authenticated source after large jump must decode");
+    fec.commit_authenticated(s10000.meta, now);
+
+    // Replayed block 10_000 must now be deduplicated.
+    assert!(
+        fec.receive(wire::wrap_source(10_000, &source(12, 32)), now)
+            .is_none()
+    );
+}

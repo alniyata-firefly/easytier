@@ -250,6 +250,14 @@ impl Decoder {
         let Some(last) = first.checked_add((count - 1) as u64) else {
             return;
         };
+        // Repair frames are decoded before AEAD verification of recovered payloads.
+        // Reject unauthenticated repair frames that attempt to jump the window far ahead
+        // and evict live source symbols.
+        if let Some(highest) = self.highest
+            && last > highest.saturating_add((RECEIVE_WINDOW * 2) as u64)
+        {
+            return;
+        }
         if !self.advance(last)
             || first
                 < self

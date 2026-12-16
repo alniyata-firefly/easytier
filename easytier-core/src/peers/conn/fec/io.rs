@@ -142,7 +142,6 @@ async fn writer<F: TunnelFilter + 'static>(
             }
             let next_deadline = tx.deadline().into_iter().chain(fec.deadline()).min();
             let packet = tokio::select! {
-                biased;
                 _ = deadline(next_deadline) => continue,
                 _ = fec.writer_wake.notified() => continue,
                 packet = receiver.recv() => match packet {
@@ -197,8 +196,11 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
             if this.fec.closed() {
                 return Poll::Ready(None);
             }
-            if let Some(packet) = this.fec.take_received(Instant::now()) {
-                if let Some(result) = this.filter.after_received(Ok(packet)) {
+            if let Some(pending) = this.fec.take_received(Instant::now()) {
+                if let Some(result) = this.filter.after_received(Ok(pending.packet)) {
+                    if result.is_ok() {
+                        this.fec.commit_authenticated(pending.meta, Instant::now());
+                    }
                     return Poll::Ready(Some(result));
                 }
                 continue;
@@ -208,14 +210,16 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
                     // Classify before any peer filter, even while handshaking.
                     // A framed datagram may overtake the last plain handshake;
                     // changing the parser with activation would misread it.
-                    let packet = if wire::classify(&packet) == wire::FrameKind::Plain {
-                        Some(packet)
-                    } else {
-                        this.fec.receive(packet, Instant::now())
-                    };
-                    if let Some(packet) = packet
-                        && let Some(result) = this.filter.after_received(Ok(packet))
+                    if wire::classify(&packet) == wire::FrameKind::Plain {
+                        if let Some(result) = this.filter.after_received(Ok(packet)) {
+                            return Poll::Ready(Some(result));
+                        }
+                    } else if let Some(pending) = this.fec.receive(packet, Instant::now())
+                        && let Some(result) = this.filter.after_received(Ok(pending.packet))
                     {
+                        if result.is_ok() {
+                            this.fec.commit_authenticated(pending.meta, Instant::now());
+                        }
                         return Poll::Ready(Some(result));
                     }
                 }

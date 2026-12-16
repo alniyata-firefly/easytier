@@ -138,9 +138,12 @@ export class PeriodicTask {
 
     _runTaskHelper(nextInterval: number) {
         this.timer = setTimeout(async () => {
-            if (this.task) {
-                await this.task();
-                this._runTaskHelper(this.interval);
+            const currentTask = this.task;
+            if (currentTask) {
+                await currentTask();
+                if (this.task) {
+                    this._runTaskHelper(this.interval);
+                }
             }
         }, nextInterval);
     }

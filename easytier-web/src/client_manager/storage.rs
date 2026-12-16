@@ -147,6 +147,14 @@ impl Storage {
         }
     }
 
+    pub(super) fn remove_managed_runtime_state(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+    ) {
+        self.0.managed_runtime_states.remove(&(user_id, machine_id));
+    }
+
     fn current_managed_runtime_state(
         &self,
         user_id: UserIdInDb,

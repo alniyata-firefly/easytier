@@ -17,7 +17,7 @@ mod users;
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::extract::Path;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self as axum_mw, Next};
 use axum::response::Response;
 use axum::routing::{delete, post};
@@ -353,7 +353,13 @@ impl RestfulServer {
 
         // Token-authenticated management routes that bypass session auth.
         let internal_app = if self.webhook_config.has_internal_auth() {
-            let internal_token = self.webhook_config.internal_auth_token.clone().unwrap();
+            let internal_token = self
+                .webhook_config
+                .internal_auth_token
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
             let internal_routes = Router::new()
                 .route(
                     "/api/internal/sessions",
@@ -421,7 +427,8 @@ impl RestfulServer {
             }))
             .layer(Extension(self.feature_flags.clone()))
             .layer(auth_layer)
-            .layer(tower_http::cors::CorsLayer::very_permissive())
+            .layer(axum_mw::from_fn(secure_cookie_on_https_middleware))
+            .layer(build_cors_layer(self.oidc_config.frontend_base_url.as_deref()))
             .layer(compression_layer);
 
         if let Some(internal_routes) = internal_app {
@@ -473,25 +480,277 @@ impl RestfulServer {
     }
 }
 
+fn build_cors_layer(oidc_frontend_base_url: Option<&str>) -> tower_http::cors::CorsLayer {
+    let mut origins = Vec::new();
+    if let Some(base) = oidc_frontend_base_url
+        && let Ok(url) = url::Url::parse(base)
+        && let Ok(value) = HeaderValue::from_str(&url.origin().ascii_serialization())
+    {
+        origins.push(value);
+    }
+    if let Ok(raw) = std::env::var("ET_CORS_ALLOWED_ORIGINS") {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || trimmed == "*" {
+                continue;
+            }
+            if let Ok(url) = url::Url::parse(trimmed)
+                && let Ok(value) = HeaderValue::from_str(&url.origin().ascii_serialization())
+                && !origins.contains(&value)
+            {
+                origins.push(value);
+            }
+        }
+    }
+    let layer = tower_http::cors::CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+            header::HeaderName::from_static("x-internal-auth"),
+        ]);
+    if origins.is_empty() {
+        layer
+    } else {
+        layer.allow_origin(origins).allow_credentials(true)
+    }
+}
+
+fn request_is_https(req: &Request<axum::body::Body>) -> bool {
+    if std::env::var("ET_COOKIE_SECURE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    if req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    req.headers()
+        .get(header::FORWARDED)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .any(|part| part.trim().eq_ignore_ascii_case("proto=https"))
+        })
+}
+
+async fn secure_cookie_on_https_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let is_https = request_is_https(&req);
+    let mut response = next.run(req).await;
+    if is_https {
+        let mut updated = Vec::new();
+        for value in response.headers().get_all(header::SET_COOKIE) {
+            if let Ok(raw) = value.to_str() {
+                let has_secure = raw
+                    .split(';')
+                    .skip(1)
+                    .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
+                if has_secure {
+                    updated.push(value.clone());
+                } else if let Ok(with_secure) = HeaderValue::from_str(&format!("{raw}; Secure")) {
+                    updated.push(with_secure);
+                } else {
+                    updated.push(value.clone());
+                }
+            } else {
+                updated.push(value.clone());
+            }
+        }
+        if !updated.is_empty() {
+            response.headers_mut().remove(header::SET_COOKIE);
+            for value in updated {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+        }
+    }
+    response
+}
+
 /// Middleware that validates X-Internal-Auth for token-authenticated routes.
 async fn internal_auth_middleware(
     expected_token: String,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    use subtle::ConstantTimeEq as _;
+
+    if expected_token.is_empty() {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"error":"unauthorized: internal auth token is not configured"}"#,
+            ))
+            .unwrap();
+    }
+
     let auth_header = req
         .headers()
         .get("X-Internal-Auth")
         .and_then(|v| v.to_str().ok());
 
-    match auth_header {
-        Some(token) if token == expected_token => next.run(req).await,
-        _ => Response::builder()
+    let authorized = auth_header.is_some_and(|token| {
+        token.len() == expected_token.len()
+            && bool::from(token.as_bytes().ct_eq(expected_token.as_bytes()))
+    });
+
+    if authorized {
+        next.run(req).await
+    } else {
+        Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 r#"{"error":"unauthorized: invalid or missing X-Internal-Auth header"}"#,
             ))
-            .unwrap(),
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod security_middleware_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    #[test]
+    fn request_is_https_detects_forwarded_headers() {
+        let plain = Request::builder().uri("/").body(axum::body::Body::empty()).unwrap();
+        assert!(!request_is_https(&plain));
+
+        let xfp = Request::builder()
+            .uri("/")
+            .header("x-forwarded-proto", "https, http")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_is_https(&xfp));
+
+        let fwd = Request::builder()
+            .uri("/")
+            .header(header::FORWARDED, "for=192.0.2.1;proto=https;by=203.0.113.43")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_is_https(&fwd));
+    }
+
+    #[tokio::test]
+    async fn internal_auth_rejects_empty_and_mismatched_tokens() {
+        let app_empty = Router::new()
+            .route("/internal", get(|| async { StatusCode::OK }))
+            .layer(axum_mw::from_fn(|req, next| {
+                internal_auth_middleware(String::new(), req, next)
+            }));
+        let resp = app_empty
+            .oneshot(
+                Request::builder()
+                    .uri("/internal")
+                    .header("X-Internal-Auth", "")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let app_token = Router::new()
+            .route("/internal", get(|| async { StatusCode::OK }))
+            .layer(axum_mw::from_fn(|req, next| {
+                internal_auth_middleware("secret-123".to_string(), req, next)
+            }));
+        let bad = app_token
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal")
+                    .header("X-Internal-Auth", "wrong")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+        let ok = app_token
+            .oneshot(
+                Request::builder()
+                    .uri("/internal")
+                    .header("X-Internal-Auth", "secret-123")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn secure_cookie_middleware_appends_secure_only_on_https() {
+        let app = Router::new()
+            .route(
+                "/login",
+                post(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::SET_COOKIE, "id=abc; HttpOnly; SameSite=Lax; Path=/")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .layer(axum_mw::from_fn(secure_cookie_on_https_middleware));
+
+        let http_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/login")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let http_cookie = http_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!http_cookie.contains("Secure"));
+
+        let https_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/login")
+                    .header("x-forwarded-proto", "https")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let https_cookie = https_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(https_cookie.contains("; Secure"));
     }
 }

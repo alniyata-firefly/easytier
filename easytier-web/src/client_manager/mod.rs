@@ -288,7 +288,11 @@ impl ClientManager {
                     );
                     session.serve(tunnel).await;
                     let session = Arc::new(session);
-                    sessions.insert(client_url, session.clone());
+                    if let Some(previous) = sessions.insert(client_url, session.clone()) {
+                        tokio::spawn(async move {
+                            previous.stop().await;
+                        });
+                    }
                     session.mark_route_ready();
                 }
             }
@@ -439,6 +443,8 @@ impl ClientManager {
         if !self.webhook_config.uses_local_device_tokens() {
             self.disconnect_session_by_machine_id(user_id, &machine_id)
                 .await;
+            self.storage
+                .remove_managed_runtime_state(user_id, machine_id);
             return Ok(());
         }
         let tokens = self
@@ -458,6 +464,10 @@ impl ClientManager {
             .db()
             .delete_revoked_device_access_tokens(user_id, machine_id, &disconnected_ids)
             .await?;
+        if self.get_session_by_machine_id(user_id, &machine_id).is_none() {
+            self.storage
+                .remove_managed_runtime_state(user_id, machine_id);
+        }
         Ok(())
     }
 
@@ -561,6 +571,28 @@ impl ClientManager {
             }
         }
         Ok(())
+    }
+
+    pub async fn notify_published_config_revision(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+        revision: &str,
+    ) {
+        self.storage
+            .invalidate_managed_runtime_state(user_id, machine_id);
+        if let Some(session) = self.get_session_by_machine_id(user_id, &machine_id) {
+            session
+                .notify_managed_runtime_state_changed(user_id, machine_id, Some(revision))
+                .await;
+        }
+    }
+
+    pub fn clear_managed_runtime_state(&self, user_id: UserIdInDb, machine_id: uuid::Uuid) {
+        if self.get_session_by_machine_id(user_id, &machine_id).is_none() {
+            self.storage
+                .remove_managed_runtime_state(user_id, machine_id);
+        }
     }
 
     pub async fn invalidate_applied_config_revision(

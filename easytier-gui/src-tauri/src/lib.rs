@@ -237,13 +237,13 @@ async fn get_local_vpn_status(
     validated_local_vpn_status(app).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 static GUI_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 static GUI_EXIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 async fn stop_local_instances() -> anyhow::Result<()> {
     let manager = INSTANCE_MANAGER.write().await.take();
     drop(RPC_SERVER.lock().await.take());
@@ -1513,10 +1513,10 @@ mod manager {
                 .await
         }
 
-        async fn post_stop_network_instances(&self, _ids: &[uuid::Uuid]) -> Result<(), String> {
+        async fn post_stop_network_instances(&self, ids: &[uuid::Uuid]) -> Result<(), String> {
             let client_manager = get_client_manager!()?;
             client_manager
-                .post_stop_network_instances_hook(&manager::GuiHost(self.app.clone()))
+                .post_stop_network_instances_hook(&manager::GuiHost(self.app.clone()), ids)
                 .await
         }
     }
@@ -1727,12 +1727,11 @@ pub fn run_gui() -> std::process::ExitCode {
         // Its elevated child must not compete for the same D-Bus name.
         if !uses_user_tray() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                app.webview_windows()
-                    .values()
-                    .next()
-                    .expect("Sorry, no window found")
-                    .set_focus()
-                    .expect("Can't Bring Window to Focus");
+                if let Some(window) = app.webview_windows().values().next() {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }));
         }
     }
@@ -1856,7 +1855,7 @@ pub fn run_gui() -> std::process::ExitCode {
         .unwrap();
 
     app.run(|_app, _event| {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "android"))]
         if let tauri::RunEvent::ExitRequested { api, code, .. } = _event {
             use std::sync::atomic::Ordering;
 

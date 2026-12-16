@@ -10,6 +10,20 @@ import { normalizeAclAddress } from '../lib/acl-address';
 
 const blankRule = (): AclPolicyRule => ({ id: uuidv4(), name: '', enabled: true, action: 'allow', sources: [{ type: 'all' }], destinations: [{ type: 'all' }], protocols: [{ protocol: 'any', ports: [], stateful: false }] });
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
+function CsvDraftInput({ ariaLabel, values, onChange, required }: { ariaLabel: string; values: string[]; onChange: (values: string[]) => void; required?: boolean }) {
+    const joined = values.join(', ');
+    const [draft, setDraft] = useState(joined);
+    const focused = useRef(false);
+    useEffect(() => { if (!focused.current) setDraft(joined); }, [joined]);
+    return <input aria-label={ariaLabel} className="mono" value={draft} required={required}
+        onFocus={() => { focused.current = true; }}
+        onBlur={() => { focused.current = false; setDraft(values.filter(Boolean).join(', ')); }}
+        onChange={event => {
+            const text = event.target.value;
+            setDraft(text);
+            onChange(text.split(',').map(item => item.trim()).filter(Boolean));
+        }} />;
+}
 function SelectorEditor({ label, values, destination, members, onChange }: { label: string; values: AclSelector[]; destination?: boolean; members: CentralNetworkMember[]; onChange: (values: AclSelector[]) => void }) {
     const { t } = useTranslation('networks');
     const update = (index: number, next: AclSelector) => onChange(values.map((value, at) => at === index ? next : value));
@@ -21,7 +35,7 @@ function SelectorEditor({ label, values, destination, members, onChange }: { lab
             }}><option value="all">{t('acl.allMembers')}</option><option value="member" disabled={!members.length}>{t('acl.member')}</option>{destination ? <><option value="address">{t('acl.address')}</option><option value="subnet" disabled={!members.length}>{t('acl.subnet')}</option></> : <option value="group">{t('acl.groupSelector')}</option>}</select></Field>
             {(value.type === 'member' || value.type === 'subnet') && <Field label={t('acl.selectorMember', { label, index: index + 1 })}><select aria-label={t('acl.selectorMember', { label, index: index + 1 })} value={value.member_id} onChange={event => update(index, { ...value, member_id: event.target.value })}><option value="" disabled>{t('acl.chooseMember')}</option>{members.map(member => <option key={member.member_id} value={member.member_id}>{memberName(member)}</option>)}</select></Field>}
             {value.type === 'group' && <Field label={t('acl.groupName')}><input aria-label={t('acl.selectorGroup', { label, index: index + 1 })} value={value.name} onChange={event => update(index, { ...value, name: event.target.value })} required /></Field>}
-            {(value.type === 'subnet' || value.type === 'address') && <Field label={t('acl.cidrs')}><input aria-label={t('acl.selectorCidrs', { label, index: index + 1 })} className="mono" value={value.cidrs.join(', ')} onChange={event => update(index, { ...value, cidrs: event.target.value.split(',').map(item => item.trim()) })} required /></Field>}
+            {(value.type === 'subnet' || value.type === 'address') && <Field label={t('acl.cidrs')}><CsvDraftInput ariaLabel={t('acl.selectorCidrs', { label, index: index + 1 })} values={value.cidrs} onChange={cidrs => update(index, { ...value, cidrs })} required /></Field>}
             <Button tone="ghost" aria-label={t('acl.removeSelector', { label, index: index + 1 })} icon="close" disabled={values.length === 1} onClick={() => onChange(values.filter((_, at) => at !== index))} />
         </div>)}
         <Button tone="ghost" icon="plus" onClick={() => onChange([...values, { type: 'all' }])}>{t('acl.addSelector', { label })}</Button>
@@ -60,16 +74,22 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
         }
         try {
             for (const selector of editor.destinations) {
-                if (selector.type === 'address') selector.cidrs.filter(value => value.trim()).forEach(normalizeAclAddress);
+                if (selector.type === 'address' || selector.type === 'subnet') {
+                    selector.cidrs.filter(value => value.trim()).forEach(normalizeAclAddress);
+                }
             }
         } catch { setEditorError(new NetworkValidationError('acl.validation.address')); return; }
         for (const protocol of editor.protocols) {
-            for (const port of splitList(protocol.ports.join(','))) {
+            const ports = splitList(protocol.ports.join(','));
+            if (protocol.protocol !== 'tcp' && protocol.protocol !== 'udp' && ports.length > 0) {
+                setEditorError(new NetworkValidationError('acl.validation.port', { port: ports[0] })); return;
+            }
+            for (const port of ports) {
                 const [start, end = start] = port.split('-').map(Number);
                 if (!/^\d+(?:-\d+)?$/.test(port) || !Number.isInteger(start) || start <= 0 || end < start || end > 65535) { setEditorError(new NetworkValidationError('acl.validation.port', { port })); return; }
             }
         }
-        const normalized: AclPolicyRule = { ...editor, name: editor.name.trim(), sources: editor.sources.map(selector => selector.type === 'group' ? { ...selector, name: selector.name.trim() } : selector), destinations: editor.destinations.map(selector => selector.type === 'address' ? { ...selector, cidrs: [...new Set(selector.cidrs.filter(value => value.trim()).map(normalizeAclAddress))] } : selector.type === 'subnet' ? { ...selector, cidrs: selector.cidrs.map(value => value.trim()).filter(Boolean) } : selector), protocols: editor.protocols.map(protocol => ({ ...protocol, ports: splitList(protocol.ports.join(',')) })) };
+        const normalized: AclPolicyRule = { ...editor, name: editor.name.trim(), sources: editor.sources.map(selector => selector.type === 'group' ? { ...selector, name: selector.name.trim() } : selector), destinations: editor.destinations.map(selector => selector.type === 'address' || selector.type === 'subnet' ? { ...selector, cidrs: [...new Set(selector.cidrs.filter(value => value.trim()).map(normalizeAclAddress))] } : selector), protocols: editor.protocols.map(protocol => ({ ...protocol, ports: protocol.protocol === 'tcp' || protocol.protocol === 'udp' ? splitList(protocol.ports.join(',')) : [] })) };
         mutate({ ...policy, rules: editingId ? policy.rules.map(rule => rule.id === editingId ? normalized : rule) : [...policy.rules, normalized] }); setEditor(null);
     };
     const save = async () => {
@@ -111,14 +131,14 @@ export function AclPolicyPanel({ api, networkId, members, onChanged }: { api: Ap
                 <SelectorEditor label={t('acl.destination')} values={editor.destinations} destination members={members} onChange={destinations => setEditor({ ...editor, destinations })} />
                 <fieldset className="rule-section"><legend>{t('acl.protocols')}</legend>{editor.protocols.map((protocol, index) => <div className="protocol-row" key={index}>
                     <Field label={t('acl.protocolIndex', { index: index + 1 })}><select aria-label={t('acl.protocolIndex', { index: index + 1 })} value={protocol.protocol} onChange={event => { const next = event.target.value as AclProtocolTarget['protocol']; updateProtocol(index, { protocol: next, ports: next === 'icmp' || next === 'icmpv6' || next === 'any' ? [] : protocol.ports, stateful: next === 'tcp' ? protocol.stateful : false }); }}><option value="any">{t('acl.anyProtocol')}</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></Field>
-                    {(protocol.protocol === 'tcp' || protocol.protocol === 'udp' || (protocol.protocol === 'any' && protocol.ports.length > 0)) && <Field label={t('acl.ports')}><input aria-label={t('acl.protocolPorts', { index: index + 1 })} className="mono" value={protocol.ports.join(', ')} onChange={event => updateProtocol(index, { ports: event.target.value.split(',').map(value => value.trim()) })} /></Field>}
+                    {(protocol.protocol === 'tcp' || protocol.protocol === 'udp') && <Field label={t('acl.ports')}><CsvDraftInput ariaLabel={t('acl.protocolPorts', { index: index + 1 })} values={protocol.ports} onChange={ports => updateProtocol(index, { ports })} /></Field>}
                     {protocol.protocol === 'tcp' && <label className="check-row"><input type="checkbox" checked={protocol.stateful} onChange={event => updateProtocol(index, { stateful: event.target.checked })} /><span>{t('acl.stateful')}</span></label>}
                     <Button tone="ghost" icon="close" aria-label={t('acl.removeProtocol', { index: index + 1 })} disabled={editor.protocols.length === 1} onClick={() => setEditor({ ...editor, protocols: editor.protocols.filter((_, at) => at !== index) })} />
                 </div>)}<Button tone="ghost" icon="plus" onClick={() => setEditor({ ...editor, protocols: [...editor.protocols, { protocol: 'tcp', ports: [], stateful: true }] })}>{t('acl.addProtocol')}</Button></fieldset>
                 </div><div className="form-actions"><Button tone="ghost" type="button" onClick={() => setEditor(null)}>{t('actions.cancel')}</Button><Button type="submit">{t('acl.saveRule')}</Button></div>
             </form>}
         </Dialog>
-        <Dialog open={discard} title={t('acl.reloadTitle')} onClose={() => setDiscard(false)} footer={<><Button tone="ghost" onClick={() => setDiscard(false)}>{t('acl.continueEdit')}</Button><Button tone="danger" onClick={() => { setDirty(false); resource.refresh(); setDiscard(false); }}>{t('acl.discardAndRead')}</Button></>}><p>{t('acl.discardPrompt')}</p></Dialog>
+        <Dialog open={discard} title={t('acl.reloadTitle')} onClose={() => setDiscard(false)} footer={<><Button tone="ghost" onClick={() => setDiscard(false)}>{t('acl.continueEdit')}</Button><Button tone="danger" onClick={() => { loadedAt.current = 0; if (resource.data) setPolicy(clone(resource.data.policy)); setDirty(false); setError(null); resource.refresh(); setDiscard(false); }}>{t('acl.discardAndRead')}</Button></>}><p>{t('acl.discardPrompt')}</p></Dialog>
         <Dialog open={!!deleteRule} title={t('acl.removeTitle')} onClose={() => setDeleteRule(null)} footer={<><Button tone="ghost" onClick={() => setDeleteRule(null)}>{t('actions.cancel')}</Button><Button tone="danger" onClick={() => { mutate({ ...policy, rules: policy.rules.filter(rule => rule.id !== deleteRule?.id) }); setDeleteRule(null); }}>{t('acl.removeFromList')}</Button></>}><p>{t('acl.removePrompt', { name: deleteRule?.name ?? '' })}</p></Dialog>
     </>;
 }
