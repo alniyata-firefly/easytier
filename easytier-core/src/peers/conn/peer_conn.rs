@@ -410,6 +410,7 @@ pub struct PeerConn {
     pub(super) fast_ping: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
+    effective_pmtu: Arc<std::sync::atomic::AtomicU16>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
 
@@ -524,6 +525,7 @@ impl PeerConn {
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            effective_pmtu: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             liveness,
             fec,
 
@@ -604,6 +606,24 @@ impl PeerConn {
 
     pub(crate) fn has_confirmed_liveness(&self) -> bool {
         self.latency_stats.has_samples()
+    }
+
+    pub(crate) fn get_jitter_us(&self) -> u32 {
+        self.latency_stats.get_jitter_us()
+    }
+
+    pub(crate) fn get_loss_rate_pct(&self) -> u32 {
+        self.loss_rate_stats.load(Ordering::Relaxed)
+    }
+
+    pub fn effective_pmtu(&self) -> Option<u16> {
+        let mtu = self.effective_pmtu.load(Ordering::Relaxed);
+        (mtu > 0).then_some(mtu)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_loss_rate_pct(&self, loss_pct: u32) {
+        self.loss_rate_stats.store(loss_pct.min(100), Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1786,6 +1806,21 @@ impl PeerConn {
             self.liveness.clone(),
             self.max_ping_interval(),
         );
+        if self
+            .tunnel_info
+            .as_ref()
+            .is_some_and(|info| info.tunnel_type == "udp")
+        {
+            let flags = self.context.flags();
+            pingpong = pingpong.with_pmtud(
+                super::peer_conn_ping::PmtudConfig::new(
+                    self.uses_ipv6_underlay(),
+                    flags.enable_encryption,
+                    self.fec.is_some(),
+                ),
+                self.effective_pmtu.clone(),
+            );
+        }
         pingpong.fast_ping = self.fast_ping.clone();
 
         let close_event_notifier = self.close_event_notifier.clone();

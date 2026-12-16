@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -33,6 +33,141 @@ enum PingResponse {
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
+
+const PMTU_PROBE_LADDER: [u16; 5] = [1280, 1360, 1400, 1452, 1480];
+const PMTU_SAFE_FALLBACK: u16 = 1200;
+const PMTU_MAX_ATTEMPTS_PER_STEP: u8 = 2;
+const PMTU_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+const PMTU_REPROBE_INTERVAL: Duration = Duration::from_secs(600);
+const PMTU_BLACKHOLE_THRESHOLD: u8 = 2;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PmtudConfig {
+    pub is_ipv6: bool,
+    pub encrypted: bool,
+    pub fec_enabled: bool,
+}
+
+impl PmtudConfig {
+    pub(super) fn new(is_ipv6: bool, encrypted: bool, fec_enabled: bool) -> Self {
+        Self {
+            is_ipv6,
+            encrypted,
+            fec_enabled,
+        }
+    }
+
+    /// Outer IP + UDP header + PeerManagerHeader + AEAD/Session overhead (excluding FEC).
+    pub(super) fn base_wire_overhead(self) -> u16 {
+        let ip_udp: u16 = if self.is_ipv6 { 48 } else { 28 };
+        let peer_hdr: u16 = 16;
+        let crypto: u16 = if self.encrypted { 32 } else { 0 };
+        ip_udp + peer_hdr + crypto
+    }
+
+    pub(super) fn fec_overhead(self) -> u16 {
+        if self.fec_enabled { 16 } else { 0 }
+    }
+
+    /// Payload length for a Ping probe targeting `outer_mtu` bytes on the wire.
+    pub(super) fn ping_payload_len(self, outer_mtu: u16) -> usize {
+        usize::from(outer_mtu.saturating_sub(self.base_wire_overhead())).max(4)
+    }
+
+    /// Usable inner data payload MTU accounting for outer IP/UDP, crypto, and FEC headers.
+    pub(super) fn effective_data_mtu(self, outer_mtu: u16) -> u16 {
+        outer_mtu
+            .saturating_sub(self.base_wire_overhead())
+            .saturating_sub(self.fec_overhead())
+            .max(576)
+    }
+}
+
+#[derive(Debug)]
+struct PathMtuProber {
+    config: PmtudConfig,
+    confirmed_outer_mtu: u16,
+    next_idx: usize,
+    attempts_at_step: u8,
+    confirmed_failures: u8,
+    search_complete_at: Option<Instant>,
+    published_data_mtu: Arc<AtomicU16>,
+}
+
+impl PathMtuProber {
+    fn new(config: PmtudConfig, published_data_mtu: Arc<AtomicU16>) -> Self {
+        let initial_outer = PMTU_PROBE_LADDER[0];
+        published_data_mtu.store(config.effective_data_mtu(initial_outer), Ordering::Relaxed);
+        Self {
+            config,
+            confirmed_outer_mtu: initial_outer,
+            next_idx: 0,
+            attempts_at_step: 0,
+            confirmed_failures: 0,
+            search_complete_at: None,
+            published_data_mtu,
+        }
+    }
+
+    fn next_probe(&mut self, now: Instant) -> Option<u16> {
+        if let Some(done_at) = self.search_complete_at {
+            if now.duration_since(done_at) < PMTU_REPROBE_INTERVAL {
+                return None;
+            }
+            // Periodic re-probe to detect path MTU changes or blackholes.
+            self.search_complete_at = None;
+            self.attempts_at_step = 0;
+            self.confirmed_failures = 0;
+            self.next_idx = 0;
+        }
+        PMTU_PROBE_LADDER.get(self.next_idx).copied()
+    }
+
+    fn record_success(&mut self, probed_outer: u16, now: Instant) {
+        self.confirmed_failures = 0;
+        self.attempts_at_step = 0;
+        if probed_outer > self.confirmed_outer_mtu {
+            self.confirmed_outer_mtu = probed_outer;
+            self.published_data_mtu.store(
+                self.config.effective_data_mtu(self.confirmed_outer_mtu),
+                Ordering::Relaxed,
+            );
+        }
+        self.next_idx += 1;
+        if self.next_idx >= PMTU_PROBE_LADDER.len() {
+            self.search_complete_at = Some(now);
+        }
+    }
+
+    fn record_failure(&mut self, probed_outer: u16, now: Instant) {
+        self.attempts_at_step += 1;
+        if self.attempts_at_step < PMTU_MAX_ATTEMPTS_PER_STEP {
+            return;
+        }
+        self.attempts_at_step = 0;
+        if probed_outer <= self.confirmed_outer_mtu {
+            // Even our confirmed baseline MTU failed while small liveness pings succeeded:
+            // blackhole detected -> step down to safe fallback MTU.
+            self.confirmed_failures += 1;
+            if self.confirmed_failures >= PMTU_BLACKHOLE_THRESHOLD || probed_outer == PMTU_PROBE_LADDER[0] {
+                self.confirmed_outer_mtu = PMTU_SAFE_FALLBACK;
+                self.published_data_mtu.store(
+                    self.config.effective_data_mtu(self.confirmed_outer_mtu),
+                    Ordering::Relaxed,
+                );
+                self.search_complete_at = Some(now);
+                return;
+            }
+        }
+        // Hit path MTU ceiling: stop probing larger sizes until reprobe interval.
+        self.search_complete_at = Some(now);
+    }
+
+    #[cfg(test)]
+    fn effective_data_mtu(&self) -> u16 {
+        self.published_data_mtu.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Default)]
 struct QueueDelayEstimate {
@@ -177,6 +312,7 @@ pub struct PeerConnPinger {
     network_name: String,
     liveness: PeerConnLiveness,
     max_interval: Duration,
+    pmtud: Option<PathMtuProber>,
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -216,13 +352,67 @@ impl PeerConnPinger {
             network_name,
             liveness,
             max_interval,
+            pmtud: None,
         }
+    }
+
+    pub(super) fn with_pmtud(
+        mut self,
+        config: PmtudConfig,
+        published_data_mtu: Arc<AtomicU16>,
+    ) -> Self {
+        self.pmtud = Some(PathMtuProber::new(config, published_data_mtu));
+        self
     }
 
     fn new_ping_packet(my_node_id: PeerId, peer_id: PeerId, seq: u32) -> ZCPacket {
         let mut packet = ZCPacket::new_with_payload(&seq.to_le_bytes());
         packet.fill_peer_manager_hdr(my_node_id, peer_id, PacketType::Ping as u8);
         packet
+    }
+
+    fn new_pmtu_probe_packet(
+        my_node_id: PeerId,
+        peer_id: PeerId,
+        seq: u32,
+        payload_len: usize,
+    ) -> ZCPacket {
+        let mut buf = vec![0u8; payload_len.max(4)];
+        buf[0..4].copy_from_slice(&seq.to_le_bytes());
+        let mut packet = ZCPacket::new_with_payload(&buf);
+        packet.fill_peer_manager_hdr(my_node_id, peer_id, PacketType::Ping as u8);
+        packet
+    }
+
+    async fn do_pmtu_probe_once(
+        &self,
+        receiver: &mut broadcast::Receiver<ZCPacket>,
+        seq: u32,
+        payload_len: usize,
+    ) -> bool {
+        let req = Self::new_pmtu_probe_packet(self.my_peer_id, self.peer_id, seq, payload_len);
+        let req_len = req.buf_len() as u64;
+        if self.sink.send(req).await.is_err() {
+            return false;
+        }
+        self.context.record_control_tx(&self.network_name, req_len);
+        let wait = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(p) => {
+                        let payload = p.payload();
+                        if payload.len() == payload_len
+                            && payload[0..4] == seq.to_le_bytes()
+                        {
+                            return true;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return false,
+                }
+            }
+        };
+        timeout(PMTU_PROBE_TIMEOUT, wait).await.unwrap_or(false)
     }
 
     async fn do_pingpong_once(
@@ -347,6 +537,29 @@ impl PeerConnPinger {
                     self.latency_stats.record_latency(rtt_us);
                     let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_max_queue_delay_us(max_delay_us);
+                    if let Some(target_outer_mtu) =
+                        self.pmtud.as_mut().and_then(|p| p.next_probe(Instant::now()))
+                    {
+                        let payload_len = self
+                            .pmtud
+                            .as_ref()
+                            .unwrap()
+                            .config
+                            .ping_payload_len(target_outer_mtu);
+                        let probe_seq = req_seq;
+                        req_seq = req_seq.wrapping_add(1);
+                        let mut probe_rx = self.ctrl_sender.subscribe();
+                        let ok = self
+                            .do_pmtu_probe_once(&mut probe_rx, probe_seq, payload_len)
+                            .await;
+                        if let Some(prober) = self.pmtud.as_mut() {
+                            if ok {
+                                prober.record_success(target_outer_mtu, Instant::now());
+                            } else {
+                                prober.record_failure(target_outer_mtu, Instant::now());
+                            }
+                        }
+                    }
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
@@ -626,5 +839,38 @@ mod tests {
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
         );
+    }
+
+    #[test]
+    fn pmtud_discovers_ceiling_and_falls_back_on_blackhole() {
+        let published = Arc::new(AtomicU16::new(0));
+        let cfg = PmtudConfig::new(true, true, true);
+        let mut prober = PathMtuProber::new(cfg, published.clone());
+        let now = Instant::now();
+
+        // Ladder ascends 1280 -> 1360 -> 1400, then hits ceiling at 1452.
+        assert_eq!(prober.next_probe(now), Some(1280));
+        prober.record_success(1280, now);
+        assert_eq!(prober.next_probe(now), Some(1360));
+        prober.record_success(1360, now);
+        assert_eq!(prober.next_probe(now), Some(1400));
+        prober.record_success(1400, now);
+        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1400));
+
+        assert_eq!(prober.next_probe(now), Some(1452));
+        prober.record_failure(1452, now);
+        assert_eq!(prober.next_probe(now), Some(1452));
+        prober.record_failure(1452, now);
+        // Search completes at 1400 ceiling without dropping below confirmed MTU.
+        assert_eq!(prober.next_probe(now), None);
+        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1400));
+
+        // After reprobe interval, if even 1280 blackholes, falls back to 1200.
+        let later = now + PMTU_REPROBE_INTERVAL + Duration::from_secs(1);
+        assert_eq!(prober.next_probe(later), Some(1280));
+        prober.record_failure(1280, later);
+        assert_eq!(prober.next_probe(later), Some(1280));
+        prober.record_failure(1280, later);
+        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(PMTU_SAFE_FALLBACK));
     }
 }

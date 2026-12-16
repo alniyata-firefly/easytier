@@ -243,6 +243,15 @@ impl MpscTunnelReceiver {
         }
     }
 
+    pub(crate) fn is_congested(&self) -> bool {
+        let threshold = if self.heartbeat.is_some() {
+            NETWORK_QUEUE_SLOTS / 2
+        } else {
+            ORDINARY_QUEUE_CAPACITY * 3 / 4
+        };
+        self.receiver.len() >= threshold
+    }
+
     pub(crate) fn close(&mut self) {
         self.receiver.close();
         if let Some(heartbeat) = &mut self.heartbeat {

@@ -128,15 +128,19 @@ async fn writer<F: TunnelFilter + 'static>(
             fec.expire(now);
             tx.expire(now);
             if fec.active() && tx.repairs_due(now) {
-                for repair in tx.take_repairs(now) {
-                    let bytes = repair.tunnel_payload().len() as u64;
-                    write_one(&mut sink, repair, &fec, &mut tx).await?;
-                    let mut state = fec.state.lock();
-                    state.stats.tx_repairs += 1;
-                    state.stats.tx_repair_bytes += bytes;
-                    if let Some(metrics) = &state.metrics {
-                        metrics.tx_repairs.inc();
-                        metrics.tx_repair_bytes.add(bytes);
+                if receiver.is_congested() {
+                    tx.shed_due_repairs(now);
+                } else {
+                    for repair in tx.take_repairs(now) {
+                        let bytes = repair.tunnel_payload().len() as u64;
+                        write_one(&mut sink, repair, &fec, &mut tx).await?;
+                        let mut state = fec.state.lock();
+                        state.stats.tx_repairs += 1;
+                        state.stats.tx_repair_bytes += bytes;
+                        if let Some(metrics) = &state.metrics {
+                            metrics.tx_repairs.inc();
+                            metrics.tx_repair_bytes.add(bytes);
+                        }
                     }
                 }
             }

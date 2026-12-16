@@ -36,8 +36,37 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+const PATH_SWITCH_MIN_HYSTERESIS_US: u64 = 5_000;
+
+/// Composite path cost in microseconds factoring in RTT, EWMA jitter (2x weight),
+/// and linear + quadratic packet loss penalty. Reduces to pure `latency_us` when
+/// `jitter_us == 0 && loss_rate_pct == 0`.
+pub(crate) fn effective_path_cost_us(
+    latency_us: u64,
+    jitter_us: u64,
+    loss_rate_pct: u32,
+) -> u64 {
+    let loss = u64::from(loss_rate_pct.min(100));
+    let loss_penalty_us = loss
+        .saturating_mul(5_000)
+        .saturating_add(loss.saturating_mul(loss).saturating_mul(250));
+    let jitter_penalty_us = jitter_us.saturating_mul(2);
+    latency_us
+        .saturating_add(jitter_penalty_us)
+        .saturating_add(loss_penalty_us)
+}
+
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
+    let cost = if latency > 0 {
+        effective_path_cost_us(
+            latency,
+            u64::from(conn.get_jitter_us()),
+            conn.get_loss_rate_pct(),
+        )
+    } else {
+        0
+    };
     (
         if latency > 0 {
             0
@@ -47,7 +76,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
         } else {
             1
         },
-        latency,
+        cost,
     )
 }
 
@@ -67,8 +96,13 @@ fn preferred_conn_sort_key(
 }
 
 fn preferred_key(conn: &PeerConn) -> (u8, u64) {
-    preferred_conn_sort_key(
+    let cost = effective_path_cost_us(
         conn.get_stats().latency_us,
+        u64::from(conn.get_jitter_us()),
+        conn.get_loss_rate_pct(),
+    );
+    preferred_conn_sort_key(
+        cost,
         conn.is_hole_punched(),
         conn.uses_ipv6_underlay(),
         conn.has_confirmed_liveness(),
@@ -201,7 +235,27 @@ impl Peer {
                             }
                         }
                     } else {
-                        default_conn_copy.store(None);
+                        let _update_guard = default_conn_update_lock_copy.lock();
+                        if let Some(current) = default_conn_copy.load_full() {
+                            let current_key = conn_selection_key(&current);
+                            let hysteresis =
+                                (current_key.1 / 6).max(PATH_SWITCH_MIN_HYSTERESIS_US);
+                            let should_switch = current.is_closed()
+                                || conns_copy.iter().any(|entry| {
+                                    let cand = entry.value();
+                                    if cand.is_closed() || Arc::ptr_eq(cand, &current) {
+                                        return false;
+                                    }
+                                    let cand_key = conn_selection_key(cand);
+                                    cand_key.0 < current_key.0
+                                        || (cand_key.0 == current_key.0
+                                            && cand_key.1.saturating_add(hysteresis)
+                                                < current_key.1)
+                                });
+                            if should_switch {
+                                default_conn_copy.store(None);
+                            }
+                        }
                     }
                 }
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
@@ -947,5 +1001,35 @@ mod tests {
                 old
             );
         }
+    }
+
+    #[tokio::test]
+    async fn loss_and_jitter_penalize_degraded_path_selection() {
+        assert_eq!(effective_path_cost_us(20_000, 0, 0), 20_000);
+        // 20ms RTT with 15% loss should cost much more than a clean 40ms path.
+        assert!(effective_path_cost_us(20_000, 0, 15) > effective_path_cost_us(40_000, 0, 0));
+        // 20ms RTT with 25ms jitter should cost more than a clean 40ms path.
+        assert!(effective_path_cost_us(20_000, 25_000, 0) > effective_path_cost_us(40_000, 0, 0));
+
+        let (t1, _r1) = create_ring_tunnel_pair();
+        let lossy = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            t1,
+            Arc::new(PeerSessionStore::new()),
+        );
+        lossy.record_latency_for_test(20_000);
+        lossy.set_test_loss_rate_pct(15);
+
+        let (t2, _r2) = create_ring_tunnel_pair();
+        let clean = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            t2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        clean.record_latency_for_test(40_000);
+
+        assert!(conn_selection_key(&clean) < conn_selection_key(&lossy));
     }
 }

@@ -10,6 +10,10 @@ use super::{codec, wire};
 const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
+// For small partial batches (e.g. a single 60B DNS/game packet trailing large
+// 1400B bulk packets in the sliding window), avoid padding a tail repair up to
+// the historical bulk symbol size when amplification would exceed 4x batch bytes.
+const MAX_TAIL_REPAIR_AMPLIFICATION: usize = 4;
 
 struct Source {
     id: u64,
@@ -24,6 +28,7 @@ pub(super) struct Tx {
     next_repair: u32,
     exhausted: bool,
     batch_sources: usize,
+    batch_source_bytes: usize,
     batch_repairs: usize,
     batch_started: Option<Instant>,
 }
@@ -37,6 +42,7 @@ impl Tx {
             next_repair: 0,
             exhausted: false,
             batch_sources: 0,
+            batch_source_bytes: 0,
             batch_repairs: 0,
             batch_started: None,
         }
@@ -70,6 +76,7 @@ impl Tx {
         if self.sources.len() == codec::WINDOW {
             self.sources.pop_front();
         }
+        let symbol_len = symbol.len();
         self.sources.push_back(Source {
             id,
             symbol,
@@ -77,6 +84,7 @@ impl Tx {
         });
         self.next_source = id + 1;
         self.batch_sources += 1;
+        self.batch_source_bytes = self.batch_source_bytes.saturating_add(symbol_len);
         self.batch_started.get_or_insert(now);
     }
 
@@ -104,39 +112,82 @@ impl Tx {
             // Spend each whole repair allowance as soon as it is available.
             self.batch_sources / 5
         };
+        let batch_sources_snapshot = self.batch_sources;
+        let batch_bytes_snapshot = self.batch_source_bytes;
         let count = total - self.batch_repairs;
         self.batch_repairs = total;
         if finished {
             self.batch_sources = 0;
+            self.batch_source_bytes = 0;
             self.batch_repairs = 0;
             self.batch_started = None;
         }
-        let Some(first) = self.sources.front().map(|source| source.id) else {
+        if self.sources.is_empty() {
             return Vec::new();
-        };
+        }
         let Some(next_repair) = self.next_repair.checked_add(count as u32) else {
             self.exhausted = true;
             self.sources.clear();
             self.batch_sources = 0;
+            self.batch_source_bytes = 0;
             self.batch_repairs = 0;
             self.batch_started = None;
             return Vec::new();
         };
+        // Scope tail repairs to the recent batch when full-window padding would
+        // amplify small mixed-traffic packets beyond MAX_TAIL_REPAIR_AMPLIFICATION.
+        let max_window_len = self
+            .sources
+            .iter()
+            .map(|s| s.symbol.len())
+            .max()
+            .unwrap_or(0);
+        let skip = if finished
+            && batch_sources_snapshot > 0
+            && batch_sources_snapshot < 5
+            && batch_sources_snapshot < self.sources.len()
+            && max_window_len > batch_bytes_snapshot.saturating_mul(MAX_TAIL_REPAIR_AMPLIFICATION)
+        {
+            self.sources.len() - batch_sources_snapshot
+        } else {
+            0
+        };
+        let first = self.sources[skip].id;
+        let active_count = self.sources.len() - skip;
         let mut repairs = Vec::with_capacity(count);
         for repair in self.next_repair..next_repair {
             let symbol = codec::encode_repair(
                 repair,
-                self.sources.iter().map(|source| source.symbol.as_slice()),
+                self.sources
+                    .iter()
+                    .skip(skip)
+                    .map(|source| source.symbol.as_slice()),
             );
-            repairs.push(wire::wrap_repair(
-                first,
-                self.sources.len(),
-                repair,
-                &symbol,
-            ));
+            repairs.push(wire::wrap_repair(first, active_count, repair, &symbol));
         }
         self.next_repair = next_repair;
         repairs
+    }
+
+    /// Shed due repairs when outbound business traffic is congested so repair
+    /// frames never stall real-time business packets.
+    pub fn shed_due_repairs(&mut self, now: Instant) {
+        self.expire(now);
+        if !self.repairs_due(now) {
+            return;
+        }
+        let finished = self.batch_sources == BATCH_SIZE
+            || self
+                .batch_started
+                .is_some_and(|start| start + BATCH_DELAY <= now);
+        if finished {
+            self.batch_sources = 0;
+            self.batch_source_bytes = 0;
+            self.batch_repairs = 0;
+            self.batch_started = None;
+        } else {
+            self.batch_repairs = self.batch_sources / 5;
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -368,5 +419,34 @@ mod tests {
         control.mut_peer_manager_header().unwrap().packet_type = PacketType::Ping as u8;
         assert!(tx.prepare(&control).is_none());
         assert_eq!(tx.prepare(&source(2)).unwrap().0, 0);
+    }
+
+    #[test]
+    fn mixed_traffic_tail_repair_avoids_bulk_padding_amplification() {
+        let mut tx = Tx::new(1400);
+        let now = Instant::now();
+        // Fill a full batch of 1200B bulk packets.
+        for i in 0..BATCH_SIZE {
+            let mut bulk = ZCPacket::new_with_payload(&vec![i as u8; 1200]);
+            bulk.fill_peer_manager_hdr(11, 22, PacketType::Data as u8);
+            let (id, _) = tx.prepare(&bulk).unwrap();
+            tx.accepted(id, bulk.tunnel_payload(), now);
+        }
+        let bulk_repairs = tx.take_repairs(now);
+        assert_eq!(bulk_repairs.len(), 2);
+
+        // Now send a single small 32B packet; after BATCH_DELAY, its tail repair
+        // must be scoped to the small packet instead of padding to ~1200B.
+        accept(&mut tx, 99, now + Duration::from_millis(5));
+        let tail_repairs = tx.take_repairs(now + Duration::from_millis(5) + BATCH_DELAY);
+        assert_eq!(tail_repairs.len(), 1);
+        let (first, count, _, symbol) = wire::parse_repair(&tail_repairs[0], 1400).unwrap();
+        assert_eq!(first, BATCH_SIZE as u64);
+        assert_eq!(count, 1);
+        assert!(
+            symbol.len() < 128,
+            "tail repair should not pad small packet to bulk size: {} bytes",
+            symbol.len()
+        );
     }
 }

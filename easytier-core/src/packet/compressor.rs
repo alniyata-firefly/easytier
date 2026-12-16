@@ -7,6 +7,8 @@ mod zstd;
 
 type Error = anyhow::Error;
 
+const MIN_COMPRESSIBLE_PAYLOAD_LEN: usize = 64;
+
 #[async_trait::async_trait]
 pub trait Compressor {
     async fn compress(
@@ -70,14 +72,17 @@ impl Compressor for DefaultCompressor {
         if pm_header.is_compressed() {
             return Ok(());
         }
+        if zc_packet.payload().len() < MIN_COMPRESSIBLE_PAYLOAD_LEN {
+            return Ok(());
+        }
 
         let tail = CompressorTail::new(compress_algo);
         let buf = self
             .compress_raw(zc_packet.payload(), compress_algo)
             .await?;
 
-        if buf.len() + COMPRESSOR_TAIL_SIZE > pm_header.len.get() as usize {
-            // Compressed data is larger than original data, don't compress
+        if buf.len() + COMPRESSOR_TAIL_SIZE >= pm_header.len.get() as usize {
+            // Compressed data does not strictly shrink the payload; skip to save CPU.
             return Ok(());
         }
 
@@ -178,6 +183,39 @@ pub mod tests {
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
     }
 
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn incompressible_and_tiny_payloads_skip_compression() {
+        let compressor = DefaultCompressor {};
+        // Tiny payload (< 64B) is skipped without compressing even if repetitive.
+        let tiny = vec![b'a'; 32];
+        let mut tiny_pkt = ZCPacket::new_with_payload(&tiny);
+        tiny_pkt.fill_peer_manager_hdr(0, 0, 0);
+        compressor
+            .compress(&mut tiny_pkt, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(!tiny_pkt.peer_manager_header().unwrap().is_compressed());
+        assert_eq!(tiny_pkt.payload(), tiny.as_slice());
+
+        // High-entropy payload that does not shrink is left uncompressed.
+        let mut x = 0x1234_5678u32;
+        let random: Vec<u8> = (0..128)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let mut rand_pkt = ZCPacket::new_with_payload(&random);
+        rand_pkt.fill_peer_manager_hdr(0, 0, 0);
+        compressor
+            .compress(&mut rand_pkt, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(!rand_pkt.peer_manager_header().unwrap().is_compressed());
+        assert_eq!(rand_pkt.payload(), random.as_slice());
+    }
+
     #[cfg(any(feature = "zstd", feature = "lzo"))]
     async fn test_short_text_compress_algo(compress_algo: CompressorAlgo) {
         let text = b"1234";
@@ -196,6 +234,39 @@ pub mod tests {
         compressor.decompress(&mut packet).await.unwrap();
         assert_eq!(packet.payload(), text);
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn incompressible_and_tiny_payloads_skip_compression() {
+        let compressor = DefaultCompressor {};
+        // Tiny payload (< 64B) is skipped without compressing even if repetitive.
+        let tiny = vec![b'a'; 32];
+        let mut tiny_pkt = ZCPacket::new_with_payload(&tiny);
+        tiny_pkt.fill_peer_manager_hdr(0, 0, 0);
+        compressor
+            .compress(&mut tiny_pkt, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(!tiny_pkt.peer_manager_header().unwrap().is_compressed());
+        assert_eq!(tiny_pkt.payload(), tiny.as_slice());
+
+        // High-entropy payload that does not shrink is left uncompressed.
+        let mut x = 0x1234_5678u32;
+        let random: Vec<u8> = (0..128)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let mut rand_pkt = ZCPacket::new_with_payload(&random);
+        rand_pkt.fill_peer_manager_hdr(0, 0, 0);
+        compressor
+            .compress(&mut rand_pkt, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(!rand_pkt.peer_manager_header().unwrap().is_compressed());
+        assert_eq!(rand_pkt.payload(), random.as_slice());
     }
 
     #[cfg(feature = "zstd")]
