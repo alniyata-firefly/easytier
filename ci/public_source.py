@@ -33,6 +33,12 @@ UPSTREAM_FIXTURES = {
     "easytier-contrib/easytier-uptime/.env.production":
         "06630d1282687b06abed8aee460ca555cc872ba8a915c008c440b0590a3a08fa",
 }
+# Synthetic test-only fixtures containing offline-signed test tokens, pinned by
+# exact SHA-256 so any replacement or secret insertion still fails the gate.
+SYNTHETIC_TEST_FIXTURES = {
+    "easytier-web/tests/fixtures/rsa-id-tokens.json":
+        "20640cad2ea1f01fd9f5627e7accfb8e16d9023269caeb5c88ec3cf62a24f5a6",
+}
 
 # Source modules legitimately named runtime/build are not deployment directories.
 # Runtime state at repository root is forbidden; generated caches are forbidden
@@ -181,6 +187,12 @@ def scan(root: Path) -> dict:
                 allowed.append(relative)
             else:
                 finding(relative, "changed-upstream-fixture")
+            continue
+        if relative in SYNTHETIC_TEST_FIXTURES:
+            if hashlib.sha256(data).hexdigest() == SYNTHETIC_TEST_FIXTURES[relative]:
+                allowed.append(relative)
+            else:
+                finding(relative, "changed-synthetic-test-fixture")
             continue
         for rule in [*rules, *content_rules(relative, data)]:
             finding(relative, rule)

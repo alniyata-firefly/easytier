@@ -35,6 +35,7 @@ def business(text, profile, mode, algo="Zstd"):
         require(len(repairs) == 2 and all((int(n)>0) == (proxy or flag=="true") for n in repairs),
                 "FEC state disagrees with configuration")
         if proxy:
+            require(f"CASE {algo} true" in block, "proxy case missing base FEC marker")
             require(re.search(r'^tcp_proxy_connect\{.*protocol="'+mode.upper()+r'".*\} [1-9]', block, re.M),
                     "proxy path not confirmed")
         expected = {(load, "BULK", name) for load in (["solo"] if proxy else ["solo","mix"])
@@ -77,7 +78,7 @@ def loss(text,profile,seed):
         sent,dropped=map(int,re.search(r'bytes (\d+) pkt \(dropped (\d+)',part).groups())
         speed=float(re.search(r'Mbps=(\S+)',part)[1])
         now=recovered(part)
-        require(n==(10000 if profile=="long" else 1500) and not bad and not dup and prev<=now,part)
+        require(n==(10000 if profile=="long" else 1500) and 0 < ok <= n and speed > 0 and not bad and not dup and prev<=now,part)
         require("backlog 0b 0p" in part and ("seed "+seed) in part and sent>0,mode)
         if mode=="0":
             require(ok==n and dropped==0,mode)
