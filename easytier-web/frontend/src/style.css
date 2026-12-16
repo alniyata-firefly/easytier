@@ -165,7 +165,7 @@ legend { font-weight: 500; padding: 0 0 10px; }
 .login-extra { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; font-size: 12px; }
 .login-license { text-align: center; color: var(--muted); font-size: 11px; }
 .login-license a { color: inherit; }
-.secret-box,.code-block { padding: 12px; border: 1px solid var(--border); border-radius: 4px; background: transparent; overflow: auto; overflow-wrap: anywhere; user-select: text; font-size: 12px; max-height: 220px; }
+.secret-box,.code-block { padding: 12px; border: 1px solid var(--border); border-radius: 4px; background: transparent; overflow: auto; overflow-wrap: anywhere; user-select: text; font-size: 12px; max-height: 220px; white-space: pre-wrap; }
 .code-block { white-space: pre-wrap; }
 .code-editor { min-height: 280px; white-space: pre; line-height: 1.65; }
 .search-input,.search-field { width: 100%; max-width: 290px; }

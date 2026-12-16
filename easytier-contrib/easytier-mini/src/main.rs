@@ -6,7 +6,9 @@ use easytier::{
     common::config::{ConfigFileControl, load_toml_config_from_path},
     instance::factory::native_compact_instance_manager_with_runtime,
     rpc_service::ReadOnlyApiRpcServer,
-    web_client::{WebClientHooks, parse_config_server_endpoint, run_web_client},
+    web_client::{
+        WebClientHooks, parse_config_server_endpoints, run_web_client_with_endpoints,
+    },
 };
 
 enum Command {
@@ -17,14 +19,15 @@ enum Command {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RunOptions {
     config: Option<PathBuf>,
-    config_server: Option<String>,
+    config_servers: Vec<String>,
+    config_server_token: Option<String>,
     machine_id: Option<String>,
     hostname: Option<String>,
     secure_mode: bool,
 }
 
-const USAGE: &str = "usage: easytier-mini [--config <FILE>] [--config-server <URL>] \
-                     [--machine-id <ID>] [--hostname <NAME>] [--secure-mode]";
+const USAGE: &str = "usage: easytier-mini [--config <FILE>] [--config-server <URL>...] \
+                     [--config-server-token <TOKEN>] [--machine-id <ID>] [--hostname <NAME>] [--secure-mode]";
 
 fn required_value(
     args: &mut impl Iterator<Item = OsString>,
@@ -56,13 +59,17 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Comman
             continue;
         }
         if arg == "-w" || arg == "--config-server" {
-            if options.config_server.is_some() {
-                anyhow::bail!("--config-server may only be specified once");
-            }
-            options.config_server = Some(
-                required_value(&mut args, "--config-server")?
+            let value = required_value(&mut args, "--config-server")?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("--config-server must be valid UTF-8"))?;
+            options.config_servers.push(value);
+            continue;
+        }
+        if arg == "--config-server-token" {
+            options.config_server_token = Some(
+                required_value(&mut args, "--config-server-token")?
                     .into_string()
-                    .map_err(|_| anyhow::anyhow!("--config-server must be valid UTF-8"))?,
+                    .map_err(|_| anyhow::anyhow!("--config-server-token must be valid UTF-8"))?,
             );
             continue;
         }
@@ -88,7 +95,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Comman
         }
         anyhow::bail!("unknown argument {arg:?}; {USAGE}");
     }
-    if options.config.is_none() && options.config_server.is_none() {
+    if options.config.is_none() && options.config_servers.is_empty() {
         anyhow::bail!("either --config or --config-server is required; {USAGE}");
     }
     Ok(Command::Run(options))
@@ -103,9 +110,15 @@ fn require_tcp_or_udp(scheme: &str, source: &str) -> anyhow::Result<()> {
     }
 }
 
-fn validate_config_server(config_server: &str) -> anyhow::Result<()> {
-    let endpoint = parse_config_server_endpoint(config_server)?;
-    require_tcp_or_udp(endpoint.connect_url().scheme(), "config server")
+fn validate_config_servers(
+    config_servers: &[String],
+    explicit_token: Option<&str>,
+) -> anyhow::Result<()> {
+    let endpoints = parse_config_server_endpoints(config_servers, explicit_token)?;
+    for url in endpoints.connect_urls() {
+        require_tcp_or_udp(url.scheme(), "config server")?;
+    }
+    Ok(())
 }
 
 struct MiniWebClientHooks;
@@ -130,8 +143,11 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("failed to load {}", config_path.display()))
         })
         .transpose()?;
-    if let Some(config_server) = options.config_server.as_deref() {
-        validate_config_server(config_server)?;
+    if !options.config_servers.is_empty() {
+        validate_config_servers(
+            &options.config_servers,
+            options.config_server_token.as_deref(),
+        )?;
     }
 
     let instances = Arc::new(native_compact_instance_manager_with_runtime(
@@ -140,14 +156,12 @@ async fn main() -> anyhow::Result<()> {
     let local_instance_id = local_config
         .map(|config| instances.run_network_instance(config, ConfigFileControl::STATIC_CONFIG))
         .transpose()?;
-    let _daemon_guard = options
-        .config_server
-        .as_ref()
-        .map(|_| instances.register_daemon());
-    let _web_client = if let Some(config_server) = options.config_server.as_deref() {
+    let _daemon_guard = (!options.config_servers.is_empty()).then(|| instances.register_daemon());
+    let _web_client = if !options.config_servers.is_empty() {
         Some(
-            run_web_client(
-                config_server,
+            run_web_client_with_endpoints(
+                &options.config_servers,
+                options.config_server_token.as_deref(),
                 MachineIdOptions {
                     explicit_machine_id: options.machine_id,
                     state_dir: None,
@@ -168,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
             .await?;
     eprintln!(
         "easytier-mini started: local={local_instance_id:?}, web={}; RPC: 127.0.0.1:15888",
-        options.config_server.is_some()
+        !options.config_servers.is_empty()
     );
 
     let stopped_unexpectedly = tokio::select! {
@@ -223,7 +237,7 @@ mod tests {
             panic!("expected run command");
         };
 
-        assert_eq!(options.config_server.as_deref(), Some("token"));
+        assert_eq!(options.config_servers, vec!["token".to_owned()]);
         assert_eq!(options.machine_id.as_deref(), Some("machine"));
         assert_eq!(options.hostname.as_deref(), Some("mini"));
         assert!(options.secure_mode);
@@ -238,8 +252,22 @@ mod tests {
 
     #[test]
     fn accepts_tcp_udp_config_server() {
-        assert!(validate_config_server("udp://127.0.0.1:22020/token").is_ok());
-        assert!(validate_config_server("quic://127.0.0.1:22020/token").is_err());
+        assert!(
+            validate_config_servers(&["udp://127.0.0.1:22020/token".to_owned()], None).is_ok()
+        );
+        assert!(
+            validate_config_servers(
+                &[
+                    "udp://127.0.0.1:22020".to_owned(),
+                    "tcp://127.0.0.1:22020".to_owned()
+                ],
+                Some("token")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_config_servers(&["quic://127.0.0.1:22020/token".to_owned()], None).is_err()
+        );
     }
 
     #[tokio::test]

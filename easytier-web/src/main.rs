@@ -103,9 +103,23 @@ struct Cli {
     )]
     config_server_protocol: String,
 
-    /// Public configuration-server URL, without the device token. A path prefix is allowed.
-    #[arg(long, env = "ET_ADVERTISED_CONFIG_SERVER_URL", value_parser = parse_advertised_config_server_url)]
-    advertised_config_server_url: Option<String>,
+    /// Additional explicit configuration-server listener URLs (repeatable or comma-separated), e.g. ws://127.0.0.1:22021,wss://[::]:22022.
+    #[arg(
+        long = "config-server-listener",
+        env = "ET_CONFIG_SERVER_LISTENERS",
+        value_delimiter = ',',
+        value_parser = parse_config_server_listener_url,
+    )]
+    config_server_listeners: Vec<url::Url>,
+
+    /// Public configuration-server URLs, without the device token (repeatable or comma-separated). A path prefix is allowed.
+    #[arg(
+        long,
+        env = "ET_ADVERTISED_CONFIG_SERVER_URL",
+        value_delimiter = ',',
+        value_parser = parse_advertised_config_server_url,
+    )]
+    advertised_config_server_url: Vec<String>,
 
     #[arg(
         long,
@@ -302,9 +316,161 @@ pub fn get_listener_by_url(
                 context,
             ))
         }
-        IpScheme::Ws => Box::new(WsTunnelListener::new(l.clone())),
+        IpScheme::Ws | IpScheme::Wss => Box::new(WsTunnelListener::new(l.clone())),
         _ => return None,
     })
+}
+
+fn parse_config_server_protocols(raw: &str) -> Result<Vec<IpScheme>, Error> {
+    let mut schemes = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = item.to_ascii_lowercase();
+        let scheme: IpScheme = lower
+            .parse()
+            .map_err(|_| Error::InvalidUrl(item.to_owned()))?;
+        if !matches!(
+            scheme,
+            IpScheme::Tcp | IpScheme::Udp | IpScheme::Ws | IpScheme::Wss
+        ) {
+            return Err(Error::InvalidUrl(item.to_owned()));
+        }
+        if !schemes.contains(&scheme) {
+            schemes.push(scheme);
+        }
+    }
+    if schemes.is_empty() {
+        return Err(Error::InvalidUrl(raw.to_owned()));
+    }
+    Ok(schemes)
+}
+
+fn parse_config_server_listener_url(value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|_| "Expected a complete listener URL like ws://127.0.0.1:22021".to_string())?;
+    if !matches!(url.scheme(), "udp" | "tcp" | "ws" | "wss")
+        || url.host_str().is_none()
+        || url.port().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Use udp/tcp/ws/wss with a literal bind IP and explicit port, without credentials, query or fragment"
+                .into(),
+        );
+    }
+    let host = url.host_str().unwrap().trim_matches(|c| c == '[' || c == ']');
+    host.parse::<IpAddr>()
+        .map_err(|_| format!("Listener host must be a literal IP address, got '{host}'"))?;
+    Ok(url)
+}
+
+fn scheme_name(scheme: IpScheme) -> &'static str {
+    match scheme {
+        IpScheme::Tcp => "tcp",
+        IpScheme::Udp => "udp",
+        IpScheme::Ws => "ws",
+        IpScheme::Wss => "wss",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ListenerSpec {
+    scheme: IpScheme,
+    bind_addr: SocketAddr,
+    url: url::Url,
+}
+
+fn build_listener_specs(
+    protocols: &[IpScheme],
+    port: u16,
+    bind_addr: Option<IpAddr>,
+    extra_listeners: &[url::Url],
+) -> Result<Vec<ListenerSpec>, String> {
+    let mut specs = Vec::new();
+    for &scheme in protocols {
+        let proto = scheme_name(scheme);
+        let addrs: Vec<SocketAddr> = match bind_addr {
+            Some(ip) => vec![SocketAddr::new(ip, port)],
+            None => vec![
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            ],
+        };
+        for addr in addrs {
+            let url = format!("{proto}://{addr}")
+                .parse::<url::Url>()
+                .map_err(|e| e.to_string())?;
+            specs.push(ListenerSpec {
+                scheme,
+                bind_addr: addr,
+                url,
+            });
+        }
+    }
+    for extra in extra_listeners {
+        let scheme: IpScheme = extra
+            .scheme()
+            .parse()
+            .map_err(|_| format!("unsupported listener scheme: {}", extra.scheme()))?;
+        let host = extra
+            .host_str()
+            .ok_or_else(|| format!("missing host in listener URL: {extra}"))?
+            .trim_matches(|c| c == '[' || c == ']');
+        let ip: IpAddr = host
+            .parse()
+            .map_err(|_| format!("listener host must be a literal IP: {extra}"))?;
+        let port = extra
+            .port()
+            .ok_or_else(|| format!("listener URL must specify a port: {extra}"))?;
+        let spec = ListenerSpec {
+            scheme,
+            bind_addr: SocketAddr::new(ip, port),
+            url: extra.clone(),
+        };
+        if !specs.iter().any(|existing| {
+            existing.scheme == spec.scheme && existing.bind_addr == spec.bind_addr
+        }) {
+            specs.push(spec);
+        }
+    }
+
+    // Validate L4 transport collisions: UDP and TCP may share a port,
+    // while TCP/WS/WSS all bind TCP and cannot share the same IP+port.
+    for i in 0..specs.len() {
+        for j in (i + 1)..specs.len() {
+            let a = &specs[i];
+            let b = &specs[j];
+            let a_is_udp = a.scheme == IpScheme::Udp;
+            let b_is_udp = b.scheme == IpScheme::Udp;
+            if a_is_udp != b_is_udp {
+                continue;
+            }
+            if a.bind_addr.port() == 0 || b.bind_addr.port() == 0 {
+                continue;
+            }
+            if a.bind_addr.port() != b.bind_addr.port() {
+                continue;
+            }
+            if a.bind_addr.is_ipv4() != b.bind_addr.is_ipv4() {
+                continue;
+            }
+            let overlaps = a.bind_addr.ip() == b.bind_addr.ip()
+                || a.bind_addr.ip().is_unspecified()
+                || b.bind_addr.ip().is_unspecified();
+            if overlaps {
+                return Err(format!(
+                    "listener conflict between {} and {} on the same transport port {}",
+                    a.url,
+                    b.url,
+                    a.bind_addr.port()
+                ));
+            }
+        }
+    }
+    Ok(specs)
 }
 
 fn get_dual_stack_listener(
@@ -321,6 +487,12 @@ fn get_dual_stack_listener(
     let scheme = protocol
         .parse()
         .map_err(|_| Error::InvalidUrl(protocol.to_string()))?;
+    if !matches!(
+        scheme,
+        IpScheme::Tcp | IpScheme::Udp | IpScheme::Ws | IpScheme::Wss
+    ) {
+        return Err(Error::InvalidUrl(protocol.to_string()));
+    }
     if let Some(bind_addr) = bind_addr {
         let local = std::net::SocketAddr::new(bind_addr, port);
         let listener =
@@ -334,14 +506,10 @@ fn get_dual_stack_listener(
     // Wildcard binding does not require an Internet route (or even a
     // configured global address). Let the actual bind report support for
     // each address family instead of probing an external destination.
-    let v6_listener = if matches!(scheme, IpScheme::Tcp | IpScheme::Udp) {
-        get_listener_by_url(
-            scheme,
-            &format!("{protocol}://[::]:{port}").parse().unwrap(),
-        )
-    } else {
-        None
-    };
+    let v6_listener = get_listener_by_url(
+        scheme,
+        &format!("{protocol}://[::]:{port}").parse().unwrap(),
+    );
     let v4_listener = get_listener_by_url(
         scheme,
         &format!("{protocol}://0.0.0.0:{port}").parse().unwrap(),
@@ -349,12 +517,18 @@ fn get_dual_stack_listener(
     Ok((v6_listener, v4_listener))
 }
 
+#[cfg(test)]
 fn get_config_server_listeners(
     protocol: &str,
     port: u16,
 ) -> Result<Vec<Box<dyn SocketListener<Accepted = Box<dyn Tunnel>>>>, Error> {
-    let (v6, v4) = get_dual_stack_listener(protocol, port, None)?;
-    let listeners = [v6, v4].into_iter().flatten().collect::<Vec<_>>();
+    let protocols = parse_config_server_protocols(protocol)?;
+    let specs = build_listener_specs(&protocols, port, None, &[])
+        .map_err(|_| Error::InvalidUrl(protocol.to_owned()))?;
+    let listeners = specs
+        .into_iter()
+        .filter_map(|spec| get_listener_by_url(spec.scheme, &spec.url))
+        .collect::<Vec<_>>();
     if listeners.is_empty() {
         return Err(Error::InvalidUrl(protocol.to_owned()));
     }
@@ -465,6 +639,28 @@ async fn main() {
         std::process::exit(2);
     });
 
+    let config_protocols = parse_config_server_protocols(&cli.config_server_protocol)
+        .unwrap_or_else(|error| {
+            eprintln!("Invalid config-server protocol configuration: {error}");
+            std::process::exit(2);
+        });
+    let listener_specs = build_listener_specs(
+        &config_protocols,
+        cli.config_server_port,
+        cli.config_server_addr,
+        &cli.config_server_listeners,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("Invalid config-server listener configuration: {error}");
+        std::process::exit(2);
+    });
+    let mut enabled_schemes = Vec::new();
+    for spec in &listener_specs {
+        if !enabled_schemes.contains(&spec.scheme) {
+            enabled_schemes.push(spec.scheme);
+        }
+    }
+
     let shared_udp_control = Arc::new(gateway::shared_udp::SharedUdpControlEndpoints::default());
     let network_instances = cli.gateway_peer_url.as_ref().map(|peer_url| {
         let config = gateway::GatewayConfig {
@@ -472,7 +668,7 @@ async fn main() {
             relay_data: cli.gateway_relay_data,
         };
         config
-            .validate(&cli.config_server_protocol)
+            .validate_against_schemes(&enabled_schemes)
             .unwrap_or_else(|error| {
                 eprintln!("Invalid Gateway configuration: {error}");
                 std::process::exit(2);
@@ -490,13 +686,11 @@ async fn main() {
         feature_flags.clone(),
         webhook_config.clone(),
     );
-    let (v6_listener, v4_listener) = get_dual_stack_listener(
-        &cli.config_server_protocol,
-        cli.config_server_port,
-        cli.config_server_addr,
-    )
-    .unwrap();
-    for listener in [v6_listener, v4_listener].into_iter().flatten() {
+    for spec in &listener_specs {
+        let Some(listener) = get_listener_by_url(spec.scheme, &spec.url) else {
+            tracing::warn!(url = %spec.url, "unsupported configuration listener skipped");
+            continue;
+        };
         // add_listener owns listen(). A family that is unavailable must not
         // prevent the other family from serving LAN-only clients.
         let result = if let Some(instances) = network_instances.as_ref() {
@@ -510,7 +704,7 @@ async fn main() {
             mgr.add_listener(listener).await
         };
         if let Err(error) = result {
-            tracing::warn!(%error, "configuration listener address family unavailable");
+            tracing::warn!(%error, url = %spec.url, "configuration listener address family unavailable");
         }
     }
     if !mgr.is_running() {
@@ -562,6 +756,18 @@ async fn main() {
         restful::oidc::OidcConfig::disabled()
     };
 
+    let mut advertised_urls = Vec::new();
+    for url in cli.advertised_config_server_url {
+        if !advertised_urls.contains(&url) {
+            advertised_urls.push(url);
+        }
+    }
+    let primary_protocol = scheme_name(config_protocols[0]).to_owned();
+    let advertised_protocols: Vec<String> = config_protocols
+        .iter()
+        .map(|&s| scheme_name(s).to_owned())
+        .collect();
+
     let _restful_server_tasks = restful::RestfulServer::new(
         std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port),
         mgr.clone(),
@@ -571,9 +777,11 @@ async fn main() {
         feature_flags,
         oidc_config,
         webhook_config,
-        cli.config_server_protocol.clone(),
+        primary_protocol,
+        advertised_protocols,
         cli.config_server_port,
-        cli.advertised_config_server_url,
+        cli.config_server_host,
+        advertised_urls,
         Arc::new(metrics),
         server_logs,
     )
@@ -700,14 +908,51 @@ mod entry_url_tests {
 
     #[tokio::test]
     async fn listener_candidates_do_not_require_external_routes() {
-        for protocol in ["tcp", "udp"] {
+        for protocol in ["tcp", "udp", "ws", "wss"] {
             let (v6, v4) = get_dual_stack_listener(protocol, 0, None).unwrap();
-            assert!(v6.is_some());
-            assert!(v4.is_some());
+            assert!(v6.is_some(), "{protocol} should provide IPv6 listener");
+            assert!(v4.is_some(), "{protocol} should provide IPv4 listener");
         }
-        let (v6, v4) = get_dual_stack_listener("ws", 0, None).unwrap();
-        assert!(v6.is_none());
-        assert!(v4.is_some());
+    }
+
+    #[test]
+    fn multi_protocol_listeners_allow_udp_tcp_same_port_and_reject_tcp_ws_collision() {
+        let udp_tcp = super::parse_config_server_protocols("udp,tcp").unwrap();
+        let specs = super::build_listener_specs(&udp_tcp, 22020, None, &[]).unwrap();
+        assert_eq!(specs.len(), 4);
+
+        let tcp_ws = super::parse_config_server_protocols("tcp,ws").unwrap();
+        assert!(super::build_listener_specs(&tcp_ws, 22020, None, &[]).is_err());
+
+        let extra = vec!["ws://127.0.0.1:22021".parse().unwrap()];
+        let combined = super::build_listener_specs(&udp_tcp, 22020, None, &extra).unwrap();
+        assert_eq!(combined.len(), 5);
+    }
+
+    #[test]
+    fn cli_accepts_multiple_advertised_urls_and_extra_listeners() {
+        let cli = Cli::try_parse_from([
+            "easytier-web",
+            "--config-server-protocol",
+            "udp,tcp",
+            "--config-server-listener",
+            "ws://127.0.0.1:22021",
+            "--advertised-config-server-url",
+            "udp://vpn.example:22020,tcp://vpn.example:22020",
+            "--advertised-config-server-url",
+            "wss://vpn.example/ws",
+        ])
+        .unwrap();
+        assert_eq!(cli.config_server_protocol, "udp,tcp");
+        assert_eq!(cli.config_server_listeners.len(), 1);
+        assert_eq!(
+            cli.advertised_config_server_url,
+            vec![
+                "udp://vpn.example:22020",
+                "tcp://vpn.example:22020",
+                "wss://vpn.example/ws",
+            ]
+        );
     }
 
     #[test]

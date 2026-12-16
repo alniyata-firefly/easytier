@@ -78,8 +78,25 @@ describe('config-server endpoint and management token', () => {
   })
 
   it.each(['admin', 'not a URL', 'udp://login:password@vpn.example.test:22020/secret', 'file:///secret',
-    `wss://vpn.example.test/rpc/${token}/`, `udp://vpn.example.test:22020/${token}/`])
+    `wss://vpn.example.test/rpc/${token}/`, `udp://vpn.example.test:22020/${token}/`,
+    `udp://vpn.example.test:22020/${token},tcp://vpn.example.test:22020/other-token`])
     ('disables invalid saved or bare-account credentials without selecting a server', (saved) => {
       expect(splitConfigServerUrl(saved)).toEqual({ address: '', token: '', legacy: true })
     })
+
+  it('round-trips multiline and comma-separated multi-protocol addresses under one token', () => {
+    const uri = buildConfigServerUrl(
+      'udp://vpn.example.test:22020\ntcp://vpn.example.test:22020, wss://vpn.example.test/ws\nudp://vpn.example.test:22020',
+      token,
+    )
+    expect(uri).toBe(
+      `udp://vpn.example.test:22020/${token},tcp://vpn.example.test:22020/${token},wss://vpn.example.test/ws/${token}`,
+    )
+    const fields = splitConfigServerUrl(uri)
+    expect(fields).toEqual({
+      address: 'udp://vpn.example.test:22020\ntcp://vpn.example.test:22020\nwss://vpn.example.test/ws',
+      token,
+    })
+    expect(buildConfigServerUrl(fields.address, fields.token)).toBe(uri)
+  })
 })

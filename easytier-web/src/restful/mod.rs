@@ -56,8 +56,10 @@ pub struct RestfulServer {
     feature_flags: Arc<FeatureFlags>,
     webhook_config: SharedWebhookConfig,
     config_server_protocol: String,
+    config_server_protocols: Vec<String>,
     config_server_port: u16,
-    advertised_config_server_url: Option<String>,
+    config_server_host: Option<String>,
+    advertised_config_server_urls: Vec<String>,
     observability: Arc<observability::Observability>,
     server_logs: Arc<crate::server_logs::ServerLogs>,
     db: Db,
@@ -79,10 +81,12 @@ struct GetSummaryJsonResp {
 #[derive(Clone)]
 struct ConsoleInfoConfig {
     config_server_protocol: String,
+    config_server_protocols: Vec<String>,
     config_server_port: u16,
     config_server_host: Option<String>,
     webhook_auth: bool,
     advertised_config_server_url: Option<String>,
+    advertised_config_server_urls: Vec<String>,
     registration_enabled: bool,
 }
 
@@ -91,11 +95,13 @@ struct GetConsoleInfoJsonResp {
     username: String,
     server_logs_access: bool,
     config_server_protocol: String,
+    config_server_protocols: Vec<String>,
     config_server_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_server_host: Option<String>,
     webhook_auth: bool,
     advertised_config_server_url: Option<String>,
+    advertised_config_server_urls: Vec<String>,
     registration_enabled: bool,
 }
 
@@ -182,8 +188,10 @@ impl RestfulServer {
         oidc_config: oidc::OidcConfig,
         webhook_config: SharedWebhookConfig,
         config_server_protocol: String,
+        config_server_protocols: Vec<String>,
         config_server_port: u16,
-        advertised_config_server_url: Option<String>,
+        config_server_host: Option<String>,
+        advertised_config_server_urls: Vec<String>,
         observability: Arc<observability::Observability>,
         server_logs: Arc<crate::server_logs::ServerLogs>,
     ) -> anyhow::Result<Self> {
@@ -196,8 +204,10 @@ impl RestfulServer {
             feature_flags,
             webhook_config,
             config_server_protocol,
+            config_server_protocols,
             config_server_port,
-            advertised_config_server_url,
+            config_server_host,
+            advertised_config_server_urls,
             observability,
             server_logs,
             db,
@@ -258,10 +268,12 @@ impl RestfulServer {
             server_logs_access,
             username: user.db_user.username,
             config_server_protocol: config.config_server_protocol,
+            config_server_protocols: config.config_server_protocols,
             config_server_port: config.config_server_port,
             config_server_host: config.config_server_host,
             webhook_auth: config.webhook_auth,
             advertised_config_server_url: config.advertised_config_server_url,
+            advertised_config_server_urls: config.advertised_config_server_urls,
             registration_enabled: config.registration_enabled,
         }
         .into())
@@ -415,14 +427,17 @@ impl RestfulServer {
             .layer(Extension(self.oidc_config.clone()))
             .layer(Extension(ConsoleInfoConfig {
                 config_server_protocol: self.config_server_protocol.clone(),
+                config_server_protocols: self.config_server_protocols.clone(),
                 config_server_port: self.config_server_port,
                 config_server_host: self
-                    .advertised_config_server_url
-                    .as_ref()
+                    .advertised_config_server_urls
+                    .first()
                     .and_then(|value| url::Url::parse(value).ok())
-                    .and_then(|url| url.host_str().map(str::to_owned)),
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .or_else(|| self.config_server_host.clone()),
                 webhook_auth: self.webhook_config.has_external_endpoint(),
-                advertised_config_server_url: self.advertised_config_server_url,
+                advertised_config_server_url: self.advertised_config_server_urls.first().cloned(),
+                advertised_config_server_urls: self.advertised_config_server_urls,
                 registration_enabled: !self.feature_flags.disable_registration,
             }))
             .layer(Extension(self.feature_flags.clone()))

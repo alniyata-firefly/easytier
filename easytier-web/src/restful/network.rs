@@ -1292,10 +1292,12 @@ mod tests {
                     .unwrap();
                     let config = super::super::ConsoleInfoConfig {
                         config_server_protocol: "tcp".into(),
+                        config_server_protocols: vec!["tcp".into()],
                         config_server_port: 22020,
                         config_server_host: None,
                         webhook_auth: true,
                         advertised_config_server_url: None,
+                        advertised_config_server_urls: vec![],
                         registration_enabled: false,
                     };
                     let machines = NetworkApi::handle_list_machines(

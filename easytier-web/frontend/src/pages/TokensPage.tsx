@@ -12,11 +12,25 @@ import { MAX_MANAGEMENT_TOKEN_SECONDS, resolveLifetime } from '../lib/lifetime';
 
 function connection(info: ConsoleInfo, token: string) {
   const apiHost=new URL(getApiBase()||'.',window.location.href);
-  const host=apiHost.hostname.includes(':')&&!apiHost.hostname.startsWith('[')?`[${apiHost.hostname}]`:apiHost.hostname;
-  const endpoint=new URL(info.advertised_config_server_url||`${info.config_server_protocol}://${host}:${info.config_server_port}/`);
-  const address=endpoint.href.replace(/\/$/,'');
-  endpoint.pathname=`${endpoint.pathname.replace(/\/+$/,'')}/${encodeURIComponent(token)}`;
-  return {address,command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(endpoint.href)}`};
+  const rawHost=info.config_server_host?.trim()||apiHost.hostname;
+  const host=rawHost.includes(':')&&!rawHost.startsWith('[')?`[${rawHost}]`:rawHost;
+  const configured=info.advertised_config_server_urls?.filter(Boolean)??[];
+  const rawUrls=configured.length
+    ? configured
+    : info.advertised_config_server_url
+      ? [info.advertised_config_server_url]
+      : (info.config_server_protocols?.length?info.config_server_protocols:[info.config_server_protocol]).map(protocol=>`${protocol}://${host}:${info.config_server_port}/`);
+  const normalized=Array.from(new Set(rawUrls.map(raw=>new URL(raw).href.replace(/\/$/,''))));
+  const address=normalized.join('\n');
+  if(normalized.length<=1){
+    const endpoint=new URL(normalized[0]||`${info.config_server_protocol}://${host}:${info.config_server_port}/`);
+    endpoint.pathname=`${endpoint.pathname.replace(/\/+$/,'')}/${encodeURIComponent(token)}`;
+    return {address,command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(endpoint.href)}`};
+  }
+  return {
+    address,
+    command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(normalized.join(','))} --config-server-token ${RuntimeDisplay.shellQuote(token)}`,
+  };
 }
 export function TokensPage({api,consoleInfo}: {api:ApiClient;consoleInfo:ConsoleInfo}) {
   const { t } = useTranslation('tokens');

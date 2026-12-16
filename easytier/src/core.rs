@@ -104,9 +104,18 @@ struct Cli {
         short = 'w',
         long,
         env = "ET_CONFIG_SERVER",
+        value_delimiter = ',',
         help = t!("core_clap.config_server").to_string()
     )]
-    config_server: Option<String>,
+    config_server: Vec<String>,
+
+    #[arg(
+        long,
+        env = "ET_CONFIG_SERVER_TOKEN",
+        hide_env_values = true,
+        help = "Optional authentication token shared across --config-server URLs"
+    )]
+    config_server_token: Option<String>,
 
     #[arg(
         long,
@@ -1372,9 +1381,10 @@ async fn run_main_with_shutdown(
                 gate.clone(),
             )?.serve().await?);
 
-            if let Some(config_server_url) = cli.config_server.as_ref() {
-                web_client = Some(web_client::run_web_client(
-                    config_server_url,
+            if !cli.config_server.is_empty() {
+                web_client = Some(web_client::run_web_client_with_endpoints(
+                    &cli.config_server,
+                    cli.config_server_token.as_deref(),
                     crate::common::MachineIdOptions {
                         explicit_machine_id: cli.machine_id.clone(),
                         state_dir: cli.state_dir.clone(),
@@ -1691,7 +1701,7 @@ fn prepare_network_options(
 ) -> anyhow::Result<Option<TomlConfigLoader>> {
     let mut create_cli_network = if cli.daemon {
         false
-    } else if startup.file_count == 0 && cli.config_server.is_none() {
+    } else if startup.file_count == 0 && cli.config_server.is_empty() {
         true
     } else {
         cli.network_options.network_name.is_some()
@@ -1737,7 +1747,7 @@ fn ensure_startup_has_network(
         startup.file_count == 0
             || !startup.instances.is_empty()
             || cli_config.is_some()
-            || cli.config_server.is_some(),
+            || !cli.config_server.is_empty(),
         "configuration contains no network instances; add [[instances]], use a legacy network configuration, or connect to a configuration server"
     );
     Ok(())

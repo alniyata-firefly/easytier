@@ -34,28 +34,47 @@ pub struct GatewayConfig {
 
 impl GatewayConfig {
     pub fn validate(&self, listener_protocol: &str) -> anyhow::Result<()> {
+        let mut schemes = Vec::new();
+        for raw in listener_protocol
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let lower = raw.to_ascii_lowercase();
+            let scheme: IpScheme = lower
+                .parse()
+                .map_err(|_| anyhow::anyhow!("unsupported config server protocol: {lower}"))?;
+            if !matches!(
+                scheme,
+                IpScheme::Tcp | IpScheme::Udp | IpScheme::Ws | IpScheme::Wss
+            ) {
+                anyhow::bail!("unsupported config server protocol: {lower}");
+            }
+            schemes.push(scheme);
+        }
+        if schemes.is_empty() {
+            anyhow::bail!("unsupported config server protocol: {listener_protocol}");
+        }
+        self.validate_against_schemes(&schemes)
+    }
+
+    pub fn validate_against_schemes(&self, listener_schemes: &[IpScheme]) -> anyhow::Result<()> {
         let peer_url: url::Url = self
             .peer_url
             .parse()
             .map_err(|error| anyhow::anyhow!("invalid gateway peer URL: {error}"))?;
-        let listener_protocol = listener_protocol.to_ascii_lowercase();
-        let listener_scheme: IpScheme = listener_protocol.parse().map_err(|_| {
-            anyhow::anyhow!("unsupported config server protocol: {listener_protocol}")
-        })?;
-        if !matches!(
-            listener_scheme,
-            IpScheme::Tcp | IpScheme::Udp | IpScheme::Ws
-        ) {
-            anyhow::bail!("unsupported config server protocol: {listener_protocol}");
-        }
-        let scheme_matches = match listener_scheme {
+        let scheme_matches = listener_schemes.iter().any(|scheme| match scheme {
             IpScheme::Ws => matches!(peer_url.scheme(), "ws" | "wss"),
-            _ => peer_url.scheme() == listener_protocol,
-        };
+            IpScheme::Wss => peer_url.scheme() == "wss",
+            IpScheme::Tcp => peer_url.scheme() == "tcp",
+            IpScheme::Udp => peer_url.scheme() == "udp",
+            _ => false,
+        });
         if !scheme_matches {
             anyhow::bail!(
-                "gateway peer URL scheme ({}) does not match config server protocol ({listener_protocol})",
-                peer_url.scheme()
+                "gateway peer URL scheme ({}) does not match any enabled config server listener protocol ({:?})",
+                peer_url.scheme(),
+                listener_schemes
             );
         }
         Ok(())

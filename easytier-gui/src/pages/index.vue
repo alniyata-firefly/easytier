@@ -21,7 +21,7 @@ import { executeVpnTileAction } from '~/composables/mobile_vpn_tile'
 import { bootstrapAndroidManagement } from '~/composables/android_management'
 import { GUIRemoteClient } from '~/modules/api'
 
-import { ConfirmDialog, Password, useToast, useConfirm } from 'primevue'
+import { ConfirmDialog, Password, Textarea, useToast, useConfirm } from 'primevue'
 import { loadMode, saveMode, type ConfigServerCredentials, type Mode } from '~/composables/mode'
 import { buildConfigServerUrl, splitConfigServerUrl } from '~/composables/config_server_credentials'
 import { applyServiceConfiguration, ServiceConfigurationError } from '~/composables/service_configuration'
@@ -663,8 +663,8 @@ const configServerConnectionStatus = computed(() => {
       :style="{ width: '50vw' }">
       <div class="flex flex-col gap-3">
         <label for="config-server-address">{{ t('config-server.address') }}</label>
-        <InputText id="config-server-address" v-model="configServerCredentials.address"
-          :placeholder="t('config-server.address_placeholder')" autocomplete="off" :disabled="isModeSaving || configServerSaving" />
+        <Textarea id="config-server-address" v-model="configServerCredentials.address" rows="3" autoResize
+          :placeholder="t('config-server.address_placeholder')" autocomplete="off" spellcheck="false" :disabled="isModeSaving || configServerSaving" />
         <label for="config-server-token">{{ t('config-server.token') }}</label>
         <Password v-if="configServerDialogVisible" inputId="config-server-token" v-model="configServerCredentials.token"
           :placeholder="t('config-server.token_placeholder')" :feedback="false" toggleMask fluid

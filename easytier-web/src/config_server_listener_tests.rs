@@ -17,15 +17,24 @@ fn tcp_and_udp_candidates_do_not_depend_on_default_routes() {
 }
 
 #[test]
-fn websocket_listener_remains_ipv4_only() {
-    let listeners = get_config_server_listeners("ws", 22020).unwrap();
-    assert_eq!(listeners.len(), 1);
-    assert_eq!(listeners[0].local_url().as_str(), "ws://0.0.0.0:22020/");
+fn websocket_listeners_support_dual_stack() {
+    for protocol in ["ws", "wss"] {
+        let listeners = get_config_server_listeners(protocol, 22020).unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(
+            listeners[0].local_url().as_str(),
+            format!("{protocol}://[::]:22020/")
+        );
+        assert_eq!(
+            listeners[1].local_url().as_str(),
+            format!("{protocol}://0.0.0.0:22020/")
+        );
+    }
 }
 
 #[test]
 fn invalid_protocol_is_rejected() {
-    for protocol in ["invalid", "wss", "quic"] {
+    for protocol in ["invalid", "quic"] {
         assert!(get_config_server_listeners(protocol, 22020).is_err());
     }
 }

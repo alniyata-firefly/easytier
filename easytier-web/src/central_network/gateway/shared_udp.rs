@@ -13,29 +13,39 @@ pub struct SharedUdpControlEndpoints {
     endpoints: Mutex<Vec<(Url, usize)>>,
 }
 
+fn normalize_udp_control_url(actual_url: &Url) -> Option<Url> {
+    if actual_url.scheme() != "udp" || !actual_url.port().is_some_and(|port| port != 0) {
+        return None;
+    }
+    let mut normalized = actual_url.clone();
+    match actual_url.host()? {
+        Host::Ipv4(_) => {}
+        Host::Ipv6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                normalized.set_ip_host(std::net::IpAddr::V4(v4)).ok()?;
+            }
+        }
+        // UDP is a non-special URL scheme; IPv4 literals are Domain hosts.
+        Host::Domain(host) => {
+            host.parse::<Ipv4Addr>().ok()?;
+        }
+    }
+    Some(normalized)
+}
+
 impl SharedUdpControlEndpoints {
     pub fn register(self: &Arc<Self>, actual_url: &Url) -> Option<SharedUdpControlLease> {
-        if actual_url.scheme() != "udp"
-            || !match actual_url.host() {
-                Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => true,
-                // UDP is a non-special URL scheme; IPv4 literals are Domain hosts.
-                Some(Host::Domain(host)) => host.parse::<Ipv4Addr>().is_ok(),
-                None => false,
-            }
-            || !actual_url.port().is_some_and(|port| port != 0)
-        {
-            return None;
-        }
+        let normalized = normalize_udp_control_url(actual_url)?;
 
         let mut endpoints = self.endpoints.lock().unwrap();
-        if let Some((_, count)) = endpoints.iter_mut().find(|(url, _)| url == actual_url) {
+        if let Some((_, count)) = endpoints.iter_mut().find(|(url, _)| url == &normalized) {
             *count += 1;
         } else {
-            endpoints.push((actual_url.clone(), 1));
+            endpoints.push((normalized.clone(), 1));
         }
         Some(SharedUdpControlLease {
             owner: self.clone(),
-            actual_url: actual_url.clone(),
+            actual_url: normalized,
         })
     }
 }

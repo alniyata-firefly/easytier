@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use easytier_core::{
     config::toml::ConfigLoader as _,
     connectivity::{manual::ManualTunnelConnector, protocol::raw::TunnelDialer},
-    management::{ConfigServerEndpoint, WebClientConfig},
+    management::{ConfigServerEndpoint, ConfigServerEndpoints, WebClientConfig},
     socket::IpVersion,
     tunnel::Tunnel,
 };
@@ -129,6 +129,15 @@ pub fn parse_config_server_endpoint(input: &str) -> anyhow::Result<ConfigServerE
     ConfigServerEndpoint::parse(input, |url| TunnelScheme::try_from(url).is_ok())
 }
 
+pub fn parse_config_server_endpoints<S: AsRef<str>>(
+    inputs: &[S],
+    explicit_token: Option<&str>,
+) -> anyhow::Result<ConfigServerEndpoints> {
+    ConfigServerEndpoints::parse_many(inputs, explicit_token, |url| {
+        TunnelScheme::try_from(url).is_ok()
+    })
+}
+
 pub async fn run_web_client(
     config_server_url: &str,
     machine_id_options: MachineIdOptions,
@@ -137,9 +146,30 @@ pub async fn run_web_client(
     manager: Arc<NativeInstanceManager>,
     hooks: Option<Arc<dyn WebClientHooks>>,
 ) -> Result<WebClient> {
+    run_web_client_with_endpoints(
+        &[config_server_url],
+        None,
+        machine_id_options,
+        hostname,
+        secure_mode,
+        manager,
+        hooks,
+    )
+    .await
+}
+
+pub async fn run_web_client_with_endpoints<S: AsRef<str>>(
+    config_server_urls: &[S],
+    explicit_token: Option<&str>,
+    machine_id_options: MachineIdOptions,
+    hostname: Option<String>,
+    secure_mode: bool,
+    manager: Arc<NativeInstanceManager>,
+    hooks: Option<Arc<dyn WebClientHooks>>,
+) -> Result<WebClient> {
     let machine_id = resolve_machine_id(&machine_id_options)
         .with_context(|| "failed to resolve machine id for web client")?;
-    let endpoint = parse_config_server_endpoint(config_server_url)?;
+    let endpoints = parse_config_server_endpoints(config_server_urls, explicit_token)?;
 
     let config = TomlConfigLoader::default();
     let global_ctx = Arc::new(GlobalCtx::new(config.clone()));
@@ -154,10 +184,10 @@ pub async fn run_web_client(
 
     Ok(WebClient::new(
         ConfigServerConnector {
-            url: endpoint.connect_url().clone(),
+            url: endpoints.primary_connect_url().clone(),
             connector,
         },
-        endpoint.token(),
+        endpoints.token(),
         machine_id,
         hostname,
         secure_mode,

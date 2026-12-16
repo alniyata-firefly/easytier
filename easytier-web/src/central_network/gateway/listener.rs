@@ -15,7 +15,8 @@ use tokio::{task::JoinSet, time::timeout};
 use super::NetworkInstanceManager;
 
 const GATEWAY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_PENDING_CONNECTIONS: usize = 32;
+const MAX_PENDING_DEMUX_CONNECTIONS: usize = 64;
+const MAX_PENDING_PEER_ACCEPTS: usize = 32;
 
 type PendingAccept<L> = BoxFuture<'static, (L, anyhow::Result<Box<dyn Tunnel>>)>;
 
@@ -24,7 +25,8 @@ pub struct GatewayListener<L> {
     accepting: Option<PendingAccept<L>>,
     local_info: Option<(url::Url, Arc<dyn ListenerConnectionCounter>)>,
     instances: Arc<NetworkInstanceManager>,
-    pending: JoinSet<Option<Box<dyn Tunnel>>>,
+    pending_demux: JoinSet<Result<AcceptedTunnelRoute, TunnelError>>,
+    pending_peer_accepts: JoinSet<()>,
 }
 
 impl<L> std::fmt::Debug for GatewayListener<L> {
@@ -43,7 +45,8 @@ impl<L> GatewayListener<L> {
             accepting: None,
             local_info: None,
             instances,
-            pending: JoinSet::new(),
+            pending_demux: JoinSet::new(),
+            pending_peer_accepts: JoinSet::new(),
         }
     }
 }
@@ -64,7 +67,8 @@ impl<L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static> SocketListener
 
     async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
         loop {
-            if self.accepting.is_none() && self.pending.len() < MAX_PENDING_CONNECTIONS {
+            if self.accepting.is_none() && self.pending_demux.len() < MAX_PENDING_DEMUX_CONNECTIONS
+            {
                 let mut inner = self.inner.take().expect("idle listener");
                 self.local_info = Some((inner.local_url(), inner.connection_counter()));
                 // WebSocket acceptance includes its HTTP upgrade. Preserve
@@ -78,32 +82,38 @@ impl<L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static> SocketListener
                 );
             }
             tokio::select! {
-                completed = self.pending.join_next(), if !self.pending.is_empty() => {
+                completed = self.pending_peer_accepts.join_next(), if !self.pending_peer_accepts.is_empty() => {
+                    if let Some(Err(error)) = completed {
+                        tracing::warn!(%error, "Gateway peer accept task failed");
+                    }
+                }
+                completed = self.pending_demux.join_next(), if !self.pending_demux.is_empty() => {
                     match completed {
-                        Some(Ok(Some(tunnel))) => return Ok(tunnel),
-                        Some(Err(error)) => tracing::warn!(%error, "Gateway connection task failed"),
-                        _ => {}
+                        Some(Ok(Ok(AcceptedTunnelRoute::Web(tunnel)))) => return Ok(tunnel),
+                        Some(Ok(Ok(AcceptedTunnelRoute::Peer(tunnel, mesh_name)))) => {
+                            if self.pending_peer_accepts.len() >= MAX_PENDING_PEER_ACCEPTS {
+                                tracing::warn!(%mesh_name, "Gateway peer accept queue saturated, dropping peer tunnel");
+                            } else {
+                                let instances = self.instances.clone();
+                                self.pending_peer_accepts.spawn(async move {
+                                    match instances.accept_peer_tunnel(&mesh_name, tunnel).await {
+                                        Some(Ok(())) => {}
+                                        Some(Err(error)) => tracing::warn!(%error, %mesh_name, "failed to accept Gateway peer tunnel"),
+                                        None => tracing::warn!(%mesh_name, "Gateway network unavailable, dropping connection"),
+                                    }
+                                });
+                            }
+                        }
+                        Some(Ok(Err(error))) => tracing::warn!(%error, "failed to demultiplex tunnel, dropping connection"),
+                        Some(Err(error)) => tracing::warn!(%error, "Gateway demux task failed"),
+                        None => {}
                     }
                 }
                 (inner, accepted) = async { self.accepting.as_mut().unwrap().await }, if self.accepting.is_some() => {
                     self.accepting = None;
                     self.inner = Some(inner);
                     let tunnel = accepted?;
-                    let instances = self.instances.clone();
-                    self.pending.spawn(async move {
-                        match accept_demux_server_tunnel(tunnel).await {
-                            Ok(AcceptedTunnelRoute::Web(tunnel)) => return Some(tunnel),
-                            Ok(AcceptedTunnelRoute::Peer(tunnel, mesh_name)) => {
-                                match instances.accept_peer_tunnel(&mesh_name, tunnel).await {
-                                    Some(Ok(())) => {}
-                                    Some(Err(error)) => tracing::warn!(%error, %mesh_name, "failed to accept Gateway peer tunnel"),
-                                    None => tracing::warn!(%mesh_name, "Gateway network unavailable, dropping connection"),
-                                }
-                            }
-                            Err(error) => tracing::warn!(%error, "failed to demultiplex tunnel, dropping connection"),
-                        }
-                        None
-                    });
+                    self.pending_demux.spawn(accept_demux_server_tunnel(tunnel));
                 }
             }
         }
@@ -452,11 +462,11 @@ mod tests {
         sender.send(server).unwrap();
         // A previous Web connection finishes while the new one is upgrading.
         let (previous, _previous_client) = create_ring_tunnel_pair();
-        listener.pending.spawn(async move {
+        listener.pending_demux.spawn(async move {
             while accepted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
-            Some(previous)
+            Ok(AcceptedTunnelRoute::Web(previous))
         });
         let _web = timeout(Duration::from_secs(1), listener.accept())
             .await
@@ -484,7 +494,7 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut listener = GatewayListener::new(TestListener(receiver), instances);
         let mut clients = Vec::new();
-        for _ in 0..MAX_PENDING_CONNECTIONS + 1 {
+        for _ in 0..MAX_PENDING_DEMUX_CONNECTIONS + 1 {
             let (server, client) = create_ring_tunnel_pair();
             sender.send(server).unwrap();
             clients.push(client);
@@ -494,7 +504,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(listener.pending.len(), MAX_PENDING_CONNECTIONS);
+        assert_eq!(listener.pending_demux.len(), MAX_PENDING_DEMUX_CONNECTIONS);
         assert_eq!(listener.inner.as_ref().unwrap().0.len(), 1);
         drop(listener);
         let (mut stream, _sink) = clients.remove(0).split();
@@ -528,8 +538,8 @@ mod tests {
             .unwrap();
         let (mut stream, _) = tunnel.split();
         assert_eq!(stream.next().await.unwrap().unwrap().payload(), b"rpc");
-        assert_eq!(listener.pending.len(), 1);
-        listener.pending.abort_all();
-        while listener.pending.join_next().await.is_some() {}
+        assert_eq!(listener.pending_demux.len(), 1);
+        listener.pending_demux.abort_all();
+        while listener.pending_demux.join_next().await.is_some() {}
     }
 }

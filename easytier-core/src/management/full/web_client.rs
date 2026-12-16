@@ -103,6 +103,100 @@ async fn connect_config_server(
         .map_err(|_| anyhow::anyhow!("config-server connection timed out after {timeout:?}"))?
 }
 
+fn redact_url_for_log(url: &Url) -> Url {
+    let mut sanitized = url.clone();
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    let _ = sanitized.set_password(None);
+    let _ = sanitized.set_username("");
+    sanitized
+}
+
+fn strip_ws_trailing_token_segment(url: &mut Url) {
+    let prefix = {
+        let path = url.path().trim_end_matches('/');
+        match path.rfind('/') {
+            Some(0) | None => "/".to_owned(),
+            Some(pos) => path[..pos].to_owned(),
+        }
+    };
+    url.set_path(&prefix);
+}
+
+fn decode_last_path_segment(url: &Url) -> anyhow::Result<Option<String>> {
+    let Some(segment) = url.path_segments().and_then(|mut segments| segments.next_back()) else {
+        return Ok(None);
+    };
+    if segment.is_empty() {
+        return Ok(None);
+    }
+    let decoded = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map_err(|error| anyhow::anyhow!("failed to decode config server token: {error}"))?;
+    Ok(Some(decoded.into_owned()))
+}
+
+fn parse_single_endpoint(
+    raw: &str,
+    explicit_token: Option<&str>,
+    supports_scheme: impl FnOnce(&Url) -> bool,
+) -> anyhow::Result<ConfigServerEndpoint> {
+    let endpoint = Url::parse(raw.trim())
+        .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
+    if !supports_scheme(&endpoint) {
+        anyhow::bail!("unsupported config server scheme: {}", endpoint.scheme());
+    }
+    if endpoint.host_str().is_none() {
+        anyhow::bail!("config server URL must contain a host");
+    }
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        anyhow::bail!("config server URL must not contain userinfo");
+    }
+    if endpoint.fragment().is_some() {
+        anyhow::bail!("config server URL must not contain a fragment");
+    }
+
+    let is_ws = matches!(endpoint.scheme(), "ws" | "wss");
+    let mut connect_url = endpoint;
+    let token = if let Some(explicit) = explicit_token {
+        let explicit = explicit.trim();
+        if explicit.is_empty() {
+            anyhow::bail!("empty token");
+        }
+        if is_ws {
+            if decode_last_path_segment(&connect_url)?.as_deref() == Some(explicit) {
+                strip_ws_trailing_token_segment(&mut connect_url);
+            }
+        } else {
+            let embedded = decode_last_path_segment(&connect_url)?;
+            if let Some(embedded) = embedded {
+                if embedded != explicit {
+                    anyhow::bail!(
+                        "config server URL embeds a different token than explicit config server token"
+                    );
+                }
+            } else if !matches!(connect_url.path(), "" | "/") {
+                anyhow::bail!("config server URL must not contain trailing path segments");
+            }
+            connect_url.set_path("");
+        }
+        explicit.to_owned()
+    } else {
+        let token = decode_last_path_segment(&connect_url)?.unwrap_or_default();
+        if token.is_empty() {
+            anyhow::bail!("empty token");
+        }
+        if is_ws {
+            strip_ws_trailing_token_segment(&mut connect_url);
+        } else {
+            connect_url.set_path("");
+        }
+        token
+    };
+
+    Ok(ConfigServerEndpoint { connect_url, token })
+}
+
 /// Normalized config-server endpoint and authentication token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigServerEndpoint {
@@ -112,17 +206,8 @@ pub struct ConfigServerEndpoint {
 
 impl std::fmt::Debug for ConfigServerEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut endpoint = self.connect_url.clone();
-        if let Some(position) = endpoint.path().rfind('/') {
-            let path = format!("{}<redacted>", &endpoint.path()[..=position]);
-            endpoint.set_path(&path);
-        }
-        endpoint.set_query(None);
-        endpoint.set_fragment(None);
-        let _ = endpoint.set_password(None);
-        let _ = endpoint.set_username("");
         f.debug_struct("ConfigServerEndpoint")
-            .field("connect_url", &endpoint)
+            .field("connect_url", &redact_url_for_log(&self.connect_url))
             .field("token", &"<redacted>")
             .finish()
     }
@@ -130,33 +215,103 @@ impl std::fmt::Debug for ConfigServerEndpoint {
 
 impl ConfigServerEndpoint {
     pub fn parse(input: &str, supports_scheme: impl FnOnce(&Url) -> bool) -> anyhow::Result<Self> {
-        let endpoint = Url::parse(input)
-            .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
-        if !supports_scheme(&endpoint) {
-            anyhow::bail!("unsupported config server scheme: {}", endpoint.scheme());
-        }
+        parse_single_endpoint(input, None, supports_scheme)
+    }
 
-        let token = endpoint
-            .path_segments()
-            .and_then(|mut segments| segments.next_back())
-            .map(|segment| percent_encoding::percent_decode_str(segment).decode_utf8())
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("failed to decode config server token: {error}"))?
-            .map(|token| token.to_string())
-            .unwrap_or_default();
-        if token.is_empty() {
-            anyhow::bail!("empty token");
-        }
-
-        let mut connect_url = endpoint;
-        if !matches!(connect_url.scheme(), "ws" | "wss") {
-            connect_url.set_path("");
-        }
-        Ok(Self { connect_url, token })
+    pub fn parse_with_token(
+        input: &str,
+        explicit_token: Option<&str>,
+        supports_scheme: impl FnOnce(&Url) -> bool,
+    ) -> anyhow::Result<Self> {
+        parse_single_endpoint(input, explicit_token, supports_scheme)
     }
 
     pub fn connect_url(&self) -> &Url {
         &self.connect_url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+/// Ordered list of normalized config-server endpoints sharing one authentication token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfigServerEndpoints {
+    connect_urls: Vec<Url>,
+    token: String,
+}
+
+impl std::fmt::Debug for ConfigServerEndpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let urls: Vec<Url> = self.connect_urls.iter().map(redact_url_for_log).collect();
+        f.debug_struct("ConfigServerEndpoints")
+            .field("connect_urls", &urls)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ConfigServerEndpoints {
+    pub fn parse_str(
+        input: &str,
+        explicit_token: Option<&str>,
+        mut supports_scheme: impl FnMut(&Url) -> bool,
+    ) -> anyhow::Result<Self> {
+        let items: Vec<&str> = input
+            .split([',', '\r', '\n'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        Self::parse_many(&items, explicit_token, &mut supports_scheme)
+    }
+
+    pub fn parse_many<S: AsRef<str>>(
+        inputs: &[S],
+        explicit_token: Option<&str>,
+        mut supports_scheme: impl FnMut(&Url) -> bool,
+    ) -> anyhow::Result<Self> {
+        let mut connect_urls = Vec::new();
+        let mut resolved_token: Option<String> = None;
+
+        for raw_group in inputs {
+            for raw in raw_group
+                .as_ref()
+                .split([',', '\r', '\n'])
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+            {
+                let parsed = parse_single_endpoint(raw, explicit_token, &mut supports_scheme)?;
+                if let Some(existing) = &resolved_token {
+                    if existing != parsed.token() {
+                        anyhow::bail!(
+                            "all config server URLs must share the same authentication token"
+                        );
+                    }
+                } else {
+                    resolved_token = Some(parsed.token().to_owned());
+                }
+                if !connect_urls.contains(parsed.connect_url()) {
+                    connect_urls.push(parsed.connect_url().clone());
+                }
+            }
+        }
+
+        let Some(token) = resolved_token else {
+            anyhow::bail!("at least one config server URL is required");
+        };
+        Ok(Self {
+            connect_urls,
+            token,
+        })
+    }
+
+    pub fn connect_urls(&self) -> &[Url] {
+        &self.connect_urls
+    }
+
+    pub fn primary_connect_url(&self) -> &Url {
+        &self.connect_urls[0]
     }
 
     pub fn token(&self) -> &str {
@@ -937,12 +1092,19 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_preserves_websocket_path_and_validates_scheme() {
-        let endpoint =
+    fn endpoint_preserves_websocket_path_and_strips_token() {
+        let root_ws =
             ConfigServerEndpoint::parse("wss://example.com/team", |url| url.scheme() == "wss")
                 .unwrap();
-        assert_eq!(endpoint.token(), "team");
-        assert_eq!(endpoint.connect_url().as_str(), "wss://example.com/team");
+        assert_eq!(root_ws.token(), "team");
+        assert_eq!(root_ws.connect_url().as_str(), "wss://example.com/");
+
+        let prefixed_ws = ConfigServerEndpoint::parse("wss://example.com/ws/team", |url| {
+            url.scheme() == "wss"
+        })
+        .unwrap();
+        assert_eq!(prefixed_ws.token(), "team");
+        assert_eq!(prefixed_ws.connect_url().as_str(), "wss://example.com/ws");
 
         let error =
             ConfigServerEndpoint::parse("unknown://example.com/team", |_| false).unwrap_err();
@@ -950,6 +1112,68 @@ mod tests {
             error
                 .to_string()
                 .contains("unsupported config server scheme")
+        );
+    }
+
+    #[test]
+    fn multi_endpoints_parse_dedup_and_validate_tokens() {
+        let parsed = ConfigServerEndpoints::parse_str(
+            "udp://a.example:22020/secret-tok, tcp://a.example:22020/secret-tok\nwss://a.example/ws/secret-tok,udp://a.example:22020/secret-tok",
+            None,
+            |url| matches!(url.scheme(), "udp" | "tcp" | "wss"),
+        )
+        .unwrap();
+        assert_eq!(parsed.token(), "secret-tok");
+        assert_eq!(
+            parsed
+                .connect_urls()
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "udp://a.example:22020",
+                "tcp://a.example:22020",
+                "wss://a.example/ws",
+            ]
+        );
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("secret-tok"));
+
+        // Mismatched embedded tokens must fail.
+        assert!(
+            ConfigServerEndpoints::parse_str(
+                "udp://a.example:22020/tok1,tcp://a.example:22020/tok2",
+                None,
+                |_| true
+            )
+            .is_err()
+        );
+
+        // Explicit token allows tokenless URLs and preserves WS route prefixes.
+        let with_explicit = ConfigServerEndpoints::parse_many(
+            &["udp://a.example:22020", "wss://a.example/ws"],
+            Some("secret-tok"),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(with_explicit.token(), "secret-tok");
+        assert_eq!(
+            with_explicit
+                .connect_urls()
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            vec!["udp://a.example:22020", "wss://a.example/ws"]
+        );
+
+        // Userinfo and fragment must be rejected.
+        assert!(
+            ConfigServerEndpoints::parse_str("tcp://user:pass@a.example:22020/tok", None, |_| true)
+                .is_err()
+        );
+        assert!(
+            ConfigServerEndpoints::parse_str("wss://a.example/ws/tok#frag", None, |_| true)
+                .is_err()
         );
     }
 
