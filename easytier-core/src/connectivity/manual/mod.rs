@@ -276,35 +276,164 @@ where
             );
         }
 
-        let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
+const DUAL_STACK_STAGGER_DELAY: Duration = Duration::from_millis(250);
+const MAX_DUAL_STACK_CANDIDATES: usize = 6;
+const MAX_CONCURRENT_DUAL_STACK_DIALS: usize = 4;
+
+fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::new();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        if addr.is_ipv6() {
+            v6.push(addr);
         } else {
-            let remote_addr = resolve_url_addrs(
+            v4.push(addr);
+        }
+    }
+    let (mut primary, mut secondary) = if prefer_ipv6 { (v6, v4) } else { (v4, v6) };
+    primary.reverse();
+    secondary.reverse();
+    let mut ordered = Vec::with_capacity((primary.len() + secondary.len()).min(MAX_DUAL_STACK_CANDIDATES));
+    while ordered.len() < MAX_DUAL_STACK_CANDIDATES && (!primary.is_empty() || !secondary.is_empty())
+    {
+        if let Some(addr) = primary.pop() {
+            ordered.push(addr);
+        }
+        if ordered.len() < MAX_DUAL_STACK_CANDIDATES
+            && let Some(addr) = secondary.pop()
+        {
+            ordered.push(addr);
+        }
+    }
+    ordered
+}
+
+        let transport = ManualTransport::from_url(&endpoint.url)?;
+        let tunnel = if transport == ManualTransport::ByteStream {
+            let connected =
+                ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?);
+            self.protocol
+                .upgrade_client(connected, endpoint.url)
+                .await?
+        } else {
+            let resolved = resolve_url_addrs(
                 &endpoint.url,
                 manual_default_port(&endpoint.url),
                 self.options.socket_context(transport, ip_version),
                 self.dns.as_ref(),
             )
-            .await?
-            .choose(&mut rand::thread_rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
+            .await?;
+            let candidates = order_dual_stack_candidates(resolved, self.options.prefer_ipv6);
+            if candidates.is_empty() {
+                return Err(TunnelError::NoDnsRecordFound(ip_version).into());
+            }
+            if candidates.len() == 1 {
+                let connected = connect_resolved(
+                    self.host.clone(),
+                    transport,
+                    candidates[0],
+                    Vec::new(),
+                    self.options.tcp_bind.clone(),
+                    self.options.udp_bind.clone(),
+                )
+                .await?;
+                self.protocol
+                    .upgrade_client(connected, endpoint.url)
+                    .await?
+            } else {
+                let mut next_idx = 0usize;
+                let mut in_flight: tokio::task::JoinSet<anyhow::Result<Box<dyn Tunnel>>> =
+                    tokio::task::JoinSet::new();
+                let mut last_error: Option<anyhow::Error> = None;
+
+                let spawn_candidate = |in_flight: &mut tokio::task::JoinSet<anyhow::Result<Box<dyn Tunnel>>>,
+                                       addr: SocketAddr| {
+                    let host = self.host.clone();
+                    let protocol = self.protocol.clone();
+                    let tcp_bind = self.options.tcp_bind.clone();
+                    let udp_bind = self.options.udp_bind.clone();
+                    let url = endpoint.url.clone();
+                    in_flight.spawn(async move {
+                        let connected =
+                            connect_resolved(host, transport, addr, Vec::new(), tcp_bind, udp_bind)
+                                .await?;
+                        protocol.upgrade_client(connected, url).await
+                    });
+                };
+
+                spawn_candidate(&mut in_flight, candidates[next_idx]);
+                next_idx += 1;
+
+                let winner = loop {
+                    let can_stagger = next_idx < candidates.len()
+                        && in_flight.len() < MAX_CONCURRENT_DUAL_STACK_DIALS;
+                    if can_stagger {
+                        tokio::select! {
+                            _ = crate::foundation::time::sleep(DUAL_STACK_STAGGER_DELAY) => {
+                                spawn_candidate(&mut in_flight, candidates[next_idx]);
+                                next_idx += 1;
+                            }
+                            joined = in_flight.join_next() => {
+                                match joined {
+                                    Some(Ok(Ok(tunnel))) => break Ok(tunnel),
+                                    Some(Ok(Err(error))) => {
+                                        last_error = Some(error);
+                                        if next_idx < candidates.len() {
+                                            spawn_candidate(&mut in_flight, candidates[next_idx]);
+                                            next_idx += 1;
+                                        }
+                                    }
+                                    Some(Err(join_err)) => {
+                                        last_error = Some(anyhow::anyhow!("dual-stack dial task failed: {join_err}"));
+                                    }
+                                    None => {
+                                        if next_idx < candidates.len() {
+                                            spawn_candidate(&mut in_flight, candidates[next_idx]);
+                                            next_idx += 1;
+                                        } else {
+                                            break Err(last_error.unwrap_or_else(|| {
+                                                TunnelError::NoDnsRecordFound(ip_version).into()
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(joined) = in_flight.join_next().await {
+                        match joined {
+                            Ok(Ok(tunnel)) => break Ok(tunnel),
+                            Ok(Err(error)) => {
+                                last_error = Some(error);
+                                if next_idx < candidates.len()
+                                    && in_flight.len() < MAX_CONCURRENT_DUAL_STACK_DIALS
+                                {
+                                    spawn_candidate(&mut in_flight, candidates[next_idx]);
+                                    next_idx += 1;
+                                }
+                            }
+                            Err(join_err) => {
+                                last_error = Some(anyhow::anyhow!(
+                                    "dual-stack dial task failed: {join_err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        break Err(last_error.unwrap_or_else(|| {
+                            TunnelError::NoDnsRecordFound(ip_version).into()
+                        }));
+                    }
+                };
+
+                in_flight.abort_all();
+                while in_flight.join_next().await.is_some() {}
+                winner?
+            }
         };
 
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,

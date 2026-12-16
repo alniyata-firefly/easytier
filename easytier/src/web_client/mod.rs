@@ -51,6 +51,30 @@ impl WebClient {
         S: ToString,
         H: ToString,
     {
+        Self::new_multi(
+            vec![Arc::new(connector)],
+            token,
+            machine_id,
+            hostname,
+            secure_mode,
+            manager,
+            hooks,
+        )
+    }
+
+    pub fn new_multi<S, H>(
+        connectors: Vec<Arc<dyn TunnelDialer>>,
+        token: S,
+        machine_id: uuid::Uuid,
+        hostname: H,
+        secure_mode: bool,
+        manager: Arc<NativeInstanceManager>,
+        hooks: Option<Arc<dyn WebClientHooks>>,
+    ) -> Self
+    where
+        S: ToString,
+        H: ToString,
+    {
         let config = WebClientConfig {
             token: token.to_string(),
             machine_id,
@@ -60,8 +84,8 @@ impl WebClient {
             secure_mode,
         };
         #[cfg(feature = "management")]
-        let inner = easytier_core::management::WebClient::new(
-            connector,
+        let inner = easytier_core::management::WebClient::new_multi(
+            connectors,
             config,
             manager,
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
@@ -69,8 +93,8 @@ impl WebClient {
             Arc::new(NativeLoggerControl),
         );
         #[cfg(not(feature = "management"))]
-        let inner = easytier_core::management::WebClient::new(
-            connector,
+        let inner = easytier_core::management::WebClient::new_multi(
+            connectors,
             config,
             manager,
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
@@ -109,7 +133,7 @@ impl WebClientHooks for DefaultHooks {}
 
 struct ConfigServerConnector {
     url: Url,
-    connector: ManualTunnelConnector<NativeInstanceHost>,
+    connector: Arc<ManualTunnelConnector<NativeInstanceHost>>,
 }
 
 #[async_trait]
@@ -179,14 +203,25 @@ pub async fn run_web_client_with_endpoints<S: AsRef<str>>(
     global_ctx.set_flags(flags);
     let hostname =
         hostname.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().to_string());
-    let connector =
-        runtime_one_shot_manual_connector(global_ctx, &config, manager.process_runtime())?;
+    let connector = Arc::new(runtime_one_shot_manual_connector(
+        global_ctx,
+        &config,
+        manager.process_runtime(),
+    )?);
+    let connectors: Vec<Arc<dyn TunnelDialer>> = endpoints
+        .connect_urls()
+        .iter()
+        .cloned()
+        .map(|url| {
+            Arc::new(ConfigServerConnector {
+                url,
+                connector: connector.clone(),
+            }) as Arc<dyn TunnelDialer>
+        })
+        .collect();
 
-    Ok(WebClient::new(
-        ConfigServerConnector {
-            url: endpoints.primary_connect_url().clone(),
-            connector,
-        },
+    Ok(WebClient::new_multi(
+        connectors,
         endpoints.token(),
         machine_id,
         hostname,

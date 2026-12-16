@@ -35,6 +35,8 @@ const AUTH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 // Keep retry ownership in this loop when transport or protocol handshakes stall.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const FEATURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const PROTOCOL_STAGGER_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+const MAX_CONCURRENT_PROTOCOL_DIALS: usize = 4;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 3_500;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS: u32 = 15_000;
 const MIN_HEARTBEAT_INTERVAL_MS: u32 = 1_000;
@@ -519,6 +521,25 @@ where
         storage: Arc<dyn ConfigFileStorage>,
         #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
     ) -> Self {
+        Self::new_multi(
+            vec![Arc::new(connector)],
+            config,
+            instances,
+            hooks,
+            storage,
+            #[cfg(feature = "management")]
+            logger,
+        )
+    }
+
+    pub fn new_multi(
+        connectors: Vec<Arc<dyn TunnelDialer>>,
+        config: WebClientConfig,
+        instances: Arc<InstanceManager<F>>,
+        hooks: Arc<dyn InstanceMutationHooks>,
+        storage: Arc<dyn ConfigFileStorage>,
+        #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
+    ) -> Self {
         let manager_guard = instances.register_daemon();
         let backend = Arc::new(NativeWebClientBackend {
             instances,
@@ -527,7 +548,7 @@ where
             #[cfg(feature = "management")]
             logger,
         });
-        Self::start(connector, config, backend, Some(manager_guard))
+        Self::start_multi(connectors, config, backend, Some(manager_guard))
     }
 }
 
@@ -538,13 +559,13 @@ impl WebClient<()> {
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
     ) -> Self {
-        Self::start(connector, config, backend, None)
+        Self::start_multi(vec![Arc::new(connector)], config, backend, None)
     }
 }
 
 impl<F> WebClient<F> {
-    fn start<T: TunnelDialer + 'static>(
-        connector: T,
+    fn start_multi(
+        connectors: Vec<Arc<dyn TunnelDialer>>,
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
         manager_guard: Option<DaemonGuard>,
@@ -557,7 +578,7 @@ impl<F> WebClient<F> {
         });
         let tasks = AbortOnDropHandle::new(tokio::spawn(web_client_routine(
             controller.clone(),
-            Box::new(connector),
+            connectors,
         )));
 
         Self {
@@ -582,16 +603,211 @@ impl<F> WebClient<F> {
     }
 }
 
+async fn establish_session_on_connector(
+    connector: Arc<dyn TunnelDialer>,
+    controller: Arc<WebClientController>,
+) -> anyhow::Result<WebClientSession> {
+    let scheme = connector.remote_url().scheme().to_owned();
+    let connection = connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await?;
+    let session = WebClientSession::new(connection, controller.clone());
+    let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
+        Ok(Ok(feature)) => feature.support_encryption,
+        Ok(Err(easytier_proto::rpc_types::error::Error::InvalidMethodIndex(_, _)))
+            if !controller.config.secure_mode =>
+        {
+            tracing::warn!(
+                scheme = %scheme,
+                "config server does not implement GetFeature; using legacy tunnel"
+            );
+            false
+        }
+        Ok(Err(error)) => {
+            drop(session);
+            anyhow::bail!("GetFeature RPC failed on {scheme}: {error}");
+        }
+        Err(_) => {
+            drop(session);
+            anyhow::bail!("GetFeature RPC timed out on {scheme} after {FEATURE_TIMEOUT:?}");
+        }
+    };
+
+    if support_encryption && web_security::web_secure_tunnel_supported() {
+        drop(session);
+        let connection = connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await?;
+        let connection = time::timeout(CONNECT_TIMEOUT, web_security::upgrade_client_tunnel(connection))
+            .await
+            .map_err(|_| anyhow::anyhow!("config-server secure handshake timed out on {scheme}"))?
+            .map_err(|error| anyhow::anyhow!("config-server secure handshake failed on {scheme}: {error}"))?;
+        return Ok(WebClientSession::new(connection, controller));
+    }
+
+    if support_encryption {
+        if controller.config.secure_mode {
+            drop(session);
+            anyhow::bail!("secure mode requires web secure-tunnel support in the local build");
+        }
+        tracing::warn!(
+            scheme = %scheme,
+            "server supports encryption but the local build is using a legacy tunnel"
+        );
+    }
+    if controller.config.secure_mode {
+        drop(session);
+        anyhow::bail!("secure mode requires config-server encryption support");
+    }
+
+    Ok(session)
+}
+
+async fn race_config_server_connectors(
+    connectors: &[Arc<dyn TunnelDialer>],
+    order: &[usize],
+    controller: Arc<WebClientController>,
+) -> anyhow::Result<(usize, WebClientSession)> {
+    if order.is_empty() {
+        anyhow::bail!("no config-server connectors configured");
+    }
+    if order.len() == 1 {
+        let idx = order[0];
+        let session = establish_session_on_connector(connectors[idx].clone(), controller).await?;
+        return Ok((idx, session));
+    }
+
+    let mut next_pos = 0usize;
+    let mut race_set: JoinSet<anyhow::Result<(usize, WebClientSession)>> = JoinSet::new();
+    let mut last_error: Option<anyhow::Error> = None;
+
+    let spawn_branch =
+        |race_set: &mut JoinSet<anyhow::Result<(usize, WebClientSession)>>, idx: usize| {
+            let connector = connectors[idx].clone();
+            let controller = controller.clone();
+            race_set.spawn(async move {
+                let session = establish_session_on_connector(connector, controller).await?;
+                Ok((idx, session))
+            });
+        };
+
+    spawn_branch(&mut race_set, order[next_pos]);
+    next_pos += 1;
+
+    let winner = loop {
+        let can_stagger =
+            next_pos < order.len() && race_set.len() < MAX_CONCURRENT_PROTOCOL_DIALS;
+        if can_stagger {
+            tokio::select! {
+                _ = time::sleep(PROTOCOL_STAGGER_DELAY) => {
+                    spawn_branch(&mut race_set, order[next_pos]);
+                    next_pos += 1;
+                }
+                joined = race_set.join_next() => {
+                    match joined {
+                        Some(Ok(Ok(result))) => break Ok(result),
+                        Some(Ok(Err(error))) => {
+                            tracing::debug!(%error, "config-server protocol candidate failed");
+                            last_error = Some(error);
+                            if next_pos < order.len() {
+                                spawn_branch(&mut race_set, order[next_pos]);
+                                next_pos += 1;
+                            }
+                        }
+                        Some(Err(join_error)) => {
+                            last_error = Some(anyhow::anyhow!("config-server dial task failed: {join_error}"));
+                        }
+                        None => {
+                            if next_pos < order.len() {
+                                spawn_branch(&mut race_set, order[next_pos]);
+                                next_pos += 1;
+                            } else {
+                                break Err(last_error.unwrap_or_else(|| {
+                                    anyhow::anyhow!("all config-server endpoints failed")
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(joined) = race_set.join_next().await {
+            match joined {
+                Ok(Ok(result)) => break Ok(result),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "config-server protocol candidate failed");
+                    last_error = Some(error);
+                    if next_pos < order.len() && race_set.len() < MAX_CONCURRENT_PROTOCOL_DIALS {
+                        spawn_branch(&mut race_set, order[next_pos]);
+                        next_pos += 1;
+                    }
+                }
+                Err(join_error) => {
+                    last_error = Some(anyhow::anyhow!(
+                        "config-server dial task failed: {join_error}"
+                    ));
+                }
+            }
+        } else {
+            break Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("all config-server endpoints failed")));
+        }
+    };
+
+    // Lifecycle barrier: ensure all losing tunnels and probe RPC managers are
+    // fully aborted and closed before the single winner sends its first Heartbeat.
+    race_set.abort_all();
+    while race_set.join_next().await.is_some() {}
+    winner
+}
+
 async fn web_client_routine(
     controller: Arc<WebClientController>,
-    connector: Box<dyn TunnelDialer>,
+    connectors: Vec<Arc<dyn TunnelDialer>>,
 ) {
+    if connectors.is_empty() {
+        tracing::error!("web client started without any config-server endpoints");
+        return;
+    }
+
+    let mut sticky_index = 0usize;
     loop {
         controller
             .connection_state
             .transport_state(WebClientConnectionState::Connecting);
-        let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await {
-            Ok(connection) => connection,
+
+        // When the controller explicitly denied auth (Rejected / PendingApproval),
+        // retry only the sticky endpoint first so we do not hammer every backup
+        // protocol with a revoked or unapproved token; fall back to full race only
+        // if that sticky endpoint is no longer reachable.
+        let established = if controller.connection_state.has_auth_decision() && connectors.len() > 1
+        {
+            match establish_session_on_connector(connectors[sticky_index].clone(), controller.clone())
+                .await
+            {
+                Ok(session) => Ok((sticky_index, session)),
+                Err(sticky_error) => {
+                    tracing::debug!(
+                        %sticky_error,
+                        "sticky config-server endpoint unreachable during auth retry; racing all endpoints"
+                    );
+                    let mut order = Vec::with_capacity(connectors.len());
+                    for idx in 0..connectors.len() {
+                        if idx != sticky_index {
+                            order.push(idx);
+                        }
+                    }
+                    race_config_server_connectors(&connectors, &order, controller.clone()).await
+                }
+            }
+        } else {
+            let mut order = Vec::with_capacity(connectors.len());
+            order.push(sticky_index);
+            for idx in 0..connectors.len() {
+                if idx != sticky_index {
+                    order.push(idx);
+                }
+            }
+            race_config_server_connectors(&connectors, &order, controller.clone()).await
+        };
+
+        let (winner_idx, mut session) = match established {
+            Ok(result) => result,
             Err(error) => {
                 controller
                     .connection_state
@@ -602,82 +818,14 @@ async fn web_client_routine(
             }
         };
 
+        sticky_index = winner_idx;
         controller
             .connection_state
             .transport_state(WebClientConnectionState::Authenticating);
-        // A WebSocket transport URL can contain the device access token.
-        tracing::info!("connected to config server");
-        let mut session = WebClientSession::new(connection, controller.clone());
-        let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
-            Ok(Ok(feature)) => feature.support_encryption,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "GetFeature RPC failed; using legacy tunnel");
-                false
-            }
-            Err(_) => {
-                tracing::warn!("GetFeature RPC timed out; using legacy tunnel");
-                false
-            }
-        };
-
-        if support_encryption && web_security::web_secure_tunnel_supported() {
-            drop(session);
-            let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await
-            {
-                Ok(connection) => connection,
-                Err(error) => {
-                    controller
-                        .connection_state
-                        .transport_state(WebClientConnectionState::Disconnected);
-                    tracing::warn!(%error, "failed to reconnect secure config-server tunnel");
-                    time::sleep(controller.connection_state.retry_interval()).await;
-                    continue;
-                }
-            };
-            let connection = match web_security::upgrade_client_tunnel(connection).await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    controller
-                        .connection_state
-                        .transport_state(WebClientConnectionState::Disconnected);
-                    tracing::warn!(%error, "config-server secure handshake failed");
-                    time::sleep(controller.connection_state.retry_interval()).await;
-                    continue;
-                }
-            };
-            let mut session = WebClientSession::new(connection, controller.clone());
-            session.start_heartbeat().await;
-            session.wait().await;
-            drop(session);
-            controller
-                .connection_state
-                .transport_state(WebClientConnectionState::Disconnected);
-            time::sleep(controller.connection_state.retry_interval()).await;
-            continue;
-        }
-
-        if support_encryption {
-            if controller.config.secure_mode {
-                controller
-                    .connection_state
-                    .transport_state(WebClientConnectionState::Disconnected);
-                tracing::warn!("secure mode requires web secure-tunnel support in the local build");
-                time::sleep(controller.connection_state.retry_interval()).await;
-                continue;
-            }
-            tracing::warn!(
-                "server supports encryption but the local build is using a legacy tunnel"
-            );
-        }
-        if controller.config.secure_mode {
-            controller
-                .connection_state
-                .transport_state(WebClientConnectionState::Disconnected);
-            tracing::warn!("secure mode requires config-server encryption support");
-            time::sleep(controller.connection_state.retry_interval()).await;
-            continue;
-        }
-
+        tracing::info!(
+            scheme = %connectors[winner_idx].remote_url().scheme(),
+            "connected to config server"
+        );
         session.start_heartbeat().await;
         session.wait().await;
         drop(session);
@@ -1370,5 +1518,285 @@ mod tests {
                 assert_eq!(state.retry_interval(), RETRY_INTERVAL);
             }
         }
+    }
+
+    struct MockServerDialer {
+        url: Url,
+        dials: Arc<AtomicUsize>,
+        mode: MockDialerMode,
+    }
+
+    #[derive(Clone)]
+    enum MockDialerMode {
+        HangConnect,
+        StallGetFeature {
+            heartbeats: Arc<AtomicUsize>,
+        },
+        Serve {
+            auth_state: Arc<AtomicU8>,
+            heartbeats: Arc<AtomicUsize>,
+            delay: std::time::Duration,
+        },
+    }
+
+    #[derive(Clone)]
+    struct StallingGetFeatureRpc {
+        heartbeats: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl WebServerService for StallingGetFeatureRpc {
+        type Controller = BaseController;
+
+        async fn heartbeat(
+            &self,
+            _: BaseController,
+            _: HeartbeatRequest,
+        ) -> easytier_proto::rpc_types::error::Result<HeartbeatResponse> {
+            self.heartbeats.fetch_add(1, Ordering::AcqRel);
+            Ok(HeartbeatResponse {
+                auth_state: Some(HeartbeatAuthState::Authorized as i32),
+                ..Default::default()
+            })
+        }
+
+        async fn get_feature(
+            &self,
+            _: BaseController,
+            _: GetFeatureRequest,
+        ) -> easytier_proto::rpc_types::error::Result<GetFeatureResponse> {
+            pending().await
+        }
+    }
+
+    #[async_trait]
+    impl TunnelDialer for MockServerDialer {
+        async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
+            self.dials.fetch_add(1, Ordering::AcqRel);
+            match &self.mode {
+                MockDialerMode::HangConnect => pending().await,
+                MockDialerMode::StallGetFeature { heartbeats } => {
+                    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+                    let rpc = BidirectRpcManager::new();
+                    rpc.rpc_server().registry().register(
+                        WebServerServiceServer::new(StallingGetFeatureRpc {
+                            heartbeats: heartbeats.clone(),
+                        }),
+                        "",
+                    );
+                    rpc.run_with_tunnel(server_tunnel);
+                    tokio::spawn(async move {
+                        rpc.wait().await;
+                    });
+                    Ok(client_tunnel)
+                }
+                MockDialerMode::Serve {
+                    auth_state,
+                    heartbeats,
+                    delay,
+                } => {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(*delay).await;
+                    }
+                    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+                    let rpc = BidirectRpcManager::new();
+                    rpc.rpc_server().registry().register(
+                        WebServerServiceServer::new(AuthStateRpc {
+                            state: auth_state.clone(),
+                            requests: heartbeats.clone(),
+                        }),
+                        "",
+                    );
+                    rpc.run_with_tunnel(server_tunnel);
+                    tokio::spawn(async move {
+                        rpc.wait().await;
+                    });
+                    Ok(client_tunnel)
+                }
+            }
+        }
+
+        fn remote_url(&self) -> Url {
+            self.url.clone()
+        }
+    }
+
+    fn test_web_client_config() -> WebClientConfig {
+        WebClientConfig {
+            token: "test-token".to_owned(),
+            machine_id: uuid::Uuid::new_v4(),
+            hostname: "test-host".to_owned(),
+            device_os: DeviceOsInfo::default(),
+            easytier_version: "2.7.2".to_owned(),
+            secure_mode: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn staggered_race_fails_over_when_primary_stalls() {
+        let primary_dials = Arc::new(AtomicUsize::new(0));
+        let backup_dials = Arc::new(AtomicUsize::new(0));
+        let backup_heartbeats = Arc::new(AtomicUsize::new(0));
+        let connectors: Vec<Arc<dyn TunnelDialer>> = vec![
+            Arc::new(MockServerDialer {
+                url: "udp://primary.invalid:22020".parse().unwrap(),
+                dials: primary_dials.clone(),
+                mode: MockDialerMode::HangConnect,
+            }),
+            Arc::new(MockServerDialer {
+                url: "tcp://backup.invalid:22020".parse().unwrap(),
+                dials: backup_dials.clone(),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Authorized as u8)),
+                    heartbeats: backup_heartbeats.clone(),
+                    delay: std::time::Duration::ZERO,
+                },
+            }),
+        ];
+        let client = WebClient::<()>::start_multi(
+            connectors,
+            test_web_client_config(),
+            Arc::new(ImmediateStateChangeBackend),
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while client.connection_state() != WebClientConnectionState::Authorized {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("backup connector must win via staggered race when primary hangs");
+        assert!(primary_dials.load(Ordering::Acquire) >= 1);
+        assert!(backup_dials.load(Ordering::Acquire) >= 1);
+        assert!(backup_heartbeats.load(Ordering::Acquire) >= 1);
+    }
+
+    #[tokio::test]
+    async fn get_feature_timeout_fails_branch_without_plaintext_downgrade() {
+        let primary_heartbeats = Arc::new(AtomicUsize::new(0));
+        let backup_heartbeats = Arc::new(AtomicUsize::new(0));
+        let connectors: Vec<Arc<dyn TunnelDialer>> = vec![
+            Arc::new(MockServerDialer {
+                url: "udp://primary.invalid:22020".parse().unwrap(),
+                dials: Arc::new(AtomicUsize::new(0)),
+                mode: MockDialerMode::StallGetFeature {
+                    heartbeats: primary_heartbeats.clone(),
+                },
+            }),
+            Arc::new(MockServerDialer {
+                url: "tcp://backup.invalid:22020".parse().unwrap(),
+                dials: Arc::new(AtomicUsize::new(0)),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Authorized as u8)),
+                    heartbeats: backup_heartbeats.clone(),
+                    delay: std::time::Duration::ZERO,
+                },
+            }),
+        ];
+        let client = WebClient::<()>::start_multi(
+            connectors,
+            test_web_client_config(),
+            Arc::new(ImmediateStateChangeBackend),
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while client.connection_state() != WebClientConnectionState::Authorized {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("backup must win while stalled GetFeature primary never downgrades");
+        assert_eq!(primary_heartbeats.load(Ordering::Acquire), 0);
+        assert!(backup_heartbeats.load(Ordering::Acquire) >= 1);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_protocol_winners_only_send_heartbeat_on_single_session() {
+        let hb_a = Arc::new(AtomicUsize::new(0));
+        let hb_b = Arc::new(AtomicUsize::new(0));
+        let connectors: Vec<Arc<dyn TunnelDialer>> = vec![
+            Arc::new(MockServerDialer {
+                url: "udp://a.invalid:22020".parse().unwrap(),
+                dials: Arc::new(AtomicUsize::new(0)),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Authorized as u8)),
+                    heartbeats: hb_a.clone(),
+                    delay: std::time::Duration::from_millis(650),
+                },
+            }),
+            Arc::new(MockServerDialer {
+                url: "tcp://b.invalid:22020".parse().unwrap(),
+                dials: Arc::new(AtomicUsize::new(0)),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Authorized as u8)),
+                    heartbeats: hb_b.clone(),
+                    delay: std::time::Duration::from_millis(50),
+                },
+            }),
+        ];
+        let controller = Arc::new(WebClientController {
+            config: test_web_client_config(),
+            backend: Arc::new(ImmediateStateChangeBackend),
+            runtime_id: uuid::Uuid::new_v4(),
+            connection_state: ConnectionState::new(),
+        });
+        let (_winner_idx, winner) =
+            race_config_server_connectors(&connectors, &[0, 1], controller.clone())
+                .await
+                .unwrap();
+        // Before start_heartbeat(), neither protocol has received any Heartbeat.
+        assert_eq!(hb_a.load(Ordering::Acquire), 0);
+        assert_eq!(hb_b.load(Ordering::Acquire), 0);
+        winner.start_heartbeat().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while hb_a.load(Ordering::Acquire) + hb_b.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let servers_with_hb = usize::from(hb_a.load(Ordering::Acquire) > 0)
+            + usize::from(hb_b.load(Ordering::Acquire) > 0);
+        assert_eq!(servers_with_hb, 1);
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_short_circuits_other_protocols() {
+        let backup_dials = Arc::new(AtomicUsize::new(0));
+        let connectors: Vec<Arc<dyn TunnelDialer>> = vec![
+            Arc::new(MockServerDialer {
+                url: "udp://primary.invalid:22020".parse().unwrap(),
+                dials: Arc::new(AtomicUsize::new(0)),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Rejected as u8)),
+                    heartbeats: Arc::new(AtomicUsize::new(0)),
+                    delay: std::time::Duration::ZERO,
+                },
+            }),
+            Arc::new(MockServerDialer {
+                url: "tcp://backup.invalid:22020".parse().unwrap(),
+                dials: backup_dials.clone(),
+                mode: MockDialerMode::Serve {
+                    auth_state: Arc::new(AtomicU8::new(HeartbeatAuthState::Authorized as u8)),
+                    heartbeats: Arc::new(AtomicUsize::new(0)),
+                    delay: std::time::Duration::ZERO,
+                },
+            }),
+        ];
+        let client = WebClient::<()>::start_multi(
+            connectors,
+            test_web_client_config(),
+            Arc::new(ImmediateStateChangeBackend),
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.connection_state() != WebClientConnectionState::Rejected {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("primary rejection must surface immediately");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(backup_dials.load(Ordering::Acquire), 0);
     }
 }
