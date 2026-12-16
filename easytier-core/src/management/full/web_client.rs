@@ -328,6 +328,8 @@ pub struct WebClientConfig {
     pub device_os: DeviceOsInfo,
     pub easytier_version: String,
     pub secure_mode: bool,
+    pub server_public_key: Option<[u8; 32]>,
+    pub direct_secure_handshake: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -609,6 +611,43 @@ async fn establish_session_on_connector(
 ) -> anyhow::Result<WebClientSession> {
     let scheme = connector.remote_url().scheme().to_owned();
     let connection = connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await?;
+
+    // Fast single-connection Noise_NK authenticated handshake when a controller
+    // static public key is pinned: 1 RTT, zero GetFeature probe, zero downgrade.
+    if let Some(server_pubkey) = controller.config.server_public_key {
+        anyhow::ensure!(
+            web_security::web_secure_tunnel_supported(),
+            "pinned controller public key requires web secure-tunnel support in the local build"
+        );
+        let connection = time::timeout(
+            CONNECT_TIMEOUT,
+            web_security::upgrade_client_tunnel_nk(connection, &server_pubkey),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("config-server Noise_NK handshake timed out on {scheme}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("config-server Noise_NK authentication failed on {scheme}: {error}")
+        })?;
+        return Ok(WebClientSession::new(connection, controller));
+    }
+
+    // Single-connection direct Noise_NN handshake: eliminates the 2-RTT
+    // GetFeature plaintext probe and zombie probe session on modern easytier-web.
+    if controller.config.direct_secure_handshake && web_security::web_secure_tunnel_supported() {
+        let connection = time::timeout(
+            CONNECT_TIMEOUT,
+            web_security::upgrade_client_tunnel(connection),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("config-server direct secure handshake timed out on {scheme}")
+        })?
+        .map_err(|error| {
+            anyhow::anyhow!("config-server direct secure handshake failed on {scheme}: {error}")
+        })?;
+        return Ok(WebClientSession::new(connection, controller));
+    }
+
     let session = WebClientSession::new(connection, controller.clone());
     let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
         Ok(Ok(feature)) => feature.support_encryption,
@@ -1163,6 +1202,8 @@ mod tests {
                 device_os: DeviceOsInfo::default(),
                 easytier_version: "fixture-version".into(),
                 secure_mode: false,
+                server_public_key: None,
+                direct_secure_handshake: false,
             },
             backend: Arc::new(ImmediateStateChangeBackend),
             runtime_id: uuid::Uuid::new_v4(),
@@ -1355,6 +1396,8 @@ mod tests {
                 device_os: DeviceOsInfo::default(),
                 easytier_version: "test-version".to_owned(),
                 secure_mode: false,
+                server_public_key: None,
+                direct_secure_handshake: false,
             },
             runtime_id,
             vec![registered],
@@ -1629,6 +1672,8 @@ mod tests {
             device_os: DeviceOsInfo::default(),
             easytier_version: "2.7.2".to_owned(),
             secure_mode: false,
+            server_public_key: None,
+            direct_secure_handshake: false,
         }
     }
 
@@ -1798,5 +1843,111 @@ mod tests {
         .expect("primary rejection must surface immediately");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(backup_dials.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn single_connection_noise_nk_succeeds_and_wrong_pubkey_blocks_heartbeat() {
+        use crate::tunnel::web_security::{
+            accept_or_upgrade_server_tunnel_with_key, WebServerStaticKeypair,
+        };
+
+        struct NoiseServerDialer {
+            url: Url,
+            dials: Arc<AtomicUsize>,
+            heartbeats: Arc<AtomicUsize>,
+            keypair: WebServerStaticKeypair,
+        }
+
+        #[async_trait]
+        impl TunnelDialer for NoiseServerDialer {
+            async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
+                self.dials.fetch_add(1, Ordering::AcqRel);
+                let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+                let keypair = self.keypair.clone();
+                let heartbeats = self.heartbeats.clone();
+                tokio::spawn(async move {
+                    if let Ok((tunnel, true)) = accept_or_upgrade_server_tunnel_with_key(
+                        server_tunnel,
+                        Some(keypair.private_key()),
+                    )
+                    .await
+                    {
+                        let rpc = BidirectRpcManager::new();
+                        rpc.rpc_server().registry().register(
+                            WebServerServiceServer::new(AuthStateRpc {
+                                state: Arc::new(AtomicU8::new(
+                                    HeartbeatAuthState::Authorized as u8,
+                                )),
+                                requests: heartbeats,
+                            }),
+                            "",
+                        );
+                        rpc.run_with_tunnel(tunnel);
+                        rpc.wait().await;
+                    }
+                });
+                Ok(client_tunnel)
+            }
+
+            fn remote_url(&self) -> Url {
+                self.url.clone()
+            }
+        }
+
+        let server_key = WebServerStaticKeypair::generate();
+        let ok_dials = Arc::new(AtomicUsize::new(0));
+        let ok_heartbeats = Arc::new(AtomicUsize::new(0));
+        let mut ok_cfg = test_web_client_config();
+        ok_cfg.direct_secure_handshake = true;
+        ok_cfg.server_public_key = Some(*server_key.public_key());
+
+        let client = WebClient::<()>::start_multi(
+            vec![Arc::new(NoiseServerDialer {
+                url: "tcp://controller.invalid:22020".parse().unwrap(),
+                dials: ok_dials.clone(),
+                heartbeats: ok_heartbeats.clone(),
+                keypair: server_key.clone(),
+            })],
+            ok_cfg,
+            Arc::new(ImmediateStateChangeBackend),
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while client.connection_state() != WebClientConnectionState::Authorized {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("single-connection Noise_NK must authorize");
+        assert_eq!(
+            ok_dials.load(Ordering::Acquire),
+            1,
+            "Noise_NK must complete in exactly one connection without a probe dial"
+        );
+        assert!(ok_heartbeats.load(Ordering::Acquire) >= 1);
+
+        // Wrong pinned public key must fail cryptographically before any Heartbeat is sent.
+        let wrong_key = WebServerStaticKeypair::generate();
+        let mitm_dials = Arc::new(AtomicUsize::new(0));
+        let mitm_heartbeats = Arc::new(AtomicUsize::new(0));
+        let mut mitm_cfg = test_web_client_config();
+        mitm_cfg.direct_secure_handshake = true;
+        mitm_cfg.server_public_key = Some(*wrong_key.public_key());
+        let controller = Arc::new(WebClientController {
+            config: mitm_cfg,
+            backend: Arc::new(ImmediateStateChangeBackend),
+            runtime_id: uuid::Uuid::new_v4(),
+            connection_state: ConnectionState::new(),
+        });
+        let dialer: Arc<dyn TunnelDialer> = Arc::new(NoiseServerDialer {
+            url: "tcp://controller.invalid:22020".parse().unwrap(),
+            dials: mitm_dials.clone(),
+            heartbeats: mitm_heartbeats.clone(),
+            keypair: server_key,
+        });
+        let err = establish_session_on_connector(dialer, controller).await;
+        assert!(err.is_err(), "mismatched pinned pubkey must fail handshake");
+        assert_eq!(mitm_dials.load(Ordering::Acquire), 1);
+        assert_eq!(mitm_heartbeats.load(Ordering::Acquire), 0);
     }
 }

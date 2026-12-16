@@ -1298,6 +1298,7 @@ mod tests {
                         webhook_auth: true,
                         advertised_config_server_url: None,
                         advertised_config_server_urls: vec![],
+                        config_server_public_key: None,
                         registration_enabled: false,
                     };
                     let machines = NetworkApi::handle_list_machines(

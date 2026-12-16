@@ -128,6 +128,10 @@ struct Cli {
     )]
     config_server_host: Option<String>,
 
+    /// Optional static X25519 private key (base64 or hex) for Noise_NK controller authentication; auto-generated and persisted in DB if omitted.
+    #[arg(long, env = "ET_CONFIG_SERVER_PRIVATE_KEY", hide_env_values = true)]
+    config_server_private_key: Option<String>,
+
     #[arg(
         long,
         short='a',
@@ -679,13 +683,28 @@ async fn main() {
         ))
     });
 
+    let controller_keypair = Arc::new(
+        db.load_or_create_controller_keypair(cli.config_server_private_key.as_deref())
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("Invalid controller static key configuration: {error}");
+                std::process::exit(2);
+            }),
+    );
+    let controller_public_key_b64 = controller_keypair.public_key_b64();
+    tracing::info!(
+        config_server_public_key = %controller_public_key_b64,
+        "controller Noise_NK identity ready"
+    );
+
     let mut mgr = client_manager::ClientManager::new(
         db.clone(),
         cli.geoip_db,
         heartbeat_policy,
         feature_flags.clone(),
         webhook_config.clone(),
-    );
+    )
+    .with_static_keypair(controller_keypair);
     for spec in &listener_specs {
         let Some(listener) = get_listener_by_url(spec.scheme, &spec.url) else {
             tracing::warn!(url = %spec.url, "unsupported configuration listener skipped");
@@ -782,6 +801,7 @@ async fn main() {
         cli.config_server_port,
         cli.config_server_host,
         advertised_urls,
+        Some(controller_public_key_b64),
         Arc::new(metrics),
         server_logs,
     )

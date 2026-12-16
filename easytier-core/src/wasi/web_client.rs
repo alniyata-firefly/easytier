@@ -355,6 +355,8 @@ impl WasiWebClientRuntime {
                     },
                     easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
                     secure_mode: config.secure_mode,
+                    server_public_key: None,
+                    direct_secure_handshake: false,
                 },
                 backend,
             )

@@ -306,6 +306,50 @@ impl Db {
         &self.orm_db
     }
 
+    pub async fn load_or_create_controller_keypair(
+        &self,
+        override_private_key: Option<&str>,
+    ) -> anyhow::Result<easytier_core::tunnel::web_security::WebServerStaticKeypair> {
+        use easytier_core::tunnel::web_security::{WebServerStaticKeypair, parse_key_32};
+
+        if let Some(raw) = override_private_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = parse_key_32(raw)?;
+            return WebServerStaticKeypair::from_private_key(key);
+        }
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS controller_identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                private_key_b64 TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.db)
+        .await?;
+
+        let generated = WebServerStaticKeypair::generate();
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO controller_identity (id, private_key_b64, created_at)
+            VALUES (1, ?, ?)
+            "#,
+        )
+        .bind(generated.private_key_b64())
+        .bind(now)
+        .execute(&self.db)
+        .await?;
+
+        let stored: String =
+            sqlx::query_scalar("SELECT private_key_b64 FROM controller_identity WHERE id = 1")
+                .fetch_one(&self.db)
+                .await?;
+        let key = parse_key_32(&stored)?;
+        WebServerStaticKeypair::from_private_key(key)
+    }
+
     pub async fn get_user_id<T: ToString>(
         &self,
         user_name: T,

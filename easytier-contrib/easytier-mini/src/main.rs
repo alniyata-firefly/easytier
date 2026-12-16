@@ -7,7 +7,7 @@ use easytier::{
     instance::factory::native_compact_instance_manager_with_runtime,
     rpc_service::ReadOnlyApiRpcServer,
     web_client::{
-        WebClientHooks, parse_config_server_endpoints, run_web_client_with_endpoints,
+        WebClientHooks, parse_config_server_endpoints, run_web_client_with_options,
     },
 };
 
@@ -21,13 +21,15 @@ struct RunOptions {
     config: Option<PathBuf>,
     config_servers: Vec<String>,
     config_server_token: Option<String>,
+    config_server_pubkey: Option<String>,
     machine_id: Option<String>,
     hostname: Option<String>,
     secure_mode: bool,
 }
 
 const USAGE: &str = "usage: easytier-mini [--config <FILE>] [--config-server <URL>...] \
-                     [--config-server-token <TOKEN>] [--machine-id <ID>] [--hostname <NAME>] [--secure-mode]";
+                     [--config-server-token <TOKEN>] [--config-server-pubkey <PUBKEY>] \
+                     [--machine-id <ID>] [--hostname <NAME>] [--secure-mode]";
 
 fn required_value(
     args: &mut impl Iterator<Item = OsString>,
@@ -70,6 +72,14 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Comman
                 required_value(&mut args, "--config-server-token")?
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("--config-server-token must be valid UTF-8"))?,
+            );
+            continue;
+        }
+        if arg == "--config-server-pubkey" {
+            options.config_server_pubkey = Some(
+                required_value(&mut args, "--config-server-pubkey")?
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("--config-server-pubkey must be valid UTF-8"))?,
             );
             continue;
         }
@@ -159,9 +169,10 @@ async fn main() -> anyhow::Result<()> {
     let _daemon_guard = (!options.config_servers.is_empty()).then(|| instances.register_daemon());
     let _web_client = if !options.config_servers.is_empty() {
         Some(
-            run_web_client_with_endpoints(
+            run_web_client_with_options(
                 &options.config_servers,
                 options.config_server_token.as_deref(),
+                options.config_server_pubkey.as_deref(),
                 MachineIdOptions {
                     explicit_machine_id: options.machine_id,
                     state_dir: None,

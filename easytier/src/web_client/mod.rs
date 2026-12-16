@@ -75,6 +75,35 @@ impl WebClient {
         S: ToString,
         H: ToString,
     {
+        Self::new_multi_with_security(
+            connectors,
+            token,
+            machine_id,
+            hostname,
+            secure_mode,
+            None,
+            true,
+            manager,
+            hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_multi_with_security<S, H>(
+        connectors: Vec<Arc<dyn TunnelDialer>>,
+        token: S,
+        machine_id: uuid::Uuid,
+        hostname: H,
+        secure_mode: bool,
+        server_public_key: Option<[u8; 32]>,
+        direct_secure_handshake: bool,
+        manager: Arc<NativeInstanceManager>,
+        hooks: Option<Arc<dyn WebClientHooks>>,
+    ) -> Self
+    where
+        S: ToString,
+        H: ToString,
+    {
         let config = WebClientConfig {
             token: token.to_string(),
             machine_id,
@@ -82,6 +111,8 @@ impl WebClient {
             device_os: web_client_device_os_info(),
             easytier_version: EASYTIER_VERSION.to_owned(),
             secure_mode,
+            server_public_key,
+            direct_secure_handshake,
         };
         #[cfg(feature = "management")]
         let inner = easytier_core::management::WebClient::new_multi(
@@ -182,6 +213,7 @@ pub async fn run_web_client(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_web_client_with_endpoints<S: AsRef<str>>(
     config_server_urls: &[S],
     explicit_token: Option<&str>,
@@ -191,9 +223,39 @@ pub async fn run_web_client_with_endpoints<S: AsRef<str>>(
     manager: Arc<NativeInstanceManager>,
     hooks: Option<Arc<dyn WebClientHooks>>,
 ) -> Result<WebClient> {
+    run_web_client_with_options(
+        config_server_urls,
+        explicit_token,
+        None,
+        machine_id_options,
+        hostname,
+        secure_mode,
+        manager,
+        hooks,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_web_client_with_options<S: AsRef<str>>(
+    config_server_urls: &[S],
+    explicit_token: Option<&str>,
+    server_public_key: Option<&str>,
+    machine_id_options: MachineIdOptions,
+    hostname: Option<String>,
+    secure_mode: bool,
+    manager: Arc<NativeInstanceManager>,
+    hooks: Option<Arc<dyn WebClientHooks>>,
+) -> Result<WebClient> {
     let machine_id = resolve_machine_id(&machine_id_options)
         .with_context(|| "failed to resolve machine id for web client")?;
     let endpoints = parse_config_server_endpoints(config_server_urls, explicit_token)?;
+    let pinned_pubkey = server_public_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(easytier_core::tunnel::web_security::parse_key_32)
+        .transpose()
+        .with_context(|| "invalid --config-server-pubkey")?;
 
     let config = TomlConfigLoader::default();
     let global_ctx = Arc::new(GlobalCtx::new(config.clone()));
@@ -220,12 +282,14 @@ pub async fn run_web_client_with_endpoints<S: AsRef<str>>(
         })
         .collect();
 
-    Ok(WebClient::new_multi(
+    Ok(WebClient::new_multi_with_security(
         connectors,
         endpoints.token(),
         machine_id,
         hostname,
         secure_mode,
+        pinned_pubkey,
+        true,
         manager,
         hooks,
     ))

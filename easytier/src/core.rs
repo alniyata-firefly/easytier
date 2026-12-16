@@ -119,6 +119,13 @@ struct Cli {
 
     #[arg(
         long,
+        env = "ET_CONFIG_SERVER_PUBKEY",
+        help = "Optional pinned X25519 static public key of the config server (base64 or hex) to enforce Noise_NK authentication"
+    )]
+    config_server_pubkey: Option<String>,
+
+    #[arg(
+        long,
         env = "ET_MACHINE_ID",
         help = t!("core_clap.machine_id").to_string()
     )]
@@ -1382,9 +1389,10 @@ async fn run_main_with_shutdown(
             )?.serve().await?);
 
             if !cli.config_server.is_empty() {
-                web_client = Some(web_client::run_web_client_with_endpoints(
+                web_client = Some(web_client::run_web_client_with_options(
                     &cli.config_server,
                     cli.config_server_token.as_deref(),
+                    cli.config_server_pubkey.as_deref(),
                     crate::common::MachineIdOptions {
                         explicit_machine_id: cli.machine_id.clone(),
                         state_dir: cli.state_dir.clone(),

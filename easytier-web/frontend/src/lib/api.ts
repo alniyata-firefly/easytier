@@ -308,6 +308,7 @@ export interface ConsoleInfo {
     username: string;
     advertised_config_server_url?: string | null;
     advertised_config_server_urls?: string[];
+    config_server_public_key?: string | null;
     registration_enabled?: boolean;
     config_server_protocol: string;
     config_server_protocols?: string[];

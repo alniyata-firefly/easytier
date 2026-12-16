@@ -157,6 +157,7 @@ pub struct ClientManager {
 
     geoip_db: Arc<Option<maxminddb::Reader<Vec<u8>>>>,
     heartbeat_policy: HeartbeatPolicy,
+    static_keypair: Option<Arc<web_security::WebServerStaticKeypair>>,
 }
 
 impl ClientManager {
@@ -189,7 +190,16 @@ impl ClientManager {
 
             geoip_db: Arc::new(load_geoip_db(geoip_db)),
             heartbeat_policy,
+            static_keypair: None,
         }
+    }
+
+    pub fn with_static_keypair(
+        mut self,
+        keypair: Arc<web_security::WebServerStaticKeypair>,
+    ) -> Self {
+        self.static_keypair = Some(keypair);
+        self
     }
 
     async fn prune_sessions(sessions: &DashMap<url::Url, Arc<Session>>) {
@@ -237,6 +247,10 @@ impl ClientManager {
         let heartbeat_policy = self.heartbeat_policy;
         let feature_flags = self.feature_flags.clone();
         let webhook_config = self.webhook_config.clone();
+        let static_private_key = self
+            .static_keypair
+            .as_ref()
+            .map(|kp| *kp.private_key());
         self.tasks.spawn(async move {
             let _listener_lifetime = listener_lifetime;
             let _listener_count_guard = listener_count_guard;
@@ -250,7 +264,13 @@ impl ClientManager {
                     let result = tokio::select! {
                         accepted = &mut accepting, if handshakes.len() < MAX_PENDING_HANDSHAKES => {
                             let tunnel = accepted;
-                            handshakes.spawn(web_security::accept_or_upgrade_server_tunnel(tunnel));
+                            handshakes.spawn(async move {
+                                web_security::accept_or_upgrade_server_tunnel_with_key(
+                                    tunnel,
+                                    static_private_key.as_ref(),
+                                )
+                                .await
+                            });
                             break;
                         }
                         result = handshakes.join_next(), if !handshakes.is_empty() => {

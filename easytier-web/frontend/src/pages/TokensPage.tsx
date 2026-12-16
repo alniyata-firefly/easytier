@@ -22,14 +22,15 @@ function connection(info: ConsoleInfo, token: string) {
       : (info.config_server_protocols?.length?info.config_server_protocols:[info.config_server_protocol]).map(protocol=>`${protocol}://${host}:${info.config_server_port}/`);
   const normalized=Array.from(new Set(rawUrls.map(raw=>new URL(raw).href.replace(/\/$/,''))));
   const address=normalized.join('\n');
+  const pubkeyArg=info.config_server_public_key?` --config-server-pubkey ${RuntimeDisplay.shellQuote(info.config_server_public_key)}`:'';
   if(normalized.length<=1){
     const endpoint=new URL(normalized[0]||`${info.config_server_protocol}://${host}:${info.config_server_port}/`);
     endpoint.pathname=`${endpoint.pathname.replace(/\/+$/,'')}/${encodeURIComponent(token)}`;
-    return {address,command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(endpoint.href)}`};
+    return {address,command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(endpoint.href)}${pubkeyArg}`};
   }
   return {
     address,
-    command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(normalized.join(','))} --config-server-token ${RuntimeDisplay.shellQuote(token)}`,
+    command:`easytier-core --config-server ${RuntimeDisplay.shellQuote(normalized.join(','))} --config-server-token ${RuntimeDisplay.shellQuote(token)}${pubkeyArg}`,
   };
 }
 export function TokensPage({api,consoleInfo}: {api:ApiClient;consoleInfo:ConsoleInfo}) {

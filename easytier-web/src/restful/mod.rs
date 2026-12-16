@@ -60,6 +60,7 @@ pub struct RestfulServer {
     config_server_port: u16,
     config_server_host: Option<String>,
     advertised_config_server_urls: Vec<String>,
+    config_server_public_key: Option<String>,
     observability: Arc<observability::Observability>,
     server_logs: Arc<crate::server_logs::ServerLogs>,
     db: Db,
@@ -87,6 +88,7 @@ struct ConsoleInfoConfig {
     webhook_auth: bool,
     advertised_config_server_url: Option<String>,
     advertised_config_server_urls: Vec<String>,
+    config_server_public_key: Option<String>,
     registration_enabled: bool,
 }
 
@@ -102,6 +104,8 @@ struct GetConsoleInfoJsonResp {
     webhook_auth: bool,
     advertised_config_server_url: Option<String>,
     advertised_config_server_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_server_public_key: Option<String>,
     registration_enabled: bool,
 }
 
@@ -192,6 +196,7 @@ impl RestfulServer {
         config_server_port: u16,
         config_server_host: Option<String>,
         advertised_config_server_urls: Vec<String>,
+        config_server_public_key: Option<String>,
         observability: Arc<observability::Observability>,
         server_logs: Arc<crate::server_logs::ServerLogs>,
     ) -> anyhow::Result<Self> {
@@ -208,6 +213,7 @@ impl RestfulServer {
             config_server_port,
             config_server_host,
             advertised_config_server_urls,
+            config_server_public_key,
             observability,
             server_logs,
             db,
@@ -274,6 +280,7 @@ impl RestfulServer {
             webhook_auth: config.webhook_auth,
             advertised_config_server_url: config.advertised_config_server_url,
             advertised_config_server_urls: config.advertised_config_server_urls,
+            config_server_public_key: config.config_server_public_key,
             registration_enabled: config.registration_enabled,
         }
         .into())
@@ -438,6 +445,7 @@ impl RestfulServer {
                 webhook_auth: self.webhook_config.has_external_endpoint(),
                 advertised_config_server_url: self.advertised_config_server_urls.first().cloned(),
                 advertised_config_server_urls: self.advertised_config_server_urls,
+                config_server_public_key: self.config_server_public_key,
                 registration_enabled: !self.feature_flags.disable_registration,
             }))
             .layer(Extension(self.feature_flags.clone()))
