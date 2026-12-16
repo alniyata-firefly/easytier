@@ -312,7 +312,6 @@ export interface ConsoleInfo {
     config_server_protocol: string;
     config_server_protocols?: string[];
     config_server_port: number;
-    config_server_host?: string | null;
     /// Operator-configured address for the enrollment command; absent when the
     /// dashboard should use the browser origin.
     config_server_host?: string | null;
