@@ -55,7 +55,7 @@ pub struct SharedVirtualNic {
     member_tunnel_table: SharedVirtualNicMemberTunnelTable,
     member_registrations: BTreeMap<SharedVirtualNicMemberId, SharedVirtualNicMemberRegistrationId>,
     dispatcher: Option<SharedVirtualNicDispatcher>,
-    #[cfg(mobile)]
+    #[cfg(any(mobile, all(test, unix)))]
     mobile_fd_owner: Option<std::os::fd::OwnedFd>,
 }
 
@@ -69,7 +69,7 @@ impl SharedVirtualNic {
             member_tunnel_table: SharedVirtualNicMemberTunnelTable::default(),
             member_registrations: BTreeMap::new(),
             dispatcher: None,
-            #[cfg(mobile)]
+            #[cfg(any(mobile, all(test, unix)))]
             mobile_fd_owner: None,
         }
     }
@@ -267,6 +267,11 @@ impl SharedVirtualNic {
         if let Some(dispatcher) = self.dispatcher.take() {
             dispatcher.shutdown_without_invalidation().await;
         }
+        #[cfg(any(mobile, all(test, unix)))]
+        {
+            // 在分发器完全退出后释放克隆持有的移动端 TUN 描述符，避免 Android VpnService 无法销毁接口。
+            self.mobile_fd_owner = None;
+        }
         #[cfg(target_os = "windows")]
         self.nic.lock().await.clear_windows_device();
     }
@@ -426,7 +431,10 @@ impl SharedVirtualNic {
             self.ipv4_addresses.clone(),
         )
         .await?;
-        self.sync_dispatcher_sources(&dispatcher).await?;
+        if let Err(err) = self.sync_dispatcher_sources(&dispatcher).await {
+            dispatcher.shutdown_without_invalidation().await;
+            return Err(err);
+        }
         self.dispatcher = Some(dispatcher);
         self.mobile_fd_owner = Some(owner);
         Ok(())
@@ -662,6 +670,32 @@ impl SharedVirtualNicMember {
             .map_err(anyhow::Error::from)??;
         self.registration
             .register_tunnel(self.close_notifier.clone())
+    }
+
+    #[cfg(any(mobile, all(test, unix)))]
+    pub async fn detach_for_mobile(&self) {
+        self.registration
+            .member_tunnel_table
+            .unregister(self.member_id, self.registration.registration_id);
+        let member = self.clone();
+        let _ = SHARED_VIRTUAL_NIC_RUNTIME
+            .spawn(async move {
+                let mut shared_nic = member.shared_nic.lock().await;
+                if let Err(err) = shared_nic
+                    .remove_member_registration_claims(
+                        member.member_id,
+                        member.registration.registration_id,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        member_id = ?member.member_id,
+                        ?err,
+                        "failed to detach mobile shared virtual nic member"
+                    );
+                }
+            })
+            .await;
     }
 
     #[cfg(mobile)]

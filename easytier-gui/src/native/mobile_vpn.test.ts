@@ -1234,6 +1234,20 @@ describe('Android VPN native boundaries', () => {
     expect(mocks.startVpn).not.toHaveBeenCalled()
   })
 
+  it('reports vpn_stop_timeout rather than vpn_native_status_timeout when polling crosses the stop deadline', async () => {
+    const vpn = await loadVpnModule()
+    mocks.stopVpn.mockImplementationOnce(async () => ({}))
+    mocks.getVpnStatus.mockImplementation(
+      () => new Promise(resolve => setTimeout(() => resolve({ state: 'stopping', running: true }), 7)),
+    )
+    const failure = vpn.suspendMobileVpnService().catch(error => error)
+    await vi.advanceTimersByTimeAsync(15200)
+    const error = await failure
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toBe('vpn_stop_timeout')
+    expect(vpn.getMobileVpnFailureCode(error)).toBeUndefined()
+  })
+
   it('bounds a hung stop status query after Core detach and still allows Retry Disconnect', async () => {
     setConfig('A'); setReady('A', '10.0.0.1')
     const vpn = await loadVpnModule()

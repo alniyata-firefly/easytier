@@ -1776,6 +1776,10 @@ impl NicCtx {
     #[cfg(mobile)]
     pub(crate) async fn stop_mobile(&mut self) {
         self.shutdown().await;
+        // 同步注销共享虚拟网卡成员并等待空闲分发器释放克隆的 TUN fd，确保上层停止 VPN 时不再残留句柄。
+        if let NicBackend::Shared(member) = &self.backend {
+            member.detach_for_mobile().await;
+        }
     }
 }
 

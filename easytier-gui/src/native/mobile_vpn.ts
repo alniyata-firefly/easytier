@@ -383,6 +383,8 @@ async function doStopVpn(force = false) {
   // listener is attached, or a listener may have been recreated on resume.
   const deadline = Date.now() + VPN_TRANSITION_TIMEOUT_MS
   while (true) {
+    // 轮询休眠跨越超时阈值时应直接返回停止超时，避免误报为原生状态查询无响应。
+    if (Date.now() >= deadline) throw new Error('vpn_stop_timeout')
     const status = await readNativeVpnStatus(deadline, 'vpn_stop_timeout')
     if (!status || typeof status.running !== 'boolean') throw new Error('vpn_stop_status_unavailable')
     if (status.state === 'stopped' && !status.running) {

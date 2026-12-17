@@ -434,3 +434,42 @@ fn registry_replaces_invalid_devices() {
         &next.shared_nic,
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_mobile_releases_cloned_tun_fd_synchronously() {
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (tun_end, mut peer_end) = UnixStream::pair().unwrap();
+    peer_end.set_nonblocking(true).unwrap();
+
+    let mut registry = SharedVirtualNicRegistry::new();
+    let member = create_member(&mut registry, "", 1300, None);
+    {
+        let mut shared_nic = member.shared_nic.lock().await;
+        shared_nic
+            .attach_member_registration(member.member_id, member.registration.registration_id)
+            .await
+            .unwrap();
+        shared_nic.mobile_fd_owner = Some(OwnedFd::from(tun_end));
+    }
+
+    let mut buf = [0u8; 1];
+    assert_eq!(
+        peer_end.read(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "对端在释放 mobile_fd_owner 前应保持打开状态",
+    );
+
+    // 即使注册表和成员句柄仍然存活，同步注销移动端成员后也必须立即关闭克隆持有的 fd。
+    member.detach_for_mobile().await;
+
+    assert!(member.shared_nic.lock().await.mobile_fd_owner.is_none());
+    assert_eq!(
+        peer_end.read(&mut buf).unwrap(),
+        0,
+        "释放 mobile_fd_owner 后对端应立即收到 EOF",
+    );
+}

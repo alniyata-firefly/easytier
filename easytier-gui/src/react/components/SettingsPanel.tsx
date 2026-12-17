@@ -219,7 +219,7 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
           </Panel>
         )}
 
-        <Panel title={t('theme')}>
+        <Panel title={t('appearance')}>
           <div className="form-grid">
             <Field label={t('theme')}>
               <select
@@ -282,7 +282,7 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
       </div>
 
       <div className="actions">
-        <Button icon="info" tone="ghost" onClick={() => setAboutOpen(true)}>
+        <Button icon="info" onClick={() => setAboutOpen(true)}>
           {t('about')}
         </Button>
         <Button

@@ -89,6 +89,7 @@
   "managementPendingApproval": "设备变更待审批",
   "managementDeviceId": "设备 ID",
   "copyManagementDeviceId": "复制设备 ID",
+  "appearance": "外观",
   "theme": "主题",
   "light": "浅色",
   "dark": "深色",

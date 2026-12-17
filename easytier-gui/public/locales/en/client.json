@@ -89,6 +89,7 @@
   "managementPendingApproval": "Device change awaiting approval",
   "managementDeviceId": "Device ID",
   "copyManagementDeviceId": "Copy device ID",
+  "appearance": "Appearance",
   "theme": "Theme",
   "light": "Light",
   "dark": "Dark",
