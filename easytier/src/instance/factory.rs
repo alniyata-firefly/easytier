@@ -262,10 +262,7 @@ impl ProcessRuntimeProvider for NativeInstanceFactory {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::pending, time::Duration};
-
-    use easytier_core::instance::{CoreInstanceState, manager::ConfigFileControl};
-    use tokio::runtime::RuntimeFlavor;
+    use easytier_core::instance::CoreInstanceState;
 
     use super::*;
 

@@ -149,10 +149,14 @@ jobs:
               ['git', 'describe', '--abbrev=8', '--always', '--dirty=~'], text=True).strip()
           if describe.endswith('~'):
               raise ValueError('tracked source changed during the server build')
+          commit_date = subprocess.check_output(
+              ['git', 'log', '-1', '--format=%cd', '--date=format-local:%Y%m%d'],
+              env={**os.environ, 'TZ': 'UTC'}, text=True).strip()
+          expected_version = f'{version}-{describe}-{commit_date}' if commit_date else f'{version}-{describe}'
           binary = artifacts.ROOT / 'target' / target / 'release/easytier-web'
           shown = subprocess.check_output([str(binary), '--version'], text=True).strip()
-          if shown != f'easytier-web {version}-{describe}':
-              raise ValueError('server executable source version mismatch')
+          if shown != f'easytier-web {expected_version}':
+              raise ValueError(f'server executable source version mismatch (got {shown!r}, expected {f"easytier-web {expected_version}"!r})')
           header = subprocess.check_output(['readelf', '-h', str(binary)], text=True)
           linkage = subprocess.check_output(['readelf', '-l', '-d', str(binary)], text=True)
           if 'ELF64' not in header or 'X86-64' not in header:

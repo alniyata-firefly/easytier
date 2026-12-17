@@ -264,15 +264,12 @@ pub(crate) mod tests {
 
     use anyhow::Context as _;
     use futures::{Future, SinkExt, StreamExt};
-    use tokio::net::{TcpListener, TcpSocket, UdpSocket};
     use tokio_util::bytes::{BufMut, Bytes, BytesMut};
     use tokio_util::task::AbortOnDropHandle;
 
     use easytier_core::{
-        connectivity::protocol::raw::TunnelDialer,
-        packet::ZCPacket,
-        socket::SocketListener,
-        tunnel::{Tunnel, TunnelError},
+        connectivity::protocol::raw::TunnelDialer, packet::ZCPacket, socket::SocketListener,
+        tunnel::Tunnel,
     };
 
     use crate::common::netns::NetNS;

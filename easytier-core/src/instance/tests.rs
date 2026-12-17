@@ -248,9 +248,7 @@ mod portable_runtime {
     use crate::{
         config::peers::{HostRoutingPolicy, PeerRuntimeConfig},
         config::runtime::CoreInstanceRuntimeConfig,
-        config::{
-            CoreConfig, IpPrefix, NetworkIdentity, ProxyNetworkConfig, gateway::PortForwardConfig,
-        },
+        config::{CoreConfig, IpPrefix, NetworkIdentity, ProxyNetworkConfig},
         connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
         gateway::proxy::wrapped_transport::{
             WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportEngines,

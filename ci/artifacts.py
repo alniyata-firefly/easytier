@@ -188,13 +188,20 @@ def package_linux(target: str, arch: str) -> None:
     describe = subprocess.check_output(["git", "describe", "--abbrev=8", "--always", "--dirty=~"], cwd=ROOT, text=True).strip()
     if describe.endswith("~"):
         raise ValueError("tracked source changed during the Linux build")
+    commit_date = subprocess.check_output(
+        ["git", "log", "-1", "--format=%cd", "--date=format-local:%Y%m%d"],
+        cwd=ROOT,
+        env={**os.environ, "TZ": "UTC"},
+        text=True,
+    ).strip()
+    expected_version = f"{version}-{describe}-{commit_date}" if commit_date else f"{version}-{describe}"
     stage = ROOT / "artifacts/stage" / f"linux-{arch}"
     fresh_directory(stage)
     for name in ("easytier-core", "easytier-cli", "easytier-web"):
         binary = ROOT / "target" / target / "release" / name
         shown = subprocess.check_output([str(binary), "--version"], text=True).strip()
-        if shown != f"{name} {version}-{describe}":
-            raise ValueError(f"binary source version mismatch: {name}")
+        if shown != f"{name} {expected_version}":
+            raise ValueError(f"binary source version mismatch: {name} (got {shown!r}, expected {f'{name} {expected_version}'!r})")
         header = subprocess.check_output(["readelf", "-h", str(binary)], text=True)
         machine = "X86-64" if arch == "x86_64" else "AArch64"
         if "ELF64" not in header or machine not in header:
