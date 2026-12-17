@@ -232,6 +232,18 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
             .and_then(|mode| mode.local_private_key.as_deref())
             .is_some_and(|key| !key.is_empty());
     config.dns = None;
+    // 兼容旧版客户端（默认回传 tld_dns_zone="et.net" 或 "et.net."）与新版默认空串：
+    // 均等价于默认 Magic DNS 域名，归一化为 None 以避免对旧客户端触发无限重建。
+    #[allow(deprecated)]
+    if config.tld_dns_zone.as_deref().is_some_and(|zone| {
+        let normalized = zone.trim_end_matches('.');
+        normalized.is_empty()
+            || normalized.eq_ignore_ascii_case(
+                easytier_core::config::toml::DEFAULT_ET_DNS_ZONE.trim_end_matches('.'),
+            )
+    }) {
+        config.tld_dns_zone = None;
+    }
     config.acl = None;
     config.port_forwards.clear();
     config.proxy_cidrs.clear();
@@ -520,6 +532,13 @@ fn web_source_runtime_patch(
                     cidr: Some(parse_rpc_ipv4_inet(&route)?),
                 });
             }
+        }
+    }
+    if support_dns_config_patch {
+        #[allow(deprecated)]
+        {
+            current_base.tld_dns_zone = None;
+            desired_base.tld_dns_zone = None;
         }
     }
     if current_base != desired_base {
@@ -2761,5 +2780,43 @@ mod tests {
             .expect("hot patch");
 
         assert_eq!(patch.hostname.as_deref(), Some(""));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_default_tld_dns_zone_converges_without_overwrite() {
+        let mut current = config_with_port_forwards(Vec::new());
+        current.tld_dns_zone = Some("et.net".to_owned());
+        current.data_compress_algo = Some(CompressionAlgoPb::Zstd as i32);
+        current.default_protocol = Some("tcp".to_owned());
+        current.foreign_relay_bps_limit = Some(u64::MAX);
+        current.disable_relay_kcp = Some(false);
+        current.disable_relay_quic = Some(false);
+        current.enable_relay_foreign_network_kcp = Some(false);
+        current.enable_relay_foreign_network_quic = Some(false);
+
+        let mut desired = config_with_port_forwards(Vec::new());
+        desired.tld_dns_zone = None;
+        desired.data_compress_algo = Some(CompressionAlgoPb::Zstd as i32);
+
+        for legacy_zone in [Some("et.net"), Some("et.net."), None] {
+            current.tld_dns_zone = legacy_zone.map(ToOwned::to_owned);
+            let patch = web_source_runtime_patch(&current, &desired, false, false)
+                .expect("build patch")
+                .expect("legacy default tld_dns_zone must not trigger overwrite");
+            assert_eq!(patch, InstanceConfigPatch::default());
+            ensure_runtime_config_converged(&current, &desired, false, false)
+                .expect("legacy client with default tld_dns_zone must converge");
+        }
+
+        current.tld_dns_zone = Some("et.net".to_owned());
+        let mut custom_desired = desired.clone();
+        custom_desired.tld_dns_zone = Some("corp.internal".to_owned());
+        assert!(
+            web_source_runtime_patch(&current, &custom_desired, false, false)
+                .expect("build patch")
+                .is_none(),
+            "custom non-default tld_dns_zone on legacy client must still trigger overwrite"
+        );
     }
 }
