@@ -90,7 +90,10 @@ for (const scenario of [
   assert.equal(await create.isEnabled(), true);
   assert.equal(await importing.isEnabled(), true);
   await page.getByRole('button', { name: /Local lab/ }).waitFor();
-  const initialManaged = await page.evaluate(id => JSON.parse(localStorage.getItem('networkList')).find(row => row.config.instance_id === id), managedId);
+  const readStoredConfigs = () => page.evaluate(isAndroid => isAndroid
+    ? (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? [])
+    : JSON.parse(localStorage.getItem('networkList')), scenario.platform === 'android');
+  const initialManaged = (await readStoredConfigs()).find(row => row.config.instance_id === managedId);
   const callsBefore = await page.evaluate(() => window.__MOCK_CALLS__.length);
   await create.click();
   let editor = page.getByRole('dialog', { name: '编辑网络', exact: true });
@@ -116,7 +119,14 @@ for (const scenario of [
   await editor.getByRole('button', { name: '保存', exact: true }).click();
   await editor.waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: /Imported offline/ }).waitFor();
-  const stored = await page.evaluate(() => ({ configs: JSON.parse(localStorage.getItem('networkList')), enabled: JSON.parse(localStorage.getItem('enabled_networks')) }));
+  const stored = {
+    configs: await readStoredConfigs(),
+    enabled: await page.evaluate(() => JSON.parse(localStorage.getItem('enabled_networks'))),
+  };
+  if (scenario.platform === 'android') {
+    assert.equal(await page.evaluate(() => localStorage.getItem('networkList')), null);
+    assert.equal(await page.evaluate(() => localStorage.getItem('app_mode')), null);
+  }
   assert.equal(stored.configs.length, 4);
   assert.deepEqual(stored.configs.find(row => row.config.instance_id === managedId), initialManaged);
   for (const name of ['Renamed offline', 'Imported offline']) {
@@ -140,7 +150,9 @@ for (const scenario of [
   await page.getByRole('button', { name: /Renamed offline/ }).click();
   await page.getByRole('button', { name: '删除', exact: true }).click();
   await page.getByRole('dialog', { name: '删除', exact: true }).getByRole('button', { name: '删除', exact: true }).click();
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem('networkList')).length === 3);
+  await page.waitForFunction(isAndroid => (isAndroid
+    ? (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? [])
+    : JSON.parse(localStorage.getItem('networkList'))).length === 3, scenario.platform === 'android');
   assert.equal(await page.getByRole('button', { name: /Renamed offline/ }).count(), 0);
   assert.deepEqual(errors, []);
 });

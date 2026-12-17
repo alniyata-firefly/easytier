@@ -118,12 +118,11 @@
 }
 
 .client-network-item:hover {
-  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 .client-network-item.selected {
   border-color: var(--accent-border);
-  background: var(--accent-soft);
 }
 
 .client-network-item > svg {

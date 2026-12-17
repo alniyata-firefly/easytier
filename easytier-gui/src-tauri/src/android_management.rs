@@ -1,4 +1,5 @@
-//! Tauri adapter only; the repository schema and rules live in easytier-core.
+//! 仅作为 Tauri 命令适配层；数据模型与校验规则位于 easytier-core。
+use easytier_core::management::application_client::{ConfigRepository, StoredConfig};
 use easytier_core::management::application_snapshot::{
     ApplicationSnapshot, SnapshotBackend, SnapshotRepository,
 };
@@ -70,6 +71,23 @@ pub async fn save_android_management_preferences(
     tauri::async_runtime::spawn_blocking(move || {
         repo.save_preferences(profile, selected_network)
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_android_management_configs(
+    app: AppHandle,
+    configs: Vec<StoredConfig>,
+) -> Result<(), String> {
+    let repo = app
+        .try_state::<Arc<Repository>>()
+        .ok_or("Android management storage is not initialized")?
+        .inner()
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        repo.save_configs(&configs).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

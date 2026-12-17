@@ -65,7 +65,7 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await disconnectedEditor.getByRole('button', { name: '保存', exact: true }).click();
       await disconnectedEditor.waitFor({ state: 'hidden' });
       await page.getByRole('button', { name: /Saved without VPN/ }).waitFor();
-      const savedId = await page.evaluate(() => JSON.parse(localStorage.getItem('networkList')).find(row => row.config.network_name === 'Saved without VPN').config.instance_id);
+      const savedId = await page.evaluate(() => (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? []).find(row => row.config.network_name === 'Saved without VPN').config.instance_id);
       await page.getByRole('button', { name: '启动', exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '启动', exact: true }).isEnabled(), false);
       assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem('enabled_networks')).includes(id), savedId), false);
@@ -196,7 +196,9 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
     await management.getByRole('textbox', { name: '服务器地址' }).fill('udp://192.0.2.1:22020');
     await management.getByLabel('管理令牌', { exact: true }).fill('mock-token-for-tests');
     await management.getByRole('button', { name: '保存', exact: true }).click(); await management.waitFor({ state: 'hidden' });
-    const mode = await page.evaluate(() => JSON.parse(localStorage.getItem('app_mode')));
+    const mode = await page.evaluate(isAndroid => isAndroid
+      ? window.__MOCK_ANDROID_SNAPSHOT__?.profile
+      : JSON.parse(localStorage.getItem('app_mode')), scenario.platform === 'android');
     assert.equal(mode.config_server_url, 'udp://192.0.2.1:22020/mock-token-for-tests');
     await page.screenshot({ path: path.join(output, `${scenario.name}-settings.png`), fullPage: true });
     if (scenario.name === 'desktop') {

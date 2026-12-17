@@ -174,7 +174,7 @@ export class NativeSession {
         this.retainCleanup(
           await listenGlobalEvents({
             android: this.snapshot.platform === 'android',
-            persist: () => this.persistLocal && this.snapshot.platform !== 'android',
+            persist: () => this.persistLocal,
             changed: () => this.patch({}),
             error: code => this.patch({ errorCode: code }),
           }),

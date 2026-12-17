@@ -11,9 +11,27 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
   const initiallyEnabled = platform !== 'android' || warmNativeEnabled;
   const running = new Set(initiallyEnabled ? Object.keys(configs) : []);
   const sources = { [localId]: 'user', [managedId]: 'web' };
-  const persistConfigs = () => localStorage.setItem('networkList', JSON.stringify(Object.values(configs).map(config => ({ config, source: sources[config.instance_id] || 'user' }))));
+  const readAndroidSnapshot = () => {
+    try { return JSON.parse(sessionStorage.getItem('__mock_android_snapshot__') || 'null'); } catch { return null; }
+  };
+  const writeAndroidSnapshot = snapshot => {
+    window.__MOCK_ANDROID_SNAPSHOT__ = structuredClone(snapshot);
+    sessionStorage.setItem('__mock_android_snapshot__', JSON.stringify(snapshot));
+  };
+  const existingSnapshot = readAndroidSnapshot();
+  if (existingSnapshot) window.__MOCK_ANDROID_SNAPSHOT__ = existingSnapshot;
+  const persistConfigs = () => {
+    const serialized = Object.values(configs).map(config => ({ config, source: sources[config.instance_id] || 'user' }));
+    if (platform === 'android' && readAndroidSnapshot()) {
+      const snapshot = readAndroidSnapshot();
+      snapshot.configs = serialized;
+      writeAndroidSnapshot(snapshot);
+      return;
+    }
+    localStorage.setItem('networkList', JSON.stringify(serialized));
+  };
   const persistEnabled = () => localStorage.setItem('enabled_networks', JSON.stringify([...running]));
-  if (localStorage.getItem('networkList') === null) persistConfigs();
+  if (localStorage.getItem('networkList') === null && !(platform === 'android' && readAndroidSnapshot())) persistConfigs();
   // Remembered configuration is independent from this native process's intent.
   if (localStorage.getItem('enabled_networks') === null) localStorage.setItem('enabled_networks', JSON.stringify(Object.keys(configs)));
   let nativeEnabled = initiallyEnabled, rpcReady = initiallyEnabled, nextTunFd = 10;
@@ -57,7 +75,13 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
     const authorized = !window.__MOCK_MANAGEMENT_STATUS__ || window.__MOCK_MANAGEMENT_STATUS__ === 'authorized';
     const runtimeAllowed = window.__MOCK_MANAGEMENT_CONNECTED__ && authorized && (platform !== 'android' || nativeEnabled);
     if (runtimeAllowed) running.add(managedId);
-    window.__MOCK_EMIT_EVENT__('save_configs', Object.values(configs).map(config => ({ config, source: sources[config.instance_id] || 'user' })));
+    const updated = Object.values(configs).map(config => ({ config, source: sources[config.instance_id] || 'user' }));
+    if (platform === 'android' && readAndroidSnapshot()) {
+      const snapshot = readAndroidSnapshot();
+      snapshot.configs = updated;
+      writeAndroidSnapshot(snapshot);
+    }
+    window.__MOCK_EMIT_EVENT__('save_configs', updated);
     if (runtimeAllowed) {
       window.__MOCK_EMIT_EVENT__('save_enabled_networks', [...running]);
       window.__MOCK_EMIT_EVENT__('pre_run_network_instance', managedId);
@@ -77,6 +101,28 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
       if (command === 'plugin:event|listen') { const id = cb++; eventListeners.set(id, { event: args.event, handler: args.handler }); return id; }
       if (command === 'plugin:event|unlisten') { eventListeners.delete(args.eventId); return; }
       if (command === 'easytier_version') return '2.7.0-browser-mock';
+      if (command === 'bootstrap_android_management') {
+        const currentSnapshot = readAndroidSnapshot();
+        if (currentSnapshot) return structuredClone(currentSnapshot);
+        if (!args.legacy) return null;
+        writeAndroidSnapshot(args.legacy);
+        return structuredClone(args.legacy);
+      }
+      if (command === 'save_android_management_preferences') {
+        const currentSnapshot = readAndroidSnapshot();
+        if (!currentSnapshot) throw new Error('Android management storage is not initialized');
+        currentSnapshot.profile = args.profile;
+        currentSnapshot.selected_network = args.selectedNetwork ?? null;
+        writeAndroidSnapshot(currentSnapshot);
+        return;
+      }
+      if (command === 'save_android_management_configs') {
+        const currentSnapshot = readAndroidSnapshot();
+        if (!currentSnapshot) throw new Error('Android management storage is not initialized');
+        currentSnapshot.configs = args.configs;
+        writeAndroidSnapshot(currentSnapshot);
+        return;
+      }
       if (command === 'init_rpc_connection') { rpcReady = true; window.__MOCK_RPC_READY__ = true; window.__MOCK_NORMAL_MODE__ = args.isNormalMode; window.__MOCK_REMOTE_ACTIVE__ = args.url === 'tcp://192.0.2.44:15999'; window.__MOCK_SERVICE_ACTIVE__ = !args.isNormalMode && !window.__MOCK_REMOTE_ACTIVE__; return; }
       if (command === 'list_network_instance_ids') { const current = activeRunning(); return { running_inst_ids: [...current].map(uuid), disabled_inst_ids: Object.keys(activeConfigs()).filter(id => !current.has(id)).map(uuid) }; }
       if (command === 'get_network_metas') { const source = activeConfigs(), result = { metas: Object.fromEntries(args.instanceIds.filter(id => source[id]).map(id => [id, { network_name: source[id].network_name, config_permission: sources[id] === 'web' ? 3 : 0, source: sources[id] === 'web' ? 2 : 1 }])) }; if (window.__MOCK_HOLD_META__) { window.__MOCK_HOLD_META__ = false; window.__MOCK_META_WAITING__ = true; return new Promise(resolve => { window.__MOCK_RELEASE_META__ = () => { window.__MOCK_META_WAITING__ = false; resolve(result); }; }); } return result; }

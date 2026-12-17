@@ -84,7 +84,8 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       await management.getByLabel('管理令牌', { exact: true }).fill('B'.repeat(43));
       await management.getByRole('button', { name: '保存', exact: true }).click();
       await management.waitFor({ state: 'hidden' });
-      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('app_mode')).config_server_url), `udp://settings.invalid:22020/${'B'.repeat(43)}`);
+      assert.equal(await page.evaluate(() => window.__MOCK_ANDROID_SNAPSHOT__?.profile?.config_server_url), `udp://settings.invalid:22020/${'B'.repeat(43)}`);
+      assert.equal(await page.evaluate(() => localStorage.getItem('app_mode')), null);
       await page.waitForTimeout(2300);
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor();
       calls = await page.evaluate(offset => window.__MOCK_CALLS__.slice(offset), beforeSettings);
@@ -139,7 +140,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
         for (const event of ['pre_run_network_instance', 'post_run_network_instance', 'dhcp_ip_changed'])
           window.__MOCK_EMIT_EVENT__(event, '11111111-1111-4111-8111-111111111111');
       });
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem('networkList')).some(entry => entry.source === 'web'
+      await page.waitForFunction(() => (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? []).some(entry => entry.source === 'web'
         && entry.config.network_name === 'Managed refresh while VPN disconnected' && entry.config.no_tun === true));
       assert.equal(await page.evaluate(() => window.__MOCK_TUN_BINDING__), undefined);
       assert.deepEqual(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids), [], 'paused controller refresh must not recreate Core instances');
@@ -202,7 +203,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       await page.waitForTimeout(100);
       assert.deepEqual(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids), []);
       assert.equal(await page.evaluate(() => window.__MOCK_RPC_READY__ && window.__MOCK_MANAGEMENT_CONNECTED__), true);
-      assert.ok(await page.evaluate(id => JSON.parse(localStorage.getItem('networkList')).some(entry => entry.source === 'web' && entry.config.instance_id === id), managedId));
+      assert.ok(await page.evaluate(id => (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? []).some(entry => entry.source === 'web' && entry.config.instance_id === id), managedId));
       await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
       await page.locator('.client-settings-grid .status').getByText('管理服务器认证通过', { exact: true }).waitFor({ timeout: 6000 });
       assert.deepEqual(errors, []);

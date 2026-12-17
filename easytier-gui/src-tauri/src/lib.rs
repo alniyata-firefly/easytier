@@ -1820,6 +1820,8 @@ pub fn run_gui() -> std::process::ExitCode {
             android_management::bootstrap_android_management,
             #[cfg(target_os = "android")]
             android_management::save_android_management_preferences,
+            #[cfg(target_os = "android")]
+            android_management::save_android_management_configs,
             parse_network_config,
             generate_network_config,
             run_network_instance,

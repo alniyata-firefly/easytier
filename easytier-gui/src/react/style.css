@@ -206,7 +206,7 @@ code, pre, .code-editor {
 }
 
 .button:hover:not(:disabled), .button:active:not(:disabled) {
-  background: var(--accent-soft);
+  background: transparent;
   border-color: var(--accent);
   box-shadow: none;
   text-decoration: none;
@@ -228,7 +228,7 @@ code, pre, .code-editor {
 }
 
 .button.ghost:hover:not(:disabled) {
-  background: var(--accent-soft);
+  background: transparent;
   color: var(--accent-text);
   border-color: transparent;
 }
@@ -290,7 +290,7 @@ input:not([type=checkbox]):not([type=radio]):focus, select:focus, textarea:focus
   border-width: 1px;
   border-color: var(--accent);
   background: var(--input-focus-bg);
-  box-shadow: 0 0 0 3px var(--focus-ring);
+  box-shadow: none;
   outline: none;
   font-weight: 400;
 }

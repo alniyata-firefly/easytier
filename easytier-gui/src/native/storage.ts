@@ -10,6 +10,7 @@ interface AndroidPrefsCache {
 }
 
 let androidPrefs: AndroidPrefsCache | undefined
+let androidConfigs: StoredGuiConfig[] | undefined
 let androidPrefsWrite: Promise<void> = Promise.resolve()
 
 export async function bootstrapAndroidManagement(): Promise<Mode> {
@@ -39,10 +40,22 @@ export async function bootstrapAndroidManagement(): Promise<Mode> {
   if (!snapshot) throw new Error('Android management storage was not initialized')
   const mode = normalizeLoadedMode(snapshot.profile, 'android')
   androidPrefs = { profile: mode, selected_network: snapshot.selected_network ?? null }
+  androidConfigs = parseStoredConfigs(JSON.stringify(snapshot.configs))
   localStorage.removeItem('networkList')
   localStorage.removeItem('app_mode')
   localStorage.removeItem('last_network_instance_id')
   return mode
+}
+
+function persistAndroidConfigs(configs: StoredGuiConfig[]): void {
+  androidConfigs = configs
+  const payload = configs.map(({ config, source }) => ({
+    config: Network.toBackendNetworkConfig(config),
+    source,
+  }))
+  androidPrefsWrite = androidPrefsWrite
+    .catch(() => undefined)
+    .then(() => backend.saveAndroidManagementConfigs(payload))
 }
 
 function persistAndroidPrefs(change: Partial<AndroidPrefsCache>): void {
@@ -95,11 +108,17 @@ export function parseStoredConfigs(raw: string | null): StoredGuiConfig[] {
 }
 
 export function loadStoredConfigs(): StoredGuiConfig[] {
+  if (androidConfigs !== undefined) return [...androidConfigs]
   return parseStoredConfigs(localStorage.getItem('networkList'))
 }
 
 export function saveStoredConfigs(configs: unknown): void {
   const normalized = parseStoredConfigs(JSON.stringify(configs))
+  if (androidConfigs !== undefined) {
+    // Android 端配置权威存储位于原生加密快照，前端仅同步内存缓存，不回写明文 localStorage。
+    androidConfigs = normalized
+    return
+  }
   localStorage.setItem('networkList', JSON.stringify(normalized))
 }
 
@@ -122,6 +141,15 @@ function editableRawConfigs(id: string): unknown[] {
 }
 
 export function saveLocalStoredConfig(config: Network.NetworkConfig): void {
+  if (androidConfigs !== undefined) {
+    const existing = androidConfigs.find(entry => entry.config.instance_id === config.instance_id)
+    if (existing?.source === 'web') throw new Error('managed_config_read_only')
+    const [normalized] = parseStoredConfigs(JSON.stringify([{ config, source: existing?.source ?? 'user' }]))
+    if (!normalized) throw new Error('local_config_invalid')
+    const remaining = androidConfigs.filter(entry => entry.config.instance_id !== config.instance_id)
+    persistAndroidConfigs([...remaining, normalized])
+    return
+  }
   const entries = editableRawConfigs(config.instance_id)
   const source = loadStoredConfigs().find(entry => entry.config.instance_id === config.instance_id)?.source ?? 'user'
   const [normalized] = parseStoredConfigs(JSON.stringify([{ config, source }]))
@@ -130,6 +158,12 @@ export function saveLocalStoredConfig(config: Network.NetworkConfig): void {
 }
 
 export function removeLocalStoredConfig(id: string): void {
+  if (androidConfigs !== undefined) {
+    const existing = androidConfigs.find(entry => entry.config.instance_id === id)
+    if (existing?.source === 'web') throw new Error('managed_config_read_only')
+    persistAndroidConfigs(androidConfigs.filter(entry => entry.config.instance_id !== id))
+    return
+  }
   localStorage.setItem('networkList', JSON.stringify(editableRawConfigs(id)))
 }
 

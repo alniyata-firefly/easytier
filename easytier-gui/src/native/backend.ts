@@ -149,3 +149,6 @@ export const saveAndroidManagementPreferences = (
   profile: Record<string, unknown>,
   selectedNetwork: string | null,
 ) => invoke<void>('save_android_management_preferences', { profile, selectedNetwork })
+
+export const saveAndroidManagementConfigs = (configs: unknown[]) =>
+  invoke<void>('save_android_management_configs', { configs })

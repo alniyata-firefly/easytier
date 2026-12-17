@@ -63,7 +63,7 @@ test('GUI compression saves default, Off and Zstd on Windows and Android without
       await compression.waitFor();
       assert.equal(await compression.inputValue(), '2', `${os} reads existing Zstd configuration`);
       assert.deepEqual(await compression.locator('option').evaluateAll(options => options.map(option => ({ value: option.value, text: option.textContent }))), [
-        { value: 'default', text: labels.compression.default }, { value: '1', text: labels.compression.disabled }, { value: '2', text: 'Zstd' },
+        { value: 'off', text: labels.compression.disabled }, { value: '2', text: 'Zstd' }, { value: '4', text: 'LZ4' }, { value: '3', text: 'LZO' },
       ]);
       assert.equal(await editor.getByRole('combobox', { name: labels.fields.uplink_mode, exact: true }).count(), mobile ? 0 : 1);
       assert.equal(await editor.getByRole('checkbox', { name: labels.fields.bind_device, exact: true }).count(), mobile ? 0 : 1);
@@ -73,7 +73,7 @@ test('GUI compression saves default, Off and Zstd on Windows and Android without
         assert.equal(await editor.getByRole('checkbox', { name: labels.fields[key], exact: true }).count(), 1, `${os} standalone ${key} remains configurable`);
       }
       const saves = [];
-      for (const [index, choice] of ['default', '1', '2'].entries()) {
+      for (const [index, choice] of ['off', '2', '4', '3'].entries()) {
         await compression.selectOption(choice);
         const save = editor.getByRole('button', { name: '保存', exact: true });
         assert.equal(await save.isEnabled(), true);
@@ -82,14 +82,14 @@ test('GUI compression saves default, Off and Zstd on Windows and Android without
         const captured = await page.evaluate(count => window.__CAPTURE__.slice((count - 1) * 2, count * 2), index + 1);
         assert.deepEqual(captured.map(row => row.kind), ['validate', 'save']);
         for (const { config } of captured) {
-          assert.equal(config.data_compress_algo, choice === 'default' ? undefined : Number(choice));
-          if (choice === 'default') assert.equal(Object.hasOwn(config, 'data_compress_algo'), false, 'returning to default removes the previous explicit compression value');
+          assert.equal(config.data_compress_algo, choice === 'off' ? undefined : Number(choice));
+          if (choice === 'off') assert.equal(Object.hasOwn(config, 'data_compress_algo'), false, 'turning compression off removes the previous explicit compression value');
           assert.equal(config.mtu, 1280);
           assert.deepEqual(config.future_fixture, { keep: 'unchanged' });
           if (mobile) { assert.equal(config.uplink, undefined); assert.equal(config.bind_device, false); }
           else { assert.deepEqual(config.uplink, { mode: 'manual', interfaces: ['eth0'] }); assert.equal(config.bind_device, true); }
         }
-        saves.push({ selected: choice || 'default', saved: captured[1].config.data_compress_algo ?? null });
+        saves.push({ selected: choice, saved: captured[1].config.data_compress_algo ?? null });
       }
       const initial = await page.evaluate(() => window.__INITIAL__);
       assert.equal(initial.data_compress_algo, 2);

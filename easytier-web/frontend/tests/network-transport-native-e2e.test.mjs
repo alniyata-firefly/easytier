@@ -19,6 +19,8 @@ function rpcCompression(config) {
     const value = field(config, 'data_compress_algo');
     if (value === undefined || value === 1 || value === 'None') return 1;
     if (value === 2 || value === 'Zstd') return 2;
+    if (value === 3 || value === 'Lzo') return 3;
+    if (value === 4 || value === 'Lz4') return 4;
     throw new Error(`unexpected RPC compression enum: ${JSON.stringify(value)}`);
 }
 const keys = ['data_compress_algo', 'enable_kcp_proxy', 'disable_kcp_input', 'enable_quic_proxy', 'disable_quic_input',
@@ -295,7 +297,7 @@ await test('network transport reaches permanent/temporary native Core and embedd
         await step('invalid algorithm, unknown transport field and wrong type fail without durable changes', async () => {
             const before = durableSnapshot();
             const gatewayBefore = (await gatewayFromPermanent(policyB)).peer_id;
-            for (const transport of [{ data_compress_algo: 3 }, { enable_kcp_proxy: true, unknown_transport: true }, { disable_quic_input: 'false' },
+            for (const transport of [{ data_compress_algo: 5 }, { enable_kcp_proxy: true, unknown_transport: true }, { disable_quic_input: 'false' },
                 { encryption_algorithm: 'bad-cipher' }, { default_protocol: 'https' }, { tld_dns_zone: 'bad..example' }]) {
                 await api.patch(`networks/${networkId}`, { settings: { ...latestSettings, transport } }, [400, 422]);
                 assert.deepEqual(durableSnapshot(), before, 'invalid transport must not change durable desired state');

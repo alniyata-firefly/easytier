@@ -91,7 +91,7 @@ test('network settings restore waits for fresh data, preserves failed drafts, an
     assert.equal(await restore.isDisabled(), true);
     releaseGate(); gate = undefined;
     await page.waitForFunction(() => document.querySelector('input[aria-label="网络名称"]')?.value === 'Fresh server state');
-    assert.equal(await compression().inputValue(), '1');
+    assert.equal(await compression().inputValue(), 'off');
     assert.equal(await panel.getByRole('textbox', { name: '虚拟 IPv4 网段', exact: true }).inputValue(), '10.67.0.0/24');
     assert.equal(await panel.getByRole('combobox', { name: '发起 KCP 代理', exact: true }).inputValue(), 'enabled');
     assert.equal(await panel.getByRole('combobox', { name: '接收 KCP 代理', exact: true }).inputValue(), 'enabled');
