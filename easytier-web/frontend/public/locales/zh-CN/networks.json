@@ -391,6 +391,7 @@
   },
   "transport": {
     "title": "传输设置",
+    "advanced": "高级传输设置",
     "data_compress_algo": "数据压缩",
     "enable_kcp_proxy": "发起 KCP 代理",
     "disable_kcp_input": "接收 KCP 代理",
@@ -399,7 +400,7 @@
     "inherit": "默认（沿用节点）",
     "disabled": "关闭",
     "enabled": "启用",
-    "zstd": "启用 Zstd",
+    "zstd": "Zstd",
     "encryption_algorithm": "加密算法",
     "disable_encryption": "数据加密",
     "default_protocol": "默认连接协议",
@@ -407,7 +408,7 @@
     "tld_dns_zone": "Magic DNS 域名后缀",
     "custom": "自定义",
     "enable_udp_fec": "UDP FEC",
-    "enable_udp_fec_kcp": "FEC / KCP",
-    "enable_udp_fec_quic": "FEC / QUIC"
+    "enable_udp_fec_kcp": "包含 KCP 代理",
+    "enable_udp_fec_quic": "包含 QUIC 代理"
   }
 }

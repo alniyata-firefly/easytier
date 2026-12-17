@@ -115,15 +115,22 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
                     <option value="inherit">{t('preference.inherit')}</option><option value="ipv6">{t('preference.ipv6')}</option><option value="default">{t('preference.default')}</option>
                 </select>
             </Field> : <div className="settings-options">{check('prefer_ipv6')}</div>}
-            <div className="settings-options">{NODE_BOOLEAN_FLAGS.filter(key => (supportsUplinkSelection || key !== 'bind_device') && (mode !== 'member' || !NETWORK_TRANSPORT_FLAGS.has(key)) && !RELAY_FLAGS.has(key)).map(key => check(key, key === 'bind_device' || key === 'multi_thread'))}</div>
-            {mode === 'instance' && <Field label={field('data_compress_algo')} error={errorAt('data_compress_algo')}>
-                <select aria-label={field('data_compress_algo')} value={value.data_compress_algo == null ? 'default' : textValue(value.data_compress_algo)} disabled={busy}
-                    onChange={event => onPatch({ data_compress_algo: event.target.value === 'default' ? undefined : Number(event.target.value) })}>
-                    <option value="default">{t('compression.default')}</option>
-                    <option value="1">{t('compression.disabled')}</option>
-                    <option value="2">{t('compression.zstd')}</option><option value="3">LZO</option><option value="4">LZ4</option>
-                </select>
-            </Field>}
+            <div className="settings-options">{NODE_BOOLEAN_FLAGS.filter(key => (supportsUplinkSelection || key !== 'bind_device') && (mode !== 'member' || !NETWORK_TRANSPORT_FLAGS.has(key)) && !RELAY_FLAGS.has(key) && key !== 'enable_udp_fec' && key !== 'enable_udp_fec_kcp' && key !== 'enable_udp_fec_quic').map(key => check(key, key === 'bind_device' || key === 'multi_thread'))}</div>
+            {mode === 'instance' && <>
+                <div className="settings-options">
+                    <label className="check-row"><input type="checkbox" checked={value.enable_udp_fec === true} disabled={busy} onChange={event => onPatch(event.target.checked ? { enable_udp_fec: true } : { enable_udp_fec: undefined, enable_udp_fec_kcp: undefined, enable_udp_fec_quic: undefined })} /><span>{field('enable_udp_fec')}</span></label>
+                </div>
+                {value.enable_udp_fec === true && <div className="settings-options fec-sub-options">{check('enable_udp_fec_kcp')}{check('enable_udp_fec_quic')}</div>}
+                <Field label={field('data_compress_algo')} error={errorAt('data_compress_algo')}>
+                    <select aria-label={field('data_compress_algo')} value={value.data_compress_algo === 2 || value.data_compress_algo === 3 || value.data_compress_algo === 4 ? textValue(value.data_compress_algo) : 'off'} disabled={busy}
+                        onChange={event => onPatch({ data_compress_algo: event.target.value === 'off' ? undefined : Number(event.target.value) })}>
+                        <option value="off">{t('compression.disabled')}</option>
+                        <option value="2">{t('compression.zstd')}</option>
+                        <option value="4">LZ4</option>
+                        <option value="3">LZO</option>
+                    </select>
+                </Field>
+            </>}
             {mode === 'instance' && <div className="form-grid">{enumField('encryption_algorithm', ENCRYPTION_ALGORITHMS)}{enumField('default_protocol', NODE_PROTOCOLS)}{textField('tld_dns_zone')}</div>}
         </fieldset>
         <fieldset className="node-parameter-section form-stack" disabled={busy}>

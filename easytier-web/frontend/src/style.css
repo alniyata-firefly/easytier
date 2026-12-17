@@ -284,6 +284,7 @@ legend { font-weight: 500; padding: 0 0 10px; }
 @media (max-width: 640px) { .acl-device-grid { grid-template-columns: 1fr; } .acl-default-action .field { justify-content: space-between; } .acl-default-action select { width: 150px; } .acl-workspace { gap: 20px; padding-top: 20px; margin-top: 20px; } }
 .helper { color: var(--muted); font-size: 12px; max-width: 80ch; }
 .settings-options { display: flex; flex-wrap: wrap; gap: 12px; }
+.fec-sub-options { padding-left: 14px; border-left: 2px solid var(--accent-border); margin-top: -6px; }
 .node-parameters,.node-row-list { min-width: 0; }
 .node-row-list { display: flex; flex-direction: column; gap: 16px; }
 .node-parameter-section,.node-parameter-row { min-width: 0; margin: 0; padding: 16px 0; border: 0; border-radius: 0; }

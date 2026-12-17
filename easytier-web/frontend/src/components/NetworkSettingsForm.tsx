@@ -42,6 +42,28 @@ export function NetworkSettingsForm({ network, gateway, busy, onSave, onCancel }
             return next;
         });
     };
+    const hasAdvancedTransport = transport.enable_kcp_proxy !== undefined
+        || transport.disable_kcp_input !== undefined
+        || transport.enable_quic_proxy !== undefined
+        || transport.disable_quic_input !== undefined
+        || transport.disable_encryption !== undefined
+        || transport.encryption_algorithm !== undefined
+        || transport.default_protocol !== undefined
+        || transport.tld_dns_zone !== undefined;
+    const compressValue = transport.data_compress_algo === 2 || transport.data_compress_algo === 3 || transport.data_compress_algo === 4
+        ? String(transport.data_compress_algo) : 'off';
+    const toggleUdpFec = (enabled: boolean) => {
+        setTransport(current => {
+            const next = { ...current };
+            if (enabled) next.enable_udp_fec = true;
+            else {
+                delete next.enable_udp_fec;
+                delete next.enable_udp_fec_kcp;
+                delete next.enable_udp_fec_quic;
+            }
+            return next;
+        });
+    };
     const transportToggle = (key: Exclude<keyof CentralNetworkTransport, 'data_compress_algo' | 'encryption_algorithm' | 'default_protocol' | 'tld_dns_zone'>, inverted = false) => {
         const current = transport[key];
         const selected = current === undefined ? 'inherit' : current !== inverted ? 'enabled' : 'disabled';
@@ -91,22 +113,25 @@ export function NetworkSettingsForm({ network, gateway, busy, onSave, onCancel }
         <div className="settings-options">
             <label className="check-row"><input type="checkbox" checked={secure} onChange={event => setSecure(event.target.checked)} disabled={busy} /><span>{t('settings.secure')}</span></label>
             <label className="check-row"><input type="checkbox" checked={preferIpv6} onChange={event => setPreferIpv6(event.target.checked)} disabled={busy} /><span>{t('settings.preferIpv6')}</span></label>
+            <label className="check-row"><input type="checkbox" checked={transport.enable_udp_fec === true} onChange={event => toggleUdpFec(event.target.checked)} disabled={busy} /><span>{t('transport.enable_udp_fec')}</span></label>
         </div>
-        <fieldset className="node-parameter-section form-stack" disabled={busy}>
-            <legend>{t('transport.title')}</legend>
-            <div className="form-grid">
-                <Field label={t('transport.data_compress_algo')}>
-                    <select aria-label={t('transport.data_compress_algo')} value={transport.data_compress_algo ?? 'inherit'} disabled={busy}
-                        onChange={event => changeTransport('data_compress_algo', event.target.value === 'inherit' ? undefined : Number(event.target.value) as 1 | 2 | 3 | 4)}>
-                        <option value="inherit">{t('transport.inherit')}</option>
-                        <option value="1">{t('transport.disabled')}</option>
-                        <option value="2">{t('transport.zstd')}</option><option value="3">LZO</option><option value="4">LZ4</option>
-                    </select>
-                </Field>
-                {transportToggle('enable_udp_fec')}{transportToggle('enable_udp_fec_kcp')}{transportToggle('enable_udp_fec_quic')}{transportToggle('enable_kcp_proxy')}
-                {transportToggle('disable_kcp_input', true)}
-                {transportToggle('enable_quic_proxy')}
-                {transportToggle('disable_quic_input', true)}
+        {transport.enable_udp_fec === true && <div className="settings-options fec-sub-options">
+            <label className="check-row"><input type="checkbox" checked={transport.enable_udp_fec_kcp === true} onChange={event => changeTransport('enable_udp_fec_kcp', event.target.checked ? true : undefined)} disabled={busy} /><span>{t('transport.enable_udp_fec_kcp')}</span></label>
+            <label className="check-row"><input type="checkbox" checked={transport.enable_udp_fec_quic === true} onChange={event => changeTransport('enable_udp_fec_quic', event.target.checked ? true : undefined)} disabled={busy} /><span>{t('transport.enable_udp_fec_quic')}</span></label>
+        </div>}
+        <Field label={t('transport.data_compress_algo')}>
+            <select aria-label={t('transport.data_compress_algo')} value={compressValue} disabled={busy}
+                onChange={event => changeTransport('data_compress_algo', event.target.value === 'off' ? undefined : Number(event.target.value) as 2 | 3 | 4)}>
+                <option value="off">{t('transport.disabled')}</option>
+                <option value="2">{t('transport.zstd')}</option>
+                <option value="4">LZ4</option>
+                <option value="3">LZO</option>
+            </select>
+        </Field>
+        <details className="advanced-fields" open={hasAdvancedTransport || undefined}><summary>{t('transport.advanced')}</summary>
+            <div className="form-grid" style={{ marginTop: 12 }}>
+                {transportToggle('enable_kcp_proxy')}{transportToggle('disable_kcp_input', true)}
+                {transportToggle('enable_quic_proxy')}{transportToggle('disable_quic_input', true)}
                 {transportToggle('disable_encryption', true)}
                 {(['encryption_algorithm', 'default_protocol'] as const).map(key => <Field key={key} label={t(`transport.${key}`)}>
                     <select aria-label={t(`transport.${key}`)} value={transport[key] ?? 'inherit'} disabled={busy} onChange={event => changeTransport(key, event.target.value === 'inherit' ? undefined : event.target.value)}>
@@ -120,9 +145,8 @@ export function NetworkSettingsForm({ network, gateway, busy, onSave, onCancel }
                     </select>
                 </Field>
                 {transport.tld_dns_zone !== undefined && <Field label={t('transport.tld_dns_zone')}><input aria-label={t('transport.tld_dns_zone')} value={transport.tld_dns_zone} required disabled={busy} onChange={event => changeTransport('tld_dns_zone', event.target.value)}/></Field>}
-
             </div>
-        </fieldset>
+        </details>
         <details className="advanced-fields"><summary>{t('settings.identitySection')}</summary>
             <Field label={t('settings.identity')}><input aria-label={t('settings.identity')} value={identity} onChange={event => setIdentity(event.target.value)} className="mono" disabled={busy} /></Field>
             {network && <label className="check-row"><input type="checkbox" checked={rotate} onChange={event => setRotate(event.target.checked)} disabled={busy} /><span>{t('settings.rotate')}</span></label>}

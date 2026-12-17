@@ -362,7 +362,7 @@ mod transport_tests {
             serde_json::from_str::<NetworkTransportSettings>(r#"{"enable_kcp_proxy":"false"}"#)
                 .is_err()
         );
-        for algorithm in [-1, 0, 4, 99] {
+        for algorithm in [-1, 0, 5, 99] {
             assert!(
                 NetworkTransportSettings {
                     data_compress_algo: Some(algorithm),
@@ -372,7 +372,7 @@ mod transport_tests {
                 .is_err()
             );
         }
-        for algorithm in [1, 2] {
+        for algorithm in [1, 2, 3, 4] {
             assert!(
                 NetworkTransportSettings {
                     data_compress_algo: Some(algorithm),

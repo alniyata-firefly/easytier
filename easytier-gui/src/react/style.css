@@ -230,6 +230,7 @@ legend { font-weight: 500; padding: 0 0 10px; }
 .acl-rule-content { flex: 1; min-width: 0; }
 .helper { color: var(--muted); font-size: 12px; max-width: 80ch; }
 .settings-options { display: flex; flex-wrap: wrap; gap: 12px; }
+.fec-sub-options { padding-left: 14px; border-left: 2px solid var(--accent-border); margin-top: -6px; }
 .node-parameters,.node-row-list { min-width: 0; }
 .node-row-list { display: flex; flex-direction: column; gap: 16px; }
 .node-parameter-section,.node-parameter-row { min-width: 0; margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--control-radius); }
