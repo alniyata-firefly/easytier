@@ -78,6 +78,7 @@
   "management": "管理服务器",
   "managementAddress": "服务器地址",
   "managementToken": "管理令牌",
+  "managementPublicKey": "控制器公钥（选填）",
   "connectManagement": "连接管理服务器",
   "disconnectManagement": "断开管理服务器",
   "managementConnected": "管理服务器已连接",

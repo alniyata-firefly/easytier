@@ -145,6 +145,13 @@ function normalizeLoadedMode(value: unknown, platform: string): Mode {
       catch { mode.config_server_url = undefined; mode.config_server_needs_credentials = true }
     }
   }
+  if (typeof mode.config_server_public_key === 'string') {
+    const trimmed = mode.config_server_public_key.trim()
+    if (trimmed) mode.config_server_public_key = trimmed
+    else delete mode.config_server_public_key
+  } else {
+    delete mode.config_server_public_key
+  }
   return platform === 'android' ? { ...mode, mode: 'normal' } : mode
 }
 

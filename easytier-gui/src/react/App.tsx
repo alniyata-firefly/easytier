@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NativeSession, Api, NetworkTypes, Utils, loadLastNetworkInstanceId, saveLastNetworkInstanceId, initializeDesktopTray, updateDesktopTray, copyText } from '../native/bridge';
-import { Alert, Button, Dialog, Empty, Field, Icon, BrandMark, LanguageSwitch, Panel, Status, useNotice } from './components/ui';
+import { Alert, Button, Dialog, Empty, Field, Icon, BrandMark, LanguageSwitch, Panel, Status, ThemeSwitch, useNotice } from './components/ui';
+import { initTheme } from './lib/theme';
 import { RuntimePanel } from './components/RuntimePanel';
 import { supportsUplinkSelectionForTarget } from './lib/uplink-capabilities';
 import { aggregateNetworkState, clientConnectionStatus, networkConnectionState, networkConnectionStatus } from './lib/management-status';
@@ -32,7 +33,7 @@ export function App() {
   const rpcContext = useRef<string | undefined>(undefined);
   selectedRef.current = selected; busyRef.current = busy || snapshot.busy;
   useEffect(() => { void session.initialize(); return () => session.dispose(); }, [session]);
-  useEffect(() => { const media = matchMedia('(prefers-color-scheme: dark)'); const update = () => { let theme = 'system'; try { theme = localStorage.getItem('easytier.client.theme') || 'system'; } catch {} document.documentElement.dataset.theme = theme === 'system' ? media.matches ? 'dark' : 'light' : theme === 'dark' ? 'dark' : 'light'; }; update(); media.addEventListener('change', update); return () => media.removeEventListener('change', update); }, []);
+  useEffect(() => { initTheme(); }, []);
   useEffect(() => { if (snapshot.version) void initializeDesktopTray(snapshot.version, { show: i18n.t('tray.show', { ns: 'devices', defaultValue: 'EasyTier' }), exit: t('exit') }).catch(() => {}); }, [snapshot.version, i18n, t]);
   useEffect(() => { if (snapshot.platform !== 'android') void updateDesktopTray({ show: 'EasyTier', exit: t('exit') }, networks.filter(item => item.running).map(item => item.meta.network_name).join(', ')).catch(() => {}); }, [networks, snapshot.platform, t]);
   useEffect(() => { if (selected) saveLastNetworkInstanceId(selected); }, [selected]);
@@ -75,7 +76,7 @@ export function App() {
   });
   const parseImport = async () => { setBusy(true); setImportError(false); try { const parsed = await client.parse_config(importText); if (!parsed.config || parsed.error) throw new Error('config_parse_failed'); const config = { ...parsed.config, instance_id: crypto.randomUUID() }; setImporting(false); setImportText(''); setEditor(config); } catch { setImportError(true); } finally { setBusy(false); } };
   return <div className="client-shell">
-    <header className="client-topbar"><a className="client-brand" href="#" onClick={event => { event.preventDefault(); setPage('networks'); }}><span className="brand-mark"><BrandMark size={24}/></span>EasyTier</a><span className="desktop-version">{snapshot.version}</span><div className="client-topbar-actions"><Status state={connectionStatus.state} label={t(connectionStatus.label)}/><LanguageSwitch/></div></header>
+    <header className="client-topbar"><a className="client-brand" href="#" onClick={event => { event.preventDefault(); setPage('networks'); }}><span className="brand-mark"><BrandMark size={24}/></span>EasyTier</a><span className="desktop-version">{snapshot.version}</span><div className="client-topbar-actions"><Status state={connectionStatus.state} label={t(connectionStatus.label)}/><ThemeSwitch/><LanguageSwitch/></div></header>
     <nav className="client-navigation" aria-label="EasyTier"><Button icon="network" tone={page === 'networks' ? 'primary' : 'ghost'} onClick={() => setPage('networks')}>{t('networks')}</Button><Button icon="settings" tone={page === 'settings' ? 'primary' : 'ghost'} onClick={() => setPage('settings')}>{t('settings')}</Button></nav>
     <main className="client-workspace">
       {(snapshot.errorCode || vpnFailureCode) && <Alert tone="error"><span>{t(snapshot.errorCode === 'config_server_credentials_required' ? 'legacyCredentials' : snapshot.errorCode === 'client_stop_failed' ? 'clientStopFailed' : snapshot.errorCode === 'client_start_failed' || !snapshot.errorCode ? 'clientStartFailed' : snapshot.errorCode === 'vpn_no_network' ? 'vpnNoNetwork' : snapshot.errorCode === 'vpn_permission_revoked' ? 'vpnPermissionRevoked' : snapshot.errorCode === 'vpn_connection_timeout' ? 'vpnConnectionTimeout' : 'nativeError')}</span>{vpnFailureCode && <div className="entity-secondary" data-testid="vpn-failure-detail">{t('vpnFailureStage')}: {t(`vpnFailureStages.${vpnFailureCode}`)} · <code>{vpnFailureCode}</code> · Core <code>{snapshot.version || t('resourceUnavailable')}</code></div>}</Alert>}

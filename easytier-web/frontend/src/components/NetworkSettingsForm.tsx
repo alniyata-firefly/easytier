@@ -97,10 +97,10 @@ export function NetworkSettingsForm({ network, gateway, busy, onSave, onCancel }
             <div className="form-grid">
                 <Field label={t('transport.data_compress_algo')}>
                     <select aria-label={t('transport.data_compress_algo')} value={transport.data_compress_algo ?? 'inherit'} disabled={busy}
-                        onChange={event => changeTransport('data_compress_algo', event.target.value === 'inherit' ? undefined : Number(event.target.value) as 1 | 2 | 3)}>
+                        onChange={event => changeTransport('data_compress_algo', event.target.value === 'inherit' ? undefined : Number(event.target.value) as 1 | 2 | 3 | 4)}>
                         <option value="inherit">{t('transport.inherit')}</option>
                         <option value="1">{t('transport.disabled')}</option>
-                        <option value="2">{t('transport.zstd')}</option><option value="3">LZO</option>
+                        <option value="2">{t('transport.zstd')}</option><option value="3">LZO</option><option value="4">LZ4</option>
                     </select>
                 </Field>
                 {transportToggle('enable_udp_fec')}{transportToggle('enable_udp_fec_kcp')}{transportToggle('enable_udp_fec_quic')}{transportToggle('enable_kcp_proxy')}

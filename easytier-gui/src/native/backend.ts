@@ -49,7 +49,7 @@ export const setServiceStatus = (enable: boolean) => invoke('set_service_status'
 export const getServiceStatus = () => invoke<ServiceStatus>('get_service_status')
 export const initRpcConnection = (isNormalMode: boolean, url?: string) => invoke('init_rpc_connection', { isNormalMode, url })
 export const isClientRunning = () => invoke<boolean>('is_client_running')
-export const initWebClient = (url?: string) => invoke('init_web_client', { url })
+export const initWebClient = (url?: string, publicKey?: string) => invoke('init_web_client', { url, publicKey })
 export const isWebClientConnected = () => invoke<boolean>('is_web_client_connected')
 export const getWebClientStatus = () => invoke<ManagementConnectionState>('get_web_client_status')
 export const getManagementDeviceId = () => invoke<string>('get_management_device_id')

@@ -1257,7 +1257,11 @@ async fn get_management_device_id(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn init_web_client(app: AppHandle, url: Option<String>) -> Result<(), String> {
+async fn init_web_client(
+    app: AppHandle,
+    url: Option<String>,
+    public_key: Option<String>,
+) -> Result<(), String> {
     let mut web_client_guard = WEB_CLIENT.write().await;
     let Some(url) = url else {
         *web_client_guard = None;
@@ -1272,8 +1276,10 @@ async fn init_web_client(app: AppHandle, url: Option<String>) -> Result<(), Stri
     let hooks = Arc::new(manager::GuiHooks { app: app.clone() });
     let machine_id_options = gui_machine_id_options(&app).map_err(|e| format!("{:#}", e))?;
 
-    let web_client = web_client::run_web_client(
-        url.as_str(),
+    let web_client = web_client::run_web_client_with_options(
+        &[url.as_str()],
+        None,
+        public_key.as_deref(),
         machine_id_options,
         None,
         false,
@@ -1545,6 +1551,8 @@ mod service {
         pub(super) file_log_level: String,
         pub(super) file_log_dir: String,
         pub(super) config_server: Option<String>,
+        #[serde(default)]
+        pub(super) config_server_pubkey: Option<String>,
     }
     impl ServiceOptions {
         fn to_args_vec(&self, machine_id: uuid::Uuid) -> Vec<std::ffi::OsString> {
@@ -1568,6 +1576,15 @@ mod service {
             if let Some(config_server) = &self.config_server {
                 args.push("--config-server".into());
                 args.push(config_server.clone().into());
+                if let Some(pubkey) = self
+                    .config_server_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    args.push("--config-server-pubkey".into());
+                    args.push(pubkey.into());
+                }
             }
 
             args
@@ -1639,6 +1656,7 @@ mod service {
                 file_log_level: "warn".to_owned(),
                 file_log_dir: "logs".to_owned(),
                 config_server: Some("udp://vpn.example.test:22020/fixture-token".to_owned()),
+                config_server_pubkey: None,
             };
             let arguments = options.to_args_vec(machine_id);
             let positions: Vec<_> = arguments

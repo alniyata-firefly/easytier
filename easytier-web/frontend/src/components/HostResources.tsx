@@ -30,20 +30,21 @@ export function HostResources({ resources, supported, loading = false, error, pr
     const cpu = unknown('cpu') ? undefined : ObservabilityDisplay.percentage(resources?.cpu_usage_percent);
     const memory = unknown('memory') ? undefined : ObservabilityDisplay.usedMemory(resources?.memory_total_bytes, resources?.memory_available_bytes);
     const rss = unknown('process_rss') ? undefined : resources?.process_rss_bytes;
+    const loadTone = (pct?: number) => pct === undefined ? undefined : pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : 'normal';
     const labels: Record<string, string> = { cpu: t('resources.cpu'), memory: t('resources.memory'), process_rss: memoryLabel, disks: t('resources.disks') };
     return <div className="host-resources" data-testid="host-resources" data-stale={stale || disksStale || undefined} aria-busy={loading}>
         {error && (!resources || (!retainLastSample && stale)) && <Alert tone="warning">{t('resources.readFailed', { error })}</Alert>}
         {!loading && !resources && !error && <Alert tone="info">{t(supported === false ? 'resources.unsupported' : supported === true ? 'resources.unavailable' : 'resources.unreported')}</Alert>}
         <dl className="resource-values">
-            <div className="resource-value" data-testid="host-cpu"><dt>{t('resources.cpuUsage')}</dt><dd>{metricFormat.percent(cpu)}</dd><progress aria-label={t('resources.cpuUsage')} max={100} value={cpu ?? 0} aria-valuetext={cpu === undefined ? t('unknown') : metricFormat.percent(cpu)} /></div>
-            <div className="resource-value" data-testid="host-memory"><dt>{t('resources.hostMemory')}</dt><dd>{metricFormat.quantity(memory?.used, true)}</dd><small className="muted">{t('resources.total', { value: metricFormat.quantity(unknown('memory') ? undefined : resources?.memory_total_bytes, true) })}</small><progress aria-label={t('resources.memoryUsage')} max={100} value={memory?.percent ?? 0} aria-valuetext={memory ? metricFormat.percent(memory.percent) : t('unknown')} /></div>
+            <div className="resource-value" data-testid="host-cpu"><dt>{t('resources.cpuUsage')}</dt><dd>{metricFormat.percent(cpu)}</dd><progress data-tone={loadTone(cpu)} aria-label={t('resources.cpuUsage')} max={100} value={cpu ?? 0} aria-valuetext={cpu === undefined ? t('unknown') : metricFormat.percent(cpu)} /></div>
+            <div className="resource-value" data-testid="host-memory"><dt>{t('resources.hostMemory')}</dt><dd>{metricFormat.quantity(memory?.used, true)}</dd><small className="muted">{t('resources.total', { value: metricFormat.quantity(unknown('memory') ? undefined : resources?.memory_total_bytes, true) })}</small><progress data-tone={loadTone(memory?.percent)} aria-label={t('resources.memoryUsage')} max={100} value={memory?.percent ?? 0} aria-valuetext={memory ? metricFormat.percent(memory.percent) : t('unknown')} /></div>
             <div className="resource-value" data-testid="host-rss"><dt>{memoryLabel}</dt><dd>{metricFormat.quantity(rss, true)}</dd></div>
         </dl>
         {loading && !resources && <p role="status" className="muted small">{t('resources.loading')}</p>}
         {!!resources?.collection_errors?.length && <p className="error-text small">{t('resources.collectionFailed', { components: resources.collection_errors.map(key => labels[key] ?? key).join(t('listSeparator')) })}</p>}
         {!!resources?.disks?.length && <div className="resource-disks" data-testid="host-disks"><div className="resource-subheading"><h3>{t('resources.disks')}</h3></div>{resources.disks.map(disk => {
             const used = unknown('disks', disksStale) ? undefined : ObservabilityDisplay.usedMemory(disk.total_bytes, disk.available_bytes);
-            return <div className="disk-resource-row" key={disk.mount_point}><span className="mono">{disk.mount_point}</span><span className="numeric">{t('resources.usedOfTotal', { used: metricFormat.quantity(used?.used, true), total: metricFormat.quantity(unknown('disks', disksStale) ? undefined : disk.total_bytes, true) })}</span><span>{metricFormat.percent(used?.percent)}</span><progress aria-label={t('resources.diskUsage', { mount: disk.mount_point })} max={100} value={used?.percent ?? 0} aria-valuetext={used ? metricFormat.percent(used.percent) : t('unknown')} /></div>;
+            return <div className="disk-resource-row" key={disk.mount_point}><span className="mono">{disk.mount_point}</span><span className="numeric">{t('resources.usedOfTotal', { used: metricFormat.quantity(used?.used, true), total: metricFormat.quantity(unknown('disks', disksStale) ? undefined : disk.total_bytes, true) })}</span><span>{metricFormat.percent(used?.percent)}</span><progress data-tone={loadTone(used?.percent)} aria-label={t('resources.diskUsage', { mount: disk.mount_point })} max={100} value={used?.percent ?? 0} aria-valuetext={used ? metricFormat.percent(used.percent) : t('unknown')} /></div>;
         })}</div>}
     </div>;
 }

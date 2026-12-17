@@ -1,6 +1,7 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { isLanguage } from '../lib/i18n';
+import { supportedThemes, useTheme, type ThemeMode } from '../lib/theme';
 import brandMarkUrl from '../../../../assets/brand/easytier.svg?url';
 
 export function LanguageSwitch({className='', appearance='select'}: {className?:string; appearance?:'select'|'menu'}) {
@@ -20,6 +21,26 @@ export function LanguageSwitch({className='', appearance='select'}: {className?:
     }
   }}><button ref={trigger} type="button" className="language-trigger" aria-label={t('language.label')} aria-haspopup="menu" aria-expanded={open} aria-controls={open?menuId:undefined} onClick={()=>setOpen(value=>!value)} onKeyDown={event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();setOpen(true);}}}><span>{t(i18n.resolvedLanguage==='en'?'language.en':'language.zhCN')}</span><Icon name="chevronDown" size={14}/></button>{open&&<div className="language-options" id={menuId} role="menu" aria-label={t('language.label')}>{(['zh-CN','en'] as const).map(language=><button key={language} type="button" role="menuitemradio" tabIndex={-1} aria-checked={i18n.resolvedLanguage===language} onClick={()=>{void i18n.changeLanguage(language);setOpen(false);trigger.current?.focus();}}><span>{t(language==='en'?'language.en':'language.zhCN')}</span>{i18n.resolvedLanguage===language?<Icon name="check" size={14}/>:null}</button>)}</div>}</div>;
   return <label className={`language-switcher ${className}`}><span className="sr-only">{t('language.label')}</span><select aria-label={t('language.label')} value={i18n.resolvedLanguage==='en'?'en':'zh-CN'} onChange={event=>{if(isLanguage(event.target.value))void i18n.changeLanguage(event.target.value);}}><option value="zh-CN">{t('language.zhCN')}</option><option value="en">{t('language.en')}</option></select></label>;
+}
+
+const themeIcons: Record<ThemeMode, string> = { system: 'monitor', light: 'sun', dark: 'moon' };
+export function ThemeSwitch({className='', appearance='menu'}: {className?:string; appearance?:'menu'|'icon'}) {
+  const {t}=useTranslation('app');
+  const [mode,setMode]=useTheme();
+  const [open,setOpen]=useState(false), root=useRef<HTMLDivElement>(null), trigger=useRef<HTMLButtonElement>(null), menuId=useId();
+  useEffect(()=>{
+    if(!open)return;
+    const outside=(event:PointerEvent)=>{if(!root.current?.contains(event.target as Node))setOpen(false);};
+    document.addEventListener('pointerdown',outside);
+    root.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    return()=>document.removeEventListener('pointerdown',outside);
+  },[open]);
+  return <div ref={root} className={`language-switcher language-menu theme-switcher ${appearance==='icon'?'theme-icon-switcher':''} ${className}`} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node))setOpen(false);}} onKeyDown={event=>{
+    if(event.key==='Escape'&&open){event.preventDefault();event.stopPropagation();setOpen(false);trigger.current?.focus();}
+    if(open&&['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
+      event.preventDefault();const items=Array.from(root.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')??[]);const at=items.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowDown'?1:-1)+items.length)%items.length;items[next]?.focus();
+    }
+  }}><button ref={trigger} type="button" className={appearance==='icon'?'button ghost icon-only theme-icon-trigger':'language-trigger'} aria-label={t('account.theme')} title={`${t('account.theme')}: ${t(`account.themes.${mode}`)}`} aria-haspopup="menu" aria-expanded={open} aria-controls={open?menuId:undefined} onClick={()=>setOpen(value=>!value)} onKeyDown={event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();setOpen(true);}}}>{appearance==='icon'?<Icon name={themeIcons[mode]} size={16}/>:<><span className="theme-trigger-label"><Icon name={themeIcons[mode]} size={14}/><span>{t(`account.themes.${mode}`)}</span></span><Icon name="chevronDown" size={14}/></>}</button>{open&&<div className="language-options" id={menuId} role="menu" aria-label={t('account.theme')}>{supportedThemes.map(option=><button key={option} type="button" role="menuitemradio" tabIndex={-1} aria-checked={mode===option} onClick={()=>{setMode(option);setOpen(false);trigger.current?.focus();}}><span className="theme-trigger-label"><Icon name={themeIcons[option]} size={14}/><span>{t(`account.themes.${option}`)}</span></span>{mode===option?<Icon name="check" size={14}/>:null}</button>)}</div>}</div>;
 }
 
 export function BrandMark({size = 24}: {size?: number}) {
@@ -68,6 +89,9 @@ export function Icon({name, size = 20}: {name: string; size?: number}) {
     info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></>,
     pause: <path d="M8 5v14m8-14v14"/>, play: <path d="m7 4 14 8-14 8Z"/>,
     download: <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>,
+    sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></>,
+    moon: <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z"/>,
+    monitor: <><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></>,
   };
   if (!Object.prototype.hasOwnProperty.call(shapes,name)) {
     const mask = `url("${brandMarkUrl.replace(/"/g,'%22')}")`;

@@ -120,7 +120,7 @@ export interface ParseConfigResponse {
 
 export interface CentralNetworkTransport {
     enable_udp_fec?: boolean; enable_udp_fec_kcp?: boolean; enable_udp_fec_quic?: boolean;
-    data_compress_algo?: 1 | 2 | 3;
+    data_compress_algo?: 1 | 2 | 3 | 4;
     encryption_algorithm?: string;
     disable_encryption?: boolean;
     default_protocol?: string;

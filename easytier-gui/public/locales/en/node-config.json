@@ -137,7 +137,7 @@
     "ipv4Cidr": "Enter a valid IPv4 CIDR",
     "uplinkMode": "Select automatic or manual uplink selection",
     "uplinkInterfaces": "Manual selection requires at least one interface. Names must be unique and contain no surrounding whitespace or control characters.",
-    "compression": "Select Core default, Off, Zstd or LZO",
+    "compression": "Select Core default, Off, Zstd, LZO or LZ4",
     "namespace": "Use a namespace of at most 255 bytes without paths, dot segments, or surrounding whitespace",
     "encryption": "Select a supported encryption algorithm",
     "transport": "Select a supported connection protocol",

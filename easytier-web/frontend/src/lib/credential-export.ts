@@ -11,8 +11,8 @@ export function networkCredentialSnapshot(network: CentralNetworkDetail, secret:
     const cli = ['easytier-core', `--network-name ${shellQuote(network.network_name)}`, '--secure-mode', `--credential ${shellQuote(secret)}`, ...peers.map(peer => `-p ${shellQuote(peer)}`), `--prefer-ipv6 ${network.prefer_ipv6 === true}`];
     const flags = [`prefer_ipv6 = ${network.prefer_ipv6 === true}`];
     if (transport.data_compress_algo !== undefined) {
-        const cliAlgo = transport.data_compress_algo === 2 ? 'zstd' : transport.data_compress_algo === 3 ? 'lzo' : 'none';
-        const tomlAlgo = transport.data_compress_algo === 2 ? 'Zstd' : transport.data_compress_algo === 3 ? 'Lzo' : 'None';
+        const cliAlgo = transport.data_compress_algo === 2 ? 'zstd' : transport.data_compress_algo === 3 ? 'lzo' : transport.data_compress_algo === 4 ? 'lz4' : 'none';
+        const tomlAlgo = transport.data_compress_algo === 2 ? 'Zstd' : transport.data_compress_algo === 3 ? 'Lzo' : transport.data_compress_algo === 4 ? 'Lz4' : 'None';
         cli.push(`--compression ${cliAlgo}`);
         flags.push(`data_compress_algo = ${JSON.stringify(tomlAlgo)}`);
     }

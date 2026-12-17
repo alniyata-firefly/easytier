@@ -12,7 +12,9 @@
     "EiB": "EiB",
     "quantity": "{{value}} {{unit}}",
     "percent": "{{value}}%",
+    "microseconds": "{{value}} µs",
     "milliseconds": "{{value}} ms",
+    "seconds": "{{value}} s",
     "perSecond": "{{value}}/秒"
   },
   "chart": {

@@ -62,7 +62,13 @@
   },
   "account": {
     "title": "Account menu",
-    "language": "Language"
+    "language": "Language",
+    "theme": "Theme",
+    "themes": {
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark"
+    }
   },
   "search": {
     "label": "Global search",

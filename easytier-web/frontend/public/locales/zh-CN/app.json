@@ -62,7 +62,13 @@
   },
   "account": {
     "title": "账户菜单",
-    "language": "语言"
+    "language": "语言",
+    "theme": "主题",
+    "themes": {
+      "system": "跟随系统",
+      "light": "浅色",
+      "dark": "深色"
+    }
   },
   "search": {
     "label": "全局搜索",

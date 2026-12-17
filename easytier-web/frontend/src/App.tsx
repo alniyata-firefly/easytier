@@ -7,7 +7,7 @@ import {getApiBase} from './lib/api-host';
 import {navigate, useRoute} from './lib/router';
 import {errorDescriptor,errorMessage} from './lib/hooks';
 import i18n from './lib/i18n';
-import {Alert,Button,Dialog,Field,Icon,BrandMark,NoticeProvider,useNotice} from './components/ui';
+import {Alert,Button,Dialog,Field,Icon,BrandMark,NoticeProvider,ThemeSwitch,useNotice} from './components/ui';
 
 const LoginPage=lazy(()=>import('./pages/LoginPage').then(module=>({default:module.LoginPage})));
 const OverviewPage=lazy(()=>import('./pages/OverviewPage').then(module=>({default:module.OverviewPage})));
@@ -81,7 +81,7 @@ function Console() {
         {active==='devices'&&parts[4]&&<li><Icon name="arrow" size={12}/><span aria-current="page">{detail?.instance||decodedPart(parts[4])}</span></li>}
       </ol></nav>
       <GlobalSearch api={api} external={info.webhook_auth} route={location}/>
-
+      <ThemeSwitch appearance="icon" className="topbar-theme-switch"/>
     </header>
     {!mobile?<aside className="primary-navigation" id="console-navigation"><PrimaryNavigation entries={entries} active={active} account={account}/></aside>:null}
     <main className="workspace" id="console-workspace" tabIndex={-1}><PageBoundary key={`${info.username}:${location}`}><Suspense fallback={<div className="loading" role="status">{t('page.loading')}</div>}>{page}</Suspense></PageBoundary></main>

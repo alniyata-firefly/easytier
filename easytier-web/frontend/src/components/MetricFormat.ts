@@ -15,7 +15,12 @@ export function useMetricFormat() {
         return t('units.quantity', { value: number(Number(count * 100n / scale) / 100), unit: t(`units.${byteUnits[index]}`) });
     };
     const percent = (value: number | undefined, digits = 1) => value === undefined || !Number.isFinite(value) ? '—' : t('units.percent', { value: number(value, digits, true) });
-    const milliseconds = (value: number | undefined) => value === undefined || !Number.isFinite(value) ? '—' : t('units.milliseconds', { value: number(value) });
+    const milliseconds = (value: number | undefined) => {
+        if (value === undefined || !Number.isFinite(value)) return '—';
+        if (value > 0 && value < 1) return t('units.microseconds', { value: number(value * 1000, 0) });
+        if (value >= 1000) return t('units.seconds', { value: number(value / 1000, 2) });
+        return t('units.milliseconds', { value: number(value) });
+    };
     const history = (value: number | null | undefined, unit: string) => {
         if (value == null || !Number.isFinite(value) || value < 0) return '—';
         if (unit === 'percent') return percent(value, 2);

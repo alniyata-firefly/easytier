@@ -121,7 +121,7 @@ export function NodeParameters({ mode, value, onPatch, busy = false, loadUplinkI
                     onChange={event => onPatch({ data_compress_algo: event.target.value === 'default' ? undefined : Number(event.target.value) })}>
                     <option value="default">{t('compression.default')}</option>
                     <option value="1">{t('compression.disabled')}</option>
-                    <option value="2">{t('compression.zstd')}</option><option value="3">LZO</option>
+                    <option value="2">{t('compression.zstd')}</option><option value="3">LZO</option><option value="4">LZ4</option>
                 </select>
             </Field>}
             {mode === 'instance' && <div className="form-grid">{enumField('encryption_algorithm', ENCRYPTION_ALGORITHMS)}{enumField('default_protocol', NODE_PROTOCOLS)}{textField('tld_dns_zone')}</div>}

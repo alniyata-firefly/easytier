@@ -137,7 +137,7 @@
     "ipv4Cidr": "请输入有效的 IPv4 CIDR",
     "uplinkMode": "请选择自动识别或手动指定",
     "uplinkInterfaces": "手动模式至少指定一个接口；名称不能重复、包含控制字符或首尾空白",
-    "compression": "请选择 Core 默认、关闭、Zstd 或 LZO",
+    "compression": "请选择 Core 默认、关闭、Zstd、LZO 或 LZ4",
     "namespace": "命名空间须不超过 255 字节，不能为路径、点号或包含首尾空白",
     "encryption": "请选择有效的加密算法",
     "transport": "请选择有效的连接协议",

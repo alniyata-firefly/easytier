@@ -78,6 +78,7 @@
   "management": "Management server",
   "managementAddress": "Server address",
   "managementToken": "Management token",
+  "managementPublicKey": "Controller public key (optional)",
   "connectManagement": "Connect management server",
   "disconnectManagement": "Disconnect management server",
   "managementConnected": "Management server connected",

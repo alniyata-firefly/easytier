@@ -1,11 +1,19 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { isLanguage } from '../lib/i18n';
+import { cycleThemeMode, useTheme, type ThemeMode } from '../lib/theme';
 import brandMarkUrl from '../../../../assets/brand/easytier.svg?url';
 
 export function LanguageSwitch({className=''}: {className?:string}) {
   const {t,i18n}=useTranslation('common');
   return <label className={`language-switcher ${className}`}><span className="sr-only">{t('language.label')}</span><select aria-label={t('language.label')} value={i18n.resolvedLanguage==='en'?'en':'zh-CN'} onChange={event=>{if(isLanguage(event.target.value))void i18n.changeLanguage(event.target.value);}}><option value="zh-CN">{t('language.zhCN')}</option><option value="en">{t('language.en')}</option></select></label>;
+}
+
+const themeIcons: Record<ThemeMode, string> = { system: 'monitor', light: 'sun', dark: 'moon' };
+export function ThemeSwitch({className=''}: {className?:string}) {
+  const {t}=useTranslation('client');
+  const [mode]=useTheme();
+  return <button type="button" className={`button ghost icon-only client-theme-trigger ${className}`} aria-label={`${t('theme')}: ${t(mode)}`} title={`${t('theme')}: ${t(mode)}`} onClick={cycleThemeMode}><Icon name={themeIcons[mode]} size={16}/></button>;
 }
 
 export function BrandMark({size = 24}: {size?: number}) {
@@ -47,6 +55,9 @@ export function Icon({name, size = 20}: {name: string; size?: number}) {
     info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></>,
     pause: <path d="M8 5v14m8-14v14"/>, play: <path d="m7 4 14 8-14 8Z"/>,
     download: <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>,
+    sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></>,
+    moon: <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z"/>,
+    monitor: <><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></>,
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{shapes[name] ?? shapes.network}</svg>;
 }

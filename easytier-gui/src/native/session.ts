@@ -11,7 +11,14 @@ import { GUIRemoteClient } from './client'
 import { supportsUplinkSelectionForOs } from '../../../easytier-web/frontend-lib/src/modules/uplinkCapabilities'
 
 function serviceOptions(mode: ServiceMode): ServiceOptions {
-  return { config_dir: mode.config_dir, rpc_portal: mode.rpc_portal, file_log_level: mode.file_log_level, file_log_dir: mode.file_log_dir, config_server: mode.config_server_url }
+  return {
+    config_dir: mode.config_dir,
+    rpc_portal: mode.rpc_portal,
+    file_log_level: mode.file_log_level,
+    file_log_dir: mode.file_log_dir,
+    config_server: mode.config_server_url,
+    ...(mode.config_server_public_key ? { config_server_pubkey: mode.config_server_public_key } : {}),
+  }
 }
 function cloneMode(mode: Mode): Mode { return JSON.parse(JSON.stringify(mode)) as Mode }
 function comparable(mode: Mode): string {
@@ -222,7 +229,10 @@ export class NativeSession {
       }
     } else {
       await this.initializeConnection(mode, mode.mode === 'remote' ? mode.remote_rpc_address : mode.rpc_portal)
-      if (mode.mode === 'normal') await backend.initWebClient(mode.config_server_url || undefined)
+      if (mode.mode === 'normal') {
+        if (mode.config_server_public_key) await backend.initWebClient(mode.config_server_url || undefined, mode.config_server_public_key)
+        else await backend.initWebClient(mode.config_server_url || undefined)
+      }
     }
     if (this.disposed) throw new Error('session_disposed')
     saveMode(mode)
@@ -360,7 +370,11 @@ export class NativeSession {
   uninstallService(): Promise<void> {
     return this.serial(async () => {
       try {
-        await this.connect({ mode: 'normal', config_server_url: this.snapshot.mode.config_server_url })
+        await this.connect({
+          mode: 'normal',
+          config_server_url: this.snapshot.mode.config_server_url,
+          ...(this.snapshot.mode.config_server_public_key ? { config_server_public_key: this.snapshot.mode.config_server_public_key } : {}),
+        })
         await backend.initService(undefined)
         this.patch({ serviceStatus: 'NotInstalled' })
       } catch { this.patch({ errorCode: 'service_uninstall_failed' }); throw new Error('service_uninstall_failed') }

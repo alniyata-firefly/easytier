@@ -91,6 +91,14 @@ function defaultConnFirst(info: PeerRoutePair) {
   return defaultConn ? [defaultConn, ...conns.filter(conn => conn !== defaultConn)] : conns
 }
 
+function formatLatencyUs(latencyUs: number) {
+  if (latencyUs > 0 && latencyUs < 1000)
+    return `${Math.round(latencyUs)}µs`
+  if (latencyUs >= 1_000_000)
+    return `${Number((latencyUs / 1_000_000).toFixed(2))}s`
+  return `${Math.ceil(latencyUs / 1000)}ms`
+}
+
 export function latencyMs(info: PeerRoutePair) {
   const connId = defaultConnId(info)
   let minLatencyUs: number | undefined
@@ -104,7 +112,7 @@ export function latencyMs(info: PeerRoutePair) {
       continue
 
     if (connId === conn.conn_id)
-      return `${Math.ceil(latencyUs / 1000)}ms`
+      return formatLatencyUs(latencyUs)
 
     minLatencyUs = Math.min(minLatencyUs ?? latencyUs, latencyUs)
   }
@@ -112,7 +120,7 @@ export function latencyMs(info: PeerRoutePair) {
   if (minLatencyUs === undefined)
     return ''
 
-  return `${Math.ceil(minLatencyUs / 1000)}ms`
+  return formatLatencyUs(minLatencyUs)
 }
 
 export function lossRate(info: PeerRoutePair) {

@@ -8,10 +8,12 @@ export interface ServiceOptions {
   file_log_level: string
   file_log_dir: string
   config_server?: string
+  config_server_pubkey?: string
 }
 export type ServiceStatus = 'Running' | 'Stopped' | 'NotInstalled'
 interface ManagementConfiguration {
   config_server_url?: string
+  config_server_public_key?: string
   config_server_needs_credentials?: boolean
 }
 export interface NormalMode extends ManagementConfiguration {

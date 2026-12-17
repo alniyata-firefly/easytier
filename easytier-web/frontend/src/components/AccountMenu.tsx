@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Icon, LanguageSwitch } from './ui';
+import { Icon, LanguageSwitch, ThemeSwitch } from './ui';
 
 export function AccountMenu({ initial, onPassword, onLogout, busy = false }: {
   initial: string; onPassword: () => void; onLogout: () => void; busy?: boolean;
@@ -20,6 +20,7 @@ export function AccountMenu({ initial, onPassword, onLogout, busy = false }: {
     <button ref={trigger} type="button" className="account-trigger button ghost" aria-label={t('account.title')} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(value => !value)}><span className="avatar" aria-hidden="true">{initial}</span></button>
     {open && <section className="account-popover" id={id} role="dialog" aria-label={t('account.title')}>
       <button ref={first} type="button" className="account-menu-item" onClick={() => { setOpen(false); onPassword(); }}><Icon name="settings" size={17}/><span>{t('password.title')}</span></button>
+      <div className="account-language"><span>{t('account.theme')}</span><ThemeSwitch/></div>
       <div className="account-language"><span>{t('account.language')}</span><LanguageSwitch appearance="menu"/></div>
       <a className="account-menu-item" href="/fonts/font-notices.html" target="_blank" rel="noreferrer" onClick={() => setOpen(false)}><Icon name="info" size={17}/><span>{t('fontNotices')}</span></a>
       <div className="account-menu-divider"/>

@@ -2354,8 +2354,18 @@ enabled = true
             patch.data_compress_algo,
             Some(CompressionAlgoPb::Zstd as i32)
         );
+        let patch = parse_flags(&["easytier", "--compression", "lzo"]).unwrap();
+        assert_eq!(
+            patch.data_compress_algo,
+            Some(CompressionAlgoPb::Lzo as i32)
+        );
+        let patch = parse_flags(&["easytier", "--compression", "lz4"]).unwrap();
+        assert_eq!(
+            patch.data_compress_algo,
+            Some(CompressionAlgoPb::Lz4 as i32)
+        );
         assert!(parse_flags(&["easytier", "--compression", "invalid"]).is_err());
-        assert!(parse_flags(&["easytier", "--compression", "lz4"]).is_err());
+        assert!(parse_flags(&["easytier", "--compression", "snappy"]).is_err());
 
         // Encryption algorithm tests: case-insensitive, aliases, rejects invalid
         let patch = parse_flags(&["easytier", "--encryption-algorithm", "aes-gcm"]).unwrap();
