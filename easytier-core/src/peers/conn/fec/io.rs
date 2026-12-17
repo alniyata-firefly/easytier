@@ -127,6 +127,13 @@ async fn writer<F: TunnelFilter + 'static>(
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
+            if let Some((fb, fb_at)) = fec.take_remote_feedback() {
+                tx.update_feedback(fb, fb_at);
+            }
+            if let Some(fb) = fec.take_pending_feedback() {
+                let frame = wire::wrap_feedback(fb);
+                write_one(&mut sink, frame, &fec, &mut tx).await?;
+            }
             if fec.active() && tx.repairs_due(now) {
                 if receiver.is_congested() {
                     tx.shed_due_repairs(now);

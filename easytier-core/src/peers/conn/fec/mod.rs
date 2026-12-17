@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use crate::{
     foundation::{
         stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-        time::Instant,
+        time::{Duration, Instant},
     },
     packet::{PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket},
     proto::{common::Flags, core_peer::peer::PeerConnFecStats},
@@ -34,6 +34,14 @@ pub(crate) const FEATURE: &str = "udp-fec-v1";
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
+const ADAPTIVE_FEATURE: &str = "udp-fec-adaptive-v1";
+// Reorder-immune loss tracking window (128-bit bitmap, 12-packet reorder margin).
+const LOSS_REORDER_MARGIN: usize = 12;
+const LOSS_MIN_MATURE_SAMPLES: usize = 8;
+const LOSS_MAX_EVAL_WINDOW: usize = 64;
+const LOSS_IDLE_RESET: Duration = Duration::from_millis(200);
+const FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(60);
+const FEEDBACK_MIN_SOURCES: u32 = 16;
 // A passive endpoint and forwarded traffic need not use the local TUN MTU.
 // Bound the actual frame by the UDP session limit, not by the local MTU.
 // This is a datagram limit, not a guarantee about the underlay path MTU.
@@ -95,6 +103,7 @@ struct Rx {
     decoder: codec::Decoder,
     delivered: DeliveryWindow,
     early: VecDeque<(Instant, ZCPacket)>,
+    loss_tracker: LossTracker,
 }
 
 impl Rx {
@@ -103,7 +112,94 @@ impl Rx {
             decoder: codec::Decoder::new(MAX_SYMBOL_SIZE),
             delivered: DeliveryWindow::new(),
             early: VecDeque::new(),
+            loss_tracker: LossTracker::default(),
         }
+    }
+}
+
+/// Reorder-immune receiver loss & burst estimator over a 128-bit sliding ID bitmap.
+/// Evaluates only IDs at least `LOSS_REORDER_MARGIN` packets behind `highest_id`
+/// so packet reordering (e.g. 15% jitter/reorder) never triggers false loss reports.
+#[derive(Default)]
+struct LossTracker {
+    base_id: Option<u64>,
+    highest_id: Option<u64>,
+    bitmap: u128,
+    last_rx: Option<Instant>,
+    last_report_at: Option<Instant>,
+    sources_since_report: u32,
+}
+
+impl LossTracker {
+    fn record(&mut self, id: u64, now: Instant) -> Option<wire::FecFeedback> {
+        let idle_reset = self
+            .last_rx
+            .is_some_and(|prev| now.saturating_duration_since(prev) > LOSS_IDLE_RESET);
+        if idle_reset || self.highest_id.is_none() {
+            self.base_id = Some(id);
+            self.highest_id = Some(id);
+            self.bitmap = 1;
+            self.last_rx = Some(now);
+            self.sources_since_report = 1;
+            return None;
+        }
+        let highest = self.highest_id.unwrap();
+        if id > highest {
+            let shift = (id - highest) as usize;
+            if shift >= 128 {
+                self.base_id = Some(id);
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest_id = Some(id);
+            self.sources_since_report = self.sources_since_report.saturating_add(1);
+        } else {
+            let dist = (highest - id) as usize;
+            if dist < 128 {
+                self.bitmap |= 1u128 << dist;
+            }
+        }
+        self.last_rx = Some(now);
+
+        if self.sources_since_report < FEEDBACK_MIN_SOURCES {
+            return None;
+        }
+        if self
+            .last_report_at
+            .is_some_and(|last| now.saturating_duration_since(last) < FEEDBACK_MIN_INTERVAL)
+        {
+            return None;
+        }
+
+        let highest = self.highest_id?;
+        let base = self.base_id?;
+        let available = highest.saturating_sub(base) as usize + 1;
+        if available < LOSS_REORDER_MARGIN + LOSS_MIN_MATURE_SAMPLES {
+            return None;
+        }
+        let mature = (available - LOSS_REORDER_MARGIN).min(LOSS_MAX_EVAL_WINDOW);
+        let mut missing = 0usize;
+        let mut cur_burst = 0u8;
+        let mut max_burst = 0u8;
+        for offset in LOSS_REORDER_MARGIN..(LOSS_REORDER_MARGIN + mature) {
+            if (self.bitmap >> offset) & 1 == 0 {
+                missing += 1;
+                cur_burst = cur_burst.saturating_add(1);
+                max_burst = max_burst.max(cur_burst);
+            } else {
+                cur_burst = 0;
+            }
+        }
+        let loss_permille = ((missing * 1000) / mature) as u16;
+        self.last_report_at = Some(now);
+        self.sources_since_report = 0;
+        Some(wire::FecFeedback {
+            acked_highest: highest,
+            loss_permille,
+            max_burst,
+            sample_count: mature.min(u8::MAX as usize) as u8,
+        })
     }
 }
 
@@ -112,6 +208,9 @@ struct State {
     rx: Option<Rx>,
     encode_kcp: bool,
     encode_quic: bool,
+    adaptive: bool,
+    pending_feedback: Option<wire::FecFeedback>,
+    remote_feedback: Option<(wire::FecFeedback, Instant)>,
     stats: PeerConnFecStats,
     metrics: Option<PeerConnFecMetrics>,
 }
@@ -155,7 +254,7 @@ pub(crate) struct PeerConnFec {
 
 impl PeerConnFec {
     pub(crate) fn new(flags: &Flags, metrics: Option<PeerConnFecMetrics>) -> Self {
-        let mut local_features = vec![FEATURE.to_owned()];
+        let mut local_features = vec![FEATURE.to_owned(), ADAPTIVE_FEATURE.to_owned()];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
             (flags.enable_udp_fec_kcp, KCP_FEATURE),
@@ -173,6 +272,9 @@ impl PeerConnFec {
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
+                adaptive: false,
+                pending_feedback: None,
+                remote_feedback: None,
                 stats: PeerConnFecStats::default(),
                 metrics,
             }),
@@ -204,9 +306,11 @@ impl PeerConnFec {
             state.rx.get_or_insert_with(Rx::new);
             state.encode_kcp |= features.iter().any(|feature| feature == KCP_FEATURE);
             state.encode_quic |= features.iter().any(|feature| feature == QUIC_FEATURE);
+            state.adaptive = features.iter().any(|feature| feature == ADAPTIVE_FEATURE);
             state.stats.active = true;
         } else {
             state.phase = Phase::Disabled;
+            state.adaptive = false;
             state.rx = None;
         }
         drop(state);
@@ -282,10 +386,31 @@ impl PeerConnFec {
         }
     }
 
+    fn take_pending_feedback(&self) -> Option<wire::FecFeedback> {
+        self.state.lock().pending_feedback.take()
+    }
+
+    fn take_remote_feedback(&self) -> Option<(wire::FecFeedback, Instant)> {
+        self.state.lock().remote_feedback.take()
+    }
+
     fn receive(&self, packet: ZCPacket, now: Instant) -> Option<PendingFecPacket> {
         let mut state = self.state.lock();
-        if wire::classify(&packet) == wire::FrameKind::Invalid {
+        let frame_kind = wire::classify(&packet);
+        if frame_kind == wire::FrameKind::Invalid {
             state.stats.invalid_packets += 1;
+            return None;
+        }
+        if frame_kind == wire::FrameKind::Feedback {
+            if state.phase == Phase::Active && state.adaptive {
+                if let Some(fb) = wire::parse_feedback(&packet) {
+                    state.remote_feedback = Some((fb, now));
+                    drop(state);
+                    self.writer_wake.notify_one();
+                } else {
+                    state.stats.invalid_packets += 1;
+                }
+            }
             return None;
         }
         let prev_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
@@ -325,14 +450,20 @@ impl PeerConnFec {
             return;
         }
         let prev_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
+        let adaptive = state.adaptive;
         let Some(rx) = state.rx.as_mut() else {
             return;
         };
         rx.decoder.expire(now);
+        let mut feedback_ready = false;
         match meta {
             AuthenticatedFecMeta::Source { id, peer } => {
                 rx.decoder.source(id, &peer, now);
                 rx.delivered.insert(id);
+                if adaptive && let Some(fb) = rx.loss_tracker.record(id, now) {
+                    state.pending_feedback = Some(fb);
+                    feedback_ready = true;
+                }
             }
             AuthenticatedFecMeta::Recovered { id } => {
                 if rx.delivered.insert(id) {
@@ -344,11 +475,12 @@ impl PeerConnFec {
             }
         }
         let next_deadline = state.rx.as_ref().and_then(|rx| rx.decoder.deadline());
-        let should_wake = match (prev_deadline, next_deadline) {
-            (None, Some(_)) => true,
-            (Some(prev), Some(next)) if next < prev => true,
-            _ => false,
-        };
+        let should_wake = feedback_ready
+            || match (prev_deadline, next_deadline) {
+                (None, Some(_)) => true,
+                (Some(prev), Some(next)) if next < prev => true,
+                _ => false,
+            };
         drop(state);
         if should_wake {
             self.writer_wake.notify_one();
@@ -439,4 +571,61 @@ pub(super) struct PendingFecPacket {
 pub(super) enum AuthenticatedFecMeta {
     Source { id: u64, peer: Vec<u8> },
     Recovered { id: u64 },
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn loss_tracker_ignores_reordering_detects_bursts_and_resets_after_idle() {
+        let mut tracker = LossTracker::default();
+        let t0 = Instant::now();
+
+        // Simulate 15% packet reordering (swap every 5th pair) with 0% real loss.
+        let mut fb = None;
+        for i in 0..40u64 {
+            let id = if i % 5 == 1 {
+                i + 1
+            } else if i % 5 == 2 {
+                i - 1
+            } else {
+                i
+            };
+            if let Some(report) = tracker.record(id, t0 + Duration::from_millis(i * 5)) {
+                fb = Some(report);
+            }
+        }
+        let fb = fb.expect("expected feedback after >=16 sources and >=60ms");
+        assert_eq!(fb.loss_permille, 0, "reordering must not report false loss");
+        assert_eq!(fb.max_burst, 0);
+
+        // Simulate a 4-packet burst drop (ids 45..49 missing), then continue to 80.
+        let mut burst_fb = None;
+        for id in 40..80u64 {
+            if (45..49).contains(&id) {
+                continue;
+            }
+            if let Some(report) = tracker.record(id, t0 + Duration::from_millis(id * 5)) {
+                burst_fb = Some(report);
+            }
+        }
+        let burst_fb = burst_fb.expect("expected burst feedback");
+        assert!(burst_fb.loss_permille > 0);
+        assert_eq!(burst_fb.max_burst, 4);
+
+        // Idle gap > 200ms resets stale burst history cleanly.
+        let t_after_idle = t0 + Duration::from_secs(2);
+        let mut clean_fb = None;
+        for id in 80..120u64 {
+            if let Some(report) =
+                tracker.record(id, t_after_idle + Duration::from_millis((id - 80) * 5))
+            {
+                clean_fb = Some(report);
+            }
+        }
+        let clean_fb = clean_fb.expect("expected clean feedback after idle reset");
+        assert_eq!(clean_fb.loss_permille, 0);
+        assert_eq!(clean_fb.max_burst, 0);
+    }
 }

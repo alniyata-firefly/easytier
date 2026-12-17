@@ -8,8 +8,10 @@ use crate::packet::{
 use super::codec::WINDOW;
 
 const KIND_OFFSET: usize = 8;
+const FEEDBACK: u8 = SOURCE | 1;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
+pub(super) const FEEDBACK_SIZE: usize = 14;
 // Keep native TUN reservation tied to the largest expansion of a peer packet.
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
@@ -18,7 +20,16 @@ pub(super) enum FrameKind {
     Plain,
     Source,
     Repair,
+    Feedback,
     Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FecFeedback {
+    pub acked_highest: u64,
+    pub loss_permille: u16,
+    pub max_burst: u8,
+    pub sample_count: u8,
 }
 
 /// Both plain peer packets and independent FEC frames put their discriminator
@@ -38,6 +49,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
     match kind & KIND_MASK {
         0 => FrameKind::Plain,
         SOURCE if kind == SOURCE => FrameKind::Source,
+        SOURCE if kind == FEEDBACK => FrameKind::Feedback,
         REPAIR => FrameKind::Repair,
         _ => FrameKind::Invalid,
     }
@@ -83,6 +95,38 @@ pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) 
     data.extend_from_slice(&repair.to_le_bytes());
     data.extend_from_slice(symbol);
     wrap(&data)
+}
+
+pub(super) fn wrap_feedback(fb: FecFeedback) -> ZCPacket {
+    let mut data = [0u8; FEEDBACK_SIZE];
+    data[..8].copy_from_slice(&fb.acked_highest.to_le_bytes());
+    data[KIND_OFFSET] = FEEDBACK;
+    data[9] = 0;
+    data[10..12].copy_from_slice(&fb.loss_permille.min(1000).to_le_bytes());
+    data[12] = fb.max_burst;
+    data[13] = fb.sample_count;
+    wrap(&data)
+}
+
+pub(super) fn parse_feedback(packet: &ZCPacket) -> Option<FecFeedback> {
+    if classify(packet) != FrameKind::Feedback {
+        return None;
+    }
+    let data = packet.tunnel_payload();
+    if data.len() != FEEDBACK_SIZE || data[9] != 0 {
+        return None;
+    }
+    let acked_highest = u64::from_le_bytes(data[..8].try_into().ok()?);
+    let loss_permille = u16::from_le_bytes(data[10..12].try_into().ok()?);
+    if loss_permille > 1000 {
+        return None;
+    }
+    Some(FecFeedback {
+        acked_highest,
+        loss_permille,
+        max_burst: data[12],
+        sample_count: data[13],
+    })
 }
 
 pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {

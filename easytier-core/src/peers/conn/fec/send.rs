@@ -10,10 +10,62 @@ use super::{codec, wire};
 const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
+const FEEDBACK_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
 // For small partial batches (e.g. a single 60B DNS/game packet trailing large
 // 1400B bulk packets in the sliding window), avoid padding a tail repair up to
 // the historical bulk symbol size when amplification would exceed 4x batch bytes.
 const MAX_TAIL_REPAIR_AMPLIFICATION: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RepairRate {
+    pub repairs: usize,
+    pub per_sources: usize,
+}
+
+impl RepairRate {
+    const DEFAULT: Self = Self {
+        repairs: 2,
+        per_sources: BATCH_SIZE,
+    };
+
+    /// Map receiver-measured raw loss & burst length into a paced sliding-window
+    /// RLC rate (IEEE FlEC/QUIRL + RFC 9265 severe-loss guard).
+    pub(super) fn from_feedback(fb: wire::FecFeedback) -> Self {
+        let loss = fb.loss_permille;
+        let burst = fb.max_burst;
+        // RFC 9265 severe-congestion / blackout guard: beyond 35% raw loss,
+        // 50% redundancy exceeds decoding capacity; avoid amplifying congestion.
+        if loss > 350 {
+            return Self::DEFAULT;
+        }
+        // Clean / reorder-only link: cut steady-state FEC overhead by 75% (5%)
+        // while keeping minimal proactive protection + 20ms tail repair.
+        if loss == 0 && burst == 0 && fb.sample_count >= 16 {
+            return Self {
+                repairs: 1,
+                per_sources: 20,
+            };
+        }
+        let by_loss = match loss {
+            0..=25 => 1,    // 10%
+            26..=65 => 2,   // 20%
+            66..=110 => 3,  // 30%
+            111..=165 => 4, // 40%
+            _ => 5,         // 50% cap
+        };
+        let by_burst = match burst {
+            0..=1 => 0,
+            2 => 2,
+            3 => 3,
+            4..=5 => 4,
+            _ => 5,
+        };
+        Self {
+            repairs: by_loss.max(by_burst).clamp(1, 5),
+            per_sources: BATCH_SIZE,
+        }
+    }
+}
 
 struct Source {
     id: u64,
@@ -31,6 +83,8 @@ pub(super) struct Tx {
     batch_source_bytes: usize,
     batch_repairs: usize,
     batch_started: Option<Instant>,
+    rate: RepairRate,
+    rate_updated_at: Option<Instant>,
 }
 
 impl Tx {
@@ -45,7 +99,29 @@ impl Tx {
             batch_source_bytes: 0,
             batch_repairs: 0,
             batch_started: None,
+            rate: RepairRate::DEFAULT,
+            rate_updated_at: None,
         }
+    }
+
+    pub fn update_feedback(&mut self, fb: wire::FecFeedback, now: Instant) {
+        if fb.acked_highest > self.next_source
+            || self.next_source.saturating_sub(fb.acked_highest) > 512
+        {
+            return;
+        }
+        self.rate = RepairRate::from_feedback(fb);
+        self.rate_updated_at = Some(now);
+    }
+
+    fn effective_rate(&mut self, now: Instant) -> RepairRate {
+        if let Some(updated) = self.rate_updated_at
+            && now.saturating_duration_since(updated) > FEEDBACK_STALE_TIMEOUT
+        {
+            self.rate = RepairRate::DEFAULT;
+            self.rate_updated_at = None;
+        }
+        self.rate
     }
 
     /// Preparing a source does not consume its ID or repair allowance. The
@@ -68,7 +144,6 @@ impl Tx {
 
     pub fn accepted(&mut self, id: u64, peer: &[u8], now: Instant) {
         debug_assert_eq!(id, self.next_source);
-        debug_assert!(self.batch_sources < BATCH_SIZE);
         self.expire(now);
         let mut symbol = Vec::with_capacity(peer.len() + 2);
         symbol.extend_from_slice(&(peer.len() as u16).to_le_bytes());
@@ -89,8 +164,17 @@ impl Tx {
     }
 
     pub fn repairs_due(&self, now: Instant) -> bool {
-        self.batch_sources == BATCH_SIZE
-            || self.batch_sources / 5 > self.batch_repairs
+        let rate = if self
+            .rate_updated_at
+            .is_some_and(|updated| now.saturating_duration_since(updated) > FEEDBACK_STALE_TIMEOUT)
+        {
+            RepairRate::DEFAULT
+        } else {
+            self.rate
+        };
+        let paced = (self.batch_sources * rate.repairs) / rate.per_sources;
+        self.batch_sources >= rate.per_sources
+            || paced > self.batch_repairs
             || self
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now)
@@ -101,21 +185,23 @@ impl Tx {
         if !self.repairs_due(now) {
             return Vec::new();
         }
-        let finished = self.batch_sources == BATCH_SIZE
+        let rate = self.effective_rate(now);
+        let finished = self.batch_sources >= rate.per_sources
             || self
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now);
+        let clamped_sources = self.batch_sources.min(rate.per_sources);
         let total = if finished {
             // Preserve prompt tail protection without waiting for more sources.
-            self.batch_sources.div_ceil(5)
+            (clamped_sources * rate.repairs).div_ceil(rate.per_sources)
         } else {
-            // Spend each whole repair allowance as soon as it is available.
-            self.batch_sources / 5
+            // Spend each paced repair allowance evenly across the batch.
+            (clamped_sources * rate.repairs) / rate.per_sources
         };
         let batch_sources_snapshot = self.batch_sources;
         let batch_bytes_snapshot = self.batch_source_bytes;
-        let count = total - self.batch_repairs;
-        self.batch_repairs = total;
+        let count = total.saturating_sub(self.batch_repairs);
+        self.batch_repairs = self.batch_repairs.max(total);
         if finished {
             self.batch_sources = 0;
             self.batch_source_bytes = 0;
@@ -176,7 +262,8 @@ impl Tx {
         if !self.repairs_due(now) {
             return;
         }
-        let finished = self.batch_sources == BATCH_SIZE
+        let rate = self.effective_rate(now);
+        let finished = self.batch_sources >= rate.per_sources
             || self
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now);
@@ -186,7 +273,8 @@ impl Tx {
             self.batch_repairs = 0;
             self.batch_started = None;
         } else {
-            self.batch_repairs = self.batch_sources / 5;
+            let paced = (self.batch_sources.min(rate.per_sources) * rate.repairs) / rate.per_sources;
+            self.batch_repairs = self.batch_repairs.max(paced);
         }
     }
 
@@ -448,5 +536,65 @@ mod tests {
             "tail repair should not pad small packet to bulk size: {} bytes",
             symbol.len()
         );
+    }
+
+    #[test]
+    fn adaptive_rate_scales_down_on_clean_link_and_up_on_loss_and_burst() {
+        let now = Instant::now();
+        let mut tx = Tx::new(1400);
+        for i in 0..20u8 {
+            accept(&mut tx, i, now);
+            let _ = tx.take_repairs(now);
+        }
+        // Clean link feedback -> 5% (1 repair per 20 sources).
+        tx.update_feedback(
+            wire::FecFeedback {
+                acked_highest: 20,
+                loss_permille: 0,
+                max_burst: 0,
+                sample_count: 32,
+            },
+            now,
+        );
+        let mut clean_repairs = 0;
+        for i in 20..40u8 {
+            accept(&mut tx, i, now);
+            clean_repairs += tx.take_repairs(now).len();
+        }
+        assert_eq!(clean_repairs, 1);
+
+        // 15% loss / 4-packet burst -> 40% (4 repairs per 10 sources).
+        tx.update_feedback(
+            wire::FecFeedback {
+                acked_highest: 40,
+                loss_permille: 150,
+                max_burst: 4,
+                sample_count: 64,
+            },
+            now,
+        );
+        let mut burst_repairs = 0;
+        for i in 40..50u8 {
+            accept(&mut tx, i, now);
+            burst_repairs += tx.take_repairs(now).len();
+        }
+        assert_eq!(burst_repairs, 4);
+
+        // RFC 9265 guard: >35% loss steps back to baseline 20% (2 per 10).
+        tx.update_feedback(
+            wire::FecFeedback {
+                acked_highest: 50,
+                loss_permille: 450,
+                max_burst: 8,
+                sample_count: 64,
+            },
+            now,
+        );
+        let mut guard_repairs = 0;
+        for i in 50..60u8 {
+            accept(&mut tx, i, now);
+            guard_repairs += tx.take_repairs(now).len();
+        }
+        assert_eq!(guard_repairs, 2);
     }
 }

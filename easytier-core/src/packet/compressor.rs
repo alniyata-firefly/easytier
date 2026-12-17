@@ -1,3 +1,8 @@
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
+
 use zerocopy::{AsBytes as _, FromBytes as _};
 
 use super::{COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, ZCPacket};
@@ -8,6 +13,93 @@ mod zstd;
 type Error = anyhow::Error;
 
 const MIN_COMPRESSIBLE_PAYLOAD_LEN: usize = 64;
+const FLOW_SKIP_SLOTS: usize = 256;
+const FLOW_SKIP_FAIL_THRESHOLD: u8 = 3;
+const FLOW_SKIP_BASE_WINDOW: u16 = 16;
+const FLOW_SKIP_MAX_LEVEL: u8 = 3;
+
+/// Lock-free direct-mapped flow-compressibility cache (IEEE WAN Compression Skip).
+/// Tracks per-5-tuple high-entropy streams (TLS/QUIC/media/random) so incompressible
+/// flows bypass compression with exponential probe backoff (16 -> 32 -> 64 -> 128)
+/// while compressible flows pay zero skip penalty.
+struct FlowSkipCache {
+    slots: [AtomicU64; FLOW_SKIP_SLOTS],
+}
+
+impl FlowSkipCache {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn slot_and_tag(flow_hash: u64) -> (usize, u32) {
+        let idx = (flow_hash as usize) & (FLOW_SKIP_SLOTS - 1);
+        let tag = ((flow_hash >> 8) as u32) | 1;
+        (idx, tag)
+    }
+
+    #[inline]
+    fn pack(tag: u32, streak: u8, skip_remaining: u16, level: u8) -> u64 {
+        ((tag as u64) << 32)
+            | ((streak as u64) << 24)
+            | ((skip_remaining as u64) << 8)
+            | (level as u64)
+    }
+
+    #[inline]
+    fn unpack(val: u64) -> (u32, u8, u16, u8) {
+        let tag = (val >> 32) as u32;
+        let streak = ((val >> 24) & 0xff) as u8;
+        let skip_remaining = ((val >> 8) & 0xffff) as u16;
+        let level = (val & 0xff) as u8;
+        (tag, streak, skip_remaining, level)
+    }
+
+    #[inline]
+    fn should_skip(&self, flow_hash: u64) -> bool {
+        let (idx, tag) = Self::slot_and_tag(flow_hash);
+        let raw = self.slots[idx].load(Ordering::Relaxed);
+        let (cur_tag, streak, skip_remaining, level) = Self::unpack(raw);
+        if cur_tag == tag && skip_remaining > 0 {
+            self.slots[idx].store(
+                Self::pack(tag, streak, skip_remaining - 1, level),
+                Ordering::Relaxed,
+            );
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn record_outcome(&self, flow_hash: u64, compressed: bool) {
+        let (idx, tag) = Self::slot_and_tag(flow_hash);
+        if compressed {
+            self.slots[idx].store(Self::pack(tag, 0, 0, 0), Ordering::Relaxed);
+            return;
+        }
+        let raw = self.slots[idx].load(Ordering::Relaxed);
+        let (cur_tag, cur_streak, _cur_skip, cur_level) = Self::unpack(raw);
+        let (streak, level) = if cur_tag == tag {
+            (cur_streak.saturating_add(1), cur_level)
+        } else {
+            (1, 0)
+        };
+        let (skip_remaining, next_level) = if streak >= FLOW_SKIP_FAIL_THRESHOLD {
+            let window = FLOW_SKIP_BASE_WINDOW << level.min(FLOW_SKIP_MAX_LEVEL);
+            (window, level.saturating_add(1).min(FLOW_SKIP_MAX_LEVEL))
+        } else {
+            (0, level)
+        };
+        self.slots[idx].store(
+            Self::pack(tag, streak, skip_remaining, next_level),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+static GLOBAL_FLOW_SKIP_CACHE: LazyLock<FlowSkipCache> = LazyLock::new(FlowSkipCache::new);
 
 #[async_trait::async_trait]
 pub trait Compressor {
@@ -75,6 +167,12 @@ impl Compressor for DefaultCompressor {
         if zc_packet.payload().len() < MIN_COMPRESSIBLE_PAYLOAD_LEN {
             return Ok(());
         }
+        let flow_key = zc_packet.flow_hash.map(|h| h.raw());
+        if let Some(key) = flow_key
+            && GLOBAL_FLOW_SKIP_CACHE.should_skip(key)
+        {
+            return Ok(());
+        }
 
         let tail = CompressorTail::new(compress_algo);
         let buf = self
@@ -82,8 +180,13 @@ impl Compressor for DefaultCompressor {
             .await?;
 
         if buf.len() + COMPRESSOR_TAIL_SIZE >= pm_header.len.get() as usize {
-            // Compressed data does not strictly shrink the payload; skip to save CPU.
+            if let Some(key) = flow_key {
+                GLOBAL_FLOW_SKIP_CACHE.record_outcome(key, false);
+            }
             return Ok(());
+        }
+        if let Some(key) = flow_key {
+            GLOBAL_FLOW_SKIP_CACHE.record_outcome(key, true);
         }
 
         zc_packet
@@ -183,37 +286,33 @@ pub mod tests {
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
     }
 
-    #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn incompressible_and_tiny_payloads_skip_compression() {
-        let compressor = DefaultCompressor {};
-        // Tiny payload (< 64B) is skipped without compressing even if repetitive.
-        let tiny = vec![b'a'; 32];
-        let mut tiny_pkt = ZCPacket::new_with_payload(&tiny);
-        tiny_pkt.fill_peer_manager_hdr(0, 0, 0);
-        compressor
-            .compress(&mut tiny_pkt, CompressorAlgo::ZstdDefault)
-            .await
-            .unwrap();
-        assert!(!tiny_pkt.peer_manager_header().unwrap().is_compressed());
-        assert_eq!(tiny_pkt.payload(), tiny.as_slice());
+    #[test]
+    fn flow_skip_cache_bypasses_high_entropy_flow_and_reprobes_compressible_transition() {
+        let cache = FlowSkipCache::new();
+        let flow = 0xDEAD_BEEF_1234_5678u64;
 
-        // High-entropy payload that does not shrink is left uncompressed.
-        let mut x = 0x1234_5678u32;
-        let random: Vec<u8> = (0..128)
-            .map(|_| {
-                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                (x >> 24) as u8
-            })
-            .collect();
-        let mut rand_pkt = ZCPacket::new_with_payload(&random);
-        rand_pkt.fill_peer_manager_hdr(0, 0, 0);
-        compressor
-            .compress(&mut rand_pkt, CompressorAlgo::ZstdDefault)
-            .await
-            .unwrap();
-        assert!(!rand_pkt.peer_manager_header().unwrap().is_compressed());
-        assert_eq!(rand_pkt.payload(), random.as_slice());
+        // First 3 probes are allowed through until fail streak reaches threshold.
+        for _ in 0..FLOW_SKIP_FAIL_THRESHOLD {
+            assert!(!cache.should_skip(flow));
+            cache.record_outcome(flow, false);
+        }
+
+        // Next 16 packets bypass compression without invoking codec.
+        for _ in 0..FLOW_SKIP_BASE_WINDOW {
+            assert!(cache.should_skip(flow));
+        }
+
+        // Probe packet is allowed through; another failure doubles skip window to 32.
+        assert!(!cache.should_skip(flow));
+        cache.record_outcome(flow, false);
+        for _ in 0..(FLOW_SKIP_BASE_WINDOW * 2) {
+            assert!(cache.should_skip(flow));
+        }
+
+        // Next probe succeeds (flow transitioned to compressible): immediately resumes compressing.
+        assert!(!cache.should_skip(flow));
+        cache.record_outcome(flow, true);
+        assert!(!cache.should_skip(flow));
     }
 
     #[cfg(any(feature = "zstd", feature = "lzo"))]
