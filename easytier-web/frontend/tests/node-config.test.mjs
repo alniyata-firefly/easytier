@@ -23,8 +23,8 @@ test('Node parameter contracts use synthetic configuration only', async context 
         for (const key of ['use_smoltcp', 'enable_quic_proxy', 'disable_tcp_hole_punching', 'enable_private_mode']) assert.equal(NODE_BOOLEAN_FLAGS.includes(key), true);
     });
     await context.test('compression accepts only the supported numeric enum without filling node defaults', () => {
-        for (const value of [undefined, null, 1, 2, 3]) assert.deepEqual(validateNodeParameters({ data_compress_algo: value }), []);
-        for (const value of [0, 4, -1, 1.5, '2', 'Zstd', '', false, {}, []]) {
+        for (const value of [undefined, null, 1, 2, 3, 4]) assert.deepEqual(validateNodeParameters({ data_compress_algo: value }), []);
+        for (const value of [0, 5, -1, 1.5, '2', 'Zstd', '', false, {}, []]) {
             assert.deepEqual(validateNodeParameters({ data_compress_algo: value }), [{ path: 'data_compress_algo', key: 'errors.compression', values: undefined }]);
         }
         const original = { data_compress_algo: 2, enable_kcp_proxy: false, future: { preserved: true } };

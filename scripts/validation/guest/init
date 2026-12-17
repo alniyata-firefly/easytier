@@ -25,8 +25,8 @@ seed=$(sed -n "s/.*trial=\([a-z0-9]*\).*/\1/p" /proc/cmdline)
 echo SEED $seed
 
 profile=$(sed -n "s/.*profile=\([a-z]*\).*/\1/p" /proc/cmdline)
-algo=$(sed -n "s/.*codec=\([A-Za-z]*\).*/\1/p" /proc/cmdline)
-case "$algo" in Zstd|Lzo|None) ;; *) exit 1 ;; esac
+algo=$(sed -n "s/.*codec=\([A-Za-z0-9]*\).*/\1/p" /proc/cmdline)
+case "$algo" in Zstd|Lzo|Lz4|None) ;; *) exit 1 ;; esac
 groups="true false"
 left=20261215
 right=417521

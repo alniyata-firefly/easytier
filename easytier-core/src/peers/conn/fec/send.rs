@@ -11,6 +11,7 @@ const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
 const FEEDBACK_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
+const BURST_HOLD_DURATION: Duration = Duration::from_secs(2);
 // For small partial batches (e.g. a single 60B DNS/game packet trailing large
 // 1400B bulk packets in the sliding window), avoid padding a tail repair up to
 // the historical bulk symbol size when amplification would exceed 4x batch bytes.
@@ -85,6 +86,7 @@ pub(super) struct Tx {
     batch_started: Option<Instant>,
     rate: RepairRate,
     rate_updated_at: Option<Instant>,
+    last_burst_at: Option<Instant>,
 }
 
 impl Tx {
@@ -101,6 +103,7 @@ impl Tx {
             batch_started: None,
             rate: RepairRate::DEFAULT,
             rate_updated_at: None,
+            last_burst_at: None,
         }
     }
 
@@ -110,7 +113,22 @@ impl Tx {
         {
             return;
         }
-        self.rate = RepairRate::from_feedback(fb);
+        if fb.max_burst >= 2 {
+            self.last_burst_at = Some(now);
+        }
+        let mut next = RepairRate::from_feedback(fb);
+        // Sparse-burst hysteresis: after observing a multi-packet burst, hold at
+        // least baseline 20% protection for BURST_HOLD_DURATION before stepping
+        // down to 5% clean mode, preventing sparse bursts (e.g. b2x4) from
+        // catching the sender at minimal redundancy.
+        if let Some(burst_at) = self.last_burst_at
+            && now.saturating_duration_since(burst_at) < BURST_HOLD_DURATION
+            && next.repairs * RepairRate::DEFAULT.per_sources
+                < RepairRate::DEFAULT.repairs * next.per_sources
+        {
+            next = RepairRate::DEFAULT;
+        }
+        self.rate = next;
         self.rate_updated_at = Some(now);
     }
 

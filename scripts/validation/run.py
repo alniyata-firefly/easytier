@@ -16,7 +16,7 @@ def output(*args):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("plan",choices=plans)
-    p.add_argument("--compression",choices=["Zstd","Lzo","None"],default="Zstd")
+    p.add_argument("--compression",choices=["Zstd","Lzo","Lz4","None"],default="Zstd")
     p.add_argument("--core",type=Path)
     p.add_argument("--cli",type=Path)
     p.add_argument("--out",type=Path,required=True)

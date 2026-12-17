@@ -135,7 +135,7 @@ export function validateNodeParameters(value: NodeConfigRecord): NodeParameterIs
         if (present(value[key]) && typeof value[key] !== 'boolean') add(key, 'errors.boolean');
     }
     if (value.data_compress_algo !== undefined && value.data_compress_algo !== null
-        && value.data_compress_algo !== 1 && value.data_compress_algo !== 2 && value.data_compress_algo !== 3) add('data_compress_algo', 'errors.compression');
+        && value.data_compress_algo !== 1 && value.data_compress_algo !== 2 && value.data_compress_algo !== 3 && value.data_compress_algo !== 4) add('data_compress_algo', 'errors.compression');
     if (value.uplink !== undefined && value.uplink !== null) {
         const uplink = value.uplink;
         if (!isConfigRecord(uplink)) add('uplink', 'errors.object');

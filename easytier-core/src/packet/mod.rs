@@ -1,5 +1,6 @@
 pub(crate) mod compressor;
 pub(crate) mod flow;
+pub(crate) mod header_comp;
 mod hole_punch;
 pub(crate) mod ip;
 pub mod stun;
@@ -373,6 +374,7 @@ pub enum CompressorAlgo {
     None = 0,
     ZstdDefault = 1,
     Lzo = 2,
+    Lz4 = 3,
 }
 
 impl CompressorAlgo {
@@ -381,6 +383,7 @@ impl CompressorAlgo {
             Self::None => true,
             Self::ZstdDefault => compressor::zstd_available(),
             Self::Lzo => cfg!(feature = "lzo"),
+            Self::Lz4 => true,
         }
     }
 
@@ -406,6 +409,7 @@ impl TryFrom<CompressionAlgoPb> for CompressorAlgo {
         match value {
             CompressionAlgoPb::Zstd => Ok(CompressorAlgo::ZstdDefault),
             CompressionAlgoPb::Lzo => Ok(CompressorAlgo::Lzo),
+            CompressionAlgoPb::Lz4 => Ok(CompressorAlgo::Lz4),
             CompressionAlgoPb::None => Ok(CompressorAlgo::None),
             _ => Err(CompressionAlgoError(value)),
         }
@@ -419,6 +423,7 @@ impl TryFrom<CompressorAlgo> for CompressionAlgoPb {
         match value {
             CompressorAlgo::ZstdDefault => Ok(CompressionAlgoPb::Zstd),
             CompressorAlgo::Lzo => Ok(CompressionAlgoPb::Lzo),
+            CompressorAlgo::Lz4 => Ok(CompressionAlgoPb::Lz4),
             CompressorAlgo::None => Ok(CompressionAlgoPb::None),
         }
     }
@@ -436,6 +441,7 @@ impl CompressorTail {
         match self.algo {
             1 => Some(CompressorAlgo::ZstdDefault),
             2 => Some(CompressorAlgo::Lzo),
+            3 => Some(CompressorAlgo::Lz4),
             _ => None,
         }
     }

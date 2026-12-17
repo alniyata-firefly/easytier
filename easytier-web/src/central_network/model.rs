@@ -42,8 +42,11 @@ impl NetworkTransportSettings {
             algorithm != CompressionAlgoPb::None as i32
                 && algorithm != CompressionAlgoPb::Zstd as i32
                 && algorithm != CompressionAlgoPb::Lzo as i32
+                && algorithm != CompressionAlgoPb::Lz4 as i32
         }) {
-            return Err("data_compress_algo must be 1 (None), 2 (Zstd) or 3 (Lzo)".to_owned());
+            return Err(
+                "data_compress_algo must be 1 (None), 2 (Zstd), 3 (Lzo) or 4 (Lz4)".to_owned(),
+            );
         }
         if let Some(algorithm) = &self.encryption_algorithm {
             algorithm

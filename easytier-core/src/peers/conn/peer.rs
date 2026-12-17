@@ -126,6 +126,7 @@ pub struct Peer {
     default_conn_update_lock: Arc<Mutex<()>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
+    supports_header_comp: AtomicBool,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
@@ -280,6 +281,7 @@ impl Peer {
             default_conn_update_lock,
             flow_bindings,
             data_active,
+            supports_header_comp: AtomicBool::new(false),
             peer_identity_type,
             connection_binding,
             default_conn_clear_task,
@@ -322,6 +324,13 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
+        if conn_info
+            .features
+            .iter()
+            .any(|f| f == crate::packet::header_comp::HEADER_COMP_FEATURE)
+        {
+            self.supports_header_comp.store(true, Ordering::Release);
+        }
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
 
         let close_event_sender = self.close_event_sender.clone();
@@ -455,6 +464,10 @@ impl Peer {
 
     pub fn has_no_conns(&self) -> bool {
         self.conns.is_empty()
+    }
+
+    pub(crate) fn supports_header_comp(&self) -> bool {
+        self.supports_header_comp.load(Ordering::Acquire)
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {

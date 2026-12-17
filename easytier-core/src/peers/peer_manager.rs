@@ -2457,10 +2457,11 @@ pub(crate) async fn try_compress_and_encrypt(
     encryptor: &Arc<dyn Encryptor + 'static>,
     msg: &mut ZCPacket,
     secure_mode_enabled: bool,
+    header_comp_peer: Option<PeerId>,
 ) -> Result<(), Error> {
     let compressor = DefaultCompressor {};
     compressor
-        .compress(msg, compress_algo)
+        .compress_for_peer(msg, compress_algo, header_comp_peer)
         .await
         .with_context(|| "compress failed")?;
     if !secure_mode_enabled {
@@ -2681,6 +2682,7 @@ impl PeerOutboundPacketRouter {
             &self.encryptor,
             &mut msg,
             self.is_secure_mode_enabled,
+            None,
         )
         .await?;
 
@@ -2874,11 +2876,16 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
+        let header_comp_peer = (dst_peers.len() == 1
+            && self.peers.peer_supports_header_comp(dst_peers[0]))
+        .then_some(dst_peers[0]);
+
         try_compress_and_encrypt(
             self.data_compress_algo,
             &self.encryptor,
             &mut msg,
             self.is_secure_mode_enabled,
+            header_comp_peer,
         )
         .await?;
 
@@ -3178,6 +3185,7 @@ impl PeerPacketRouter {
                         &self.encryptor,
                         &mut ret,
                         self.secure_mode_enabled,
+                        None,
                     )
                     .await;
                 }

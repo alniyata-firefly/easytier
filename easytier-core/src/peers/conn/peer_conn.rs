@@ -535,7 +535,10 @@ impl PeerConn {
     }
 
     fn local_features(&self) -> Vec<String> {
-        let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned()];
+        let mut features = vec![
+            LIVENESS_ECHO_FEATURE.to_owned(),
+            crate::packet::header_comp::HEADER_COMP_FEATURE.to_owned(),
+        ];
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }

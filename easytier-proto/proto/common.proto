@@ -142,6 +142,7 @@ enum CompressionAlgoPb {
   None = 1;
   Zstd = 2;
   Lzo = 3;
+  Lz4 = 4;
 }
 
 message RpcCompressionInfo {
