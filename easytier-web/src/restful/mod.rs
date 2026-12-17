@@ -43,7 +43,7 @@ use crate::client_manager::storage::StorageToken;
 use crate::db::{Db, UserIdInDb};
 use crate::webhook::SharedWebhookConfig;
 
-/// Embed assets for web dashboard, build frontend first
+/// 内嵌 Web 控制台静态资源（构建前需先编译前端）。
 #[cfg(feature = "embed")]
 #[derive(rust_embed::RustEmbed, Clone)]
 #[folder = "frontend/dist/"]
@@ -164,10 +164,10 @@ async fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHa
         })
 }
 
-pub fn convert_db_error(e: DbErr) -> HttpHandleError {
+pub fn convert_db_error(error: DbErr) -> HttpHandleError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        other_error(format!("DB Error: {:#}", e)).into(),
+        other_error(format!("DB Error: {:#}", error)).into(),
     )
 }
 
@@ -176,9 +176,10 @@ impl RestfulServer {
         Extension(flags): Extension<Arc<FeatureFlags>>,
         Extension(oidc): Extension<oidc::OidcConfig>,
     ) -> Json<serde_json::Value> {
-        Json(
-            serde_json::json!({"registration_enabled": !flags.disable_registration,"oidc_enabled": oidc.enabled}),
-        )
+        Json(serde_json::json!({
+            "registration_enabled": !flags.disable_registration,
+            "oidc_enabled": oidc.enabled
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -229,8 +230,8 @@ impl RestfulServer {
         let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
-        let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
-        Ok(ListSessionJsonResp(ret).into())
+        let sessions = client_mgr.list_sessions_by_user_id(user.id()).await;
+        Ok(ListSessionJsonResp(sessions).into())
     }
 
     async fn handle_get_summary(
@@ -287,17 +288,17 @@ impl RestfulServer {
     }
 
     async fn handle_generate_config(
-        Json(req): Json<GenerateConfigRequest>,
+        Json(request): Json<GenerateConfigRequest>,
     ) -> Result<Json<GenerateConfigResponse>, HttpHandleError> {
-        let config = req.config.gen_config();
+        let config = request.config.gen_config();
         match config {
-            Ok(c) => Ok(GenerateConfigResponse {
+            Ok(loader) => Ok(GenerateConfigResponse {
                 error: None,
-                toml_config: Some(c.dump()),
+                toml_config: Some(loader.dump()),
             }
             .into()),
-            Err(e) => Ok(GenerateConfigResponse {
-                error: Some(format!("{:?}", e)),
+            Err(error) => Ok(GenerateConfigResponse {
+                error: Some(format!("{:?}", error)),
                 toml_config: None,
             }
             .into()),
@@ -305,18 +306,18 @@ impl RestfulServer {
     }
 
     async fn handle_parse_config(
-        Json(req): Json<ParseConfigRequest>,
+        Json(request): Json<ParseConfigRequest>,
     ) -> Result<Json<ParseConfigResponse>, HttpHandleError> {
-        let config = TomlConfigLoader::new_from_str(&req.toml_config)
-            .and_then(|config| NetworkConfig::new_from_config(&config));
+        let config = TomlConfigLoader::new_from_str(&request.toml_config)
+            .and_then(|loader| NetworkConfig::new_from_config(&loader));
         match config {
-            Ok(c) => Ok(ParseConfigResponse {
+            Ok(parsed) => Ok(ParseConfigResponse {
                 error: None,
-                config: Some(c),
+                config: Some(parsed),
             }
             .into()),
-            Err(e) => Ok(ParseConfigResponse {
-                error: Some(format!("{:?}", e)),
+            Err(error) => Ok(ParseConfigResponse {
+                error: Some(format!("{:?}", error)),
                 config: None,
             }
             .into()),
@@ -335,10 +336,7 @@ impl RestfulServer {
     > {
         let listener = TcpListener::bind(self.bind_addr).await?;
 
-        // Session layer.
-        //
-        // This uses `tower-sessions` to establish a layer that will provide the session
-        // as a request extension.
+        // 基于 tower-sessions 的持久化会话层。
         let session_store = SqliteStore::new(self.db.inner());
         session_store.migrate().await?;
 
@@ -348,7 +346,7 @@ impl RestfulServer {
                 .continuously_delete_expired(tokio::time::Duration::from_secs(60)),
         ));
 
-        // Generate a cryptographic key to sign the session cookie.
+        // 生成用于签名会话 Cookie 的随机密钥。
         let key = Key::generate();
 
         let session_layer = SessionManagerLayer::new(session_store)
@@ -357,10 +355,7 @@ impl RestfulServer {
             .with_expiry(Expiry::OnInactivity(Duration::days(1)))
             .with_signed(key);
 
-        // Auth service.
-        //
-        // This combines the session layer with our backend to establish the auth
-        // service which will provide the auth session as a request extension.
+        // 组合会话层与用户后端以提供认证上下文。
         let backend = Backend::new(self.db.clone());
         let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
         let compression_layer = tower_http::compression::CompressionLayer::new()
@@ -370,7 +365,7 @@ impl RestfulServer {
             .zstd(true)
             .quality(tower_http::compression::CompressionLevel::Default);
 
-        // Token-authenticated management routes that bypass session auth.
+        // 使用内部令牌鉴权的管理路由，绕过浏览器会话认证。
         let internal_app = if self.webhook_config.has_internal_auth() {
             let internal_token = self
                 .webhook_config
@@ -451,7 +446,9 @@ impl RestfulServer {
             .layer(Extension(self.feature_flags.clone()))
             .layer(auth_layer)
             .layer(axum_mw::from_fn(secure_cookie_on_https_middleware))
-            .layer(build_cors_layer(self.oidc_config.frontend_base_url.as_deref()))
+            .layer(build_cors_layer(
+                self.oidc_config.frontend_base_url.as_deref(),
+            ))
             .layer(compression_layer);
 
         if let Some(internal_routes) = internal_app {
@@ -477,12 +474,12 @@ impl RestfulServer {
         Ok((serve_task, delete_task))
     }
 
-    /// Session listing endpoint for token-authenticated management clients.
+    /// 供内部令牌鉴权客户端调用的全量会话列表接口。
     async fn handle_list_all_sessions_internal(
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let ret = client_mgr.list_all_sessions().await;
-        Ok(ListSessionJsonResp(ret).into())
+        let sessions = client_mgr.list_all_sessions().await;
+        Ok(ListSessionJsonResp(sessions).into())
     }
 
     async fn handle_disconnect_session_internal(
@@ -547,37 +544,41 @@ fn build_cors_layer(oidc_frontend_base_url: Option<&str>) -> tower_http::cors::C
     }
 }
 
-fn request_is_https(req: &Request<axum::body::Body>) -> bool {
-    if std::env::var("ET_COOKIE_SECURE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
+fn request_is_https(request: &Request<axum::body::Body>) -> bool {
+    if std::env::var("ET_COOKIE_SECURE").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    }) {
         return true;
     }
-    if req
+    if request
         .headers()
         .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
         .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
     {
         return true;
     }
-    req.headers()
+    request
+        .headers()
         .get(header::FORWARDED)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
                 .any(|part| part.trim().eq_ignore_ascii_case("proto=https"))
         })
 }
 
 async fn secure_cookie_on_https_middleware(
-    req: Request<axum::body::Body>,
+    request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let is_https = request_is_https(&req);
-    let mut response = next.run(req).await;
+    let is_https = request_is_https(&request);
+    let mut response = next.run(request).await;
     if is_https {
         let mut updated = Vec::new();
         for value in response.headers().get_all(header::SET_COOKIE) {
@@ -607,10 +608,10 @@ async fn secure_cookie_on_https_middleware(
     response
 }
 
-/// Middleware that validates X-Internal-Auth for token-authenticated routes.
+/// 校验内部管理路由的 X-Internal-Auth 请求头（采用常量时间比较）。
 async fn internal_auth_middleware(
     expected_token: String,
-    req: Request<axum::body::Body>,
+    request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     use subtle::ConstantTimeEq as _;
@@ -625,10 +626,10 @@ async fn internal_auth_middleware(
             .unwrap();
     }
 
-    let auth_header = req
+    let auth_header = request
         .headers()
         .get("X-Internal-Auth")
-        .and_then(|v| v.to_str().ok());
+        .and_then(|value| value.to_str().ok());
 
     let authorized = auth_header.is_some_and(|token| {
         token.len() == expected_token.len()
@@ -636,7 +637,7 @@ async fn internal_auth_middleware(
     });
 
     if authorized {
-        next.run(req).await
+        next.run(request).await
     } else {
         Response::builder()
             .status(StatusCode::UNAUTHORIZED)
@@ -655,7 +656,10 @@ mod security_middleware_tests {
 
     #[test]
     fn request_is_https_detects_forwarded_headers() {
-        let plain = Request::builder().uri("/").body(axum::body::Body::empty()).unwrap();
+        let plain = Request::builder()
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
         assert!(!request_is_https(&plain));
 
         let xfp = Request::builder()
@@ -667,7 +671,10 @@ mod security_middleware_tests {
 
         let fwd = Request::builder()
             .uri("/")
-            .header(header::FORWARDED, "for=192.0.2.1;proto=https;by=203.0.113.43")
+            .header(
+                header::FORWARDED,
+                "for=192.0.2.1;proto=https;by=203.0.113.43",
+            )
             .body(axum::body::Body::empty())
             .unwrap();
         assert!(request_is_https(&fwd));

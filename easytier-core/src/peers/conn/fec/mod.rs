@@ -1,5 +1,5 @@
-//! Connection-local UDP erasure recovery. Original data is delivered without
-//! waiting for a coding batch; repair packets cover a bounded sliding window.
+//! 连接级 UDP 擦除恢复（FEC）：原始数据包无需等待编码批次即可直通交付，
+//! 修复包覆盖有界滑动窗口内的源包。
 
 mod codec;
 mod io;
@@ -35,16 +35,15 @@ const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
 const ADAPTIVE_FEATURE: &str = "udp-fec-adaptive-v1";
-// Reorder-immune loss tracking window (128-bit bitmap, 12-packet reorder margin).
+// 抗乱序丢包追踪参数（128 位滑动位图，12 包乱序容限）。
 const LOSS_REORDER_MARGIN: usize = 12;
 const LOSS_MIN_MATURE_SAMPLES: usize = 8;
 const LOSS_MAX_EVAL_WINDOW: usize = 64;
 const LOSS_IDLE_RESET: Duration = Duration::from_millis(200);
 const FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(60);
 const FEEDBACK_MIN_SOURCES: u32 = 16;
-// A passive endpoint and forwarded traffic need not use the local TUN MTU.
-// Bound the actual frame by the UDP session limit, not by the local MTU.
-// This is a datagram limit, not a guarantee about the underlay path MTU.
+// 被动节点与转发流量未必受本地 TUN MTU 约束，按 UDP 会话最大数据报尺寸限制符号上限
+//（该值为数据报协议上限，不代表底层路径 MTU 保证）。
 const MAX_SYMBOL_SIZE: usize =
     MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE - wire::REPAIR_HEADER_SIZE;
 const DELIVERY_WINDOW: usize = 1024;
@@ -117,9 +116,8 @@ impl Rx {
     }
 }
 
-/// Reorder-immune receiver loss & burst estimator over a 128-bit sliding ID bitmap.
-/// Evaluates only IDs at least `LOSS_REORDER_MARGIN` packets behind `highest_id`
-/// so packet reordering (e.g. 15% jitter/reorder) never triggers false loss reports.
+/// 基于 128 位滑动序号位图的抗乱序丢包率与突发丢包估算器。
+/// 仅评估落后 `highest_id` 至少 `LOSS_REORDER_MARGIN` 个序号的样本，避免乱序抖动触发误报。
 #[derive(Default)]
 struct LossTracker {
     base_id: Option<u64>,
@@ -267,8 +265,7 @@ impl PeerConnFec {
         Self {
             state: Mutex::new(State {
                 phase: Phase::Waiting,
-                // Every UDP connection can negotiate FEC, but ordinary
-                // connections do not allocate a decoder or delivery window.
+                // 每条 UDP 连接均可协商 FEC，但未启用时不预先分配解码器和去重窗口。
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
@@ -293,8 +290,7 @@ impl PeerConnFec {
         if state.phase != Phase::Waiting {
             return;
         }
-        // Capability is independent of policy. Either endpoint can request
-        // bidirectional protection, but an older peer must never see FEC frames.
+        // 能力声明与启用策略分离：任一端均可请求双向保护，但绝不能向不支持 FEC 的旧节点发送 FEC 帧。
         let supports = features.iter().any(|feature| feature == FEATURE);
         let requested = self
             .local_features
@@ -417,8 +413,7 @@ impl PeerConnFec {
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
-                // A datagram may overtake the last handshake packet. Keep a
-                // bounded queue while allowing handshake/control packets through.
+                // FEC 数据报可能抢在最后一个握手包之前到达；在放行握手与控制包的同时有界缓存早到帧。
                 if packet.tunnel_payload().len()
                     <= MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE
                 {

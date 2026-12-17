@@ -17,7 +17,7 @@ use dashmap::DashMap;
 use easytier_proto::acl::*;
 use tokio::task::JoinSet;
 
-// Performance-optimized key for rate limiting to avoid string allocations
+/// 限速器查找键，使用规则指纹避免热路径字符串分配。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct RateLimitKey {
     pub chain_type: ChainType,
@@ -35,7 +35,7 @@ impl RateLimitKey {
     }
 }
 
-/// Value wrapper for rate limiters with last update timestamp and configured limits
+/// 限速器条目，记录令牌桶、速率配置与最近访问时间。
 pub struct RateLimitValue {
     pub token_bucket: Arc<TokenBucket>,
     pub rate: u32,
@@ -76,7 +76,7 @@ impl AtomicRuleStats {
     }
 }
 
-// Performance-optimized rule identifier to avoid string allocations
+/// 规则标识枚举，延迟格式化以避免热路径字符串分配。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleId {
     Priority(u32),
@@ -85,22 +85,20 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    /// Convert to string only when actually needed (lazy evaluation)
     pub fn to_string_cached(&self) -> String {
         match self {
-            RuleId::Priority(p) => p.to_string(),
-            RuleId::Stateful(p) => format!("stateful-{}", p),
+            RuleId::Priority(priority) => priority.to_string(),
+            RuleId::Stateful(priority) => format!("stateful-{}", priority),
             RuleId::Default => "default".to_string(),
         }
     }
 
-    /// Get string representation for logging (optimized for hot path)
     pub fn as_str(&self) -> String {
         self.to_string_cached()
     }
 }
 
-// Fast lookup structures for performance optimization
+/// 预编译后的 ACL 规则结构，用于热路径快速匹配。
 #[derive(Debug, Clone)]
 pub struct FastLookupRule {
     pub priority: u32,
@@ -121,7 +119,6 @@ pub struct FastLookupRule {
     pub rule_stats: Arc<AtomicRuleStats>,
 }
 
-// Cache key combining packet info and chain type
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct AclCacheKey {
     pub chain_type: ChainType,
@@ -149,19 +146,16 @@ impl AclCacheKey {
     }
 }
 
-// Cache entry with timestamp for LRU cleanup
 #[derive(Debug, Clone)]
 pub(crate) struct AclCacheEntry {
     pub matched_rule: RuleId,
     pub last_access: Instant,
-    // New fields to track rule characteristics for proper cache behavior
     pub conn_track_key: Option<String>,
     pub rate_limit_keys: Vec<(RateLimitKey, u32, u32)>,
     pub acl_result: Option<AclResult>,
     pub rule_stats_vec: Vec<Arc<AtomicRuleStats>>,
 }
 
-// Packet info extracted for ACL processing
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct PacketInfo {
     pub src_ip: IpAddr,
@@ -174,7 +168,6 @@ pub struct PacketInfo {
     pub dst_groups: Arc<Vec<String>>,
 }
 
-// ACL processing result
 #[derive(Debug, Clone)]
 pub struct AclResult {
     pub action: Action,
@@ -184,13 +177,12 @@ pub struct AclResult {
 }
 
 impl AclResult {
-    /// Get matched rule as string reference for logging (compatibility method)
     pub fn matched_rule_str(&self) -> Option<String> {
-        self.matched_rule.as_ref().map(|r| r.as_str())
+        self.matched_rule.as_ref().map(|rule| rule.as_str())
     }
 }
 
-// Context for lazy log message construction
+/// 延迟构造 ACL 日志消息所需的上下文。
 #[derive(Debug, Clone)]
 pub enum AclLogContext {
     StatefulMatch {
@@ -235,9 +227,8 @@ pub type SharedState = (
     Arc<DashMap<AclStatKey, u64>>,
 );
 
-// High-performance ACL processor - No more internal locks!
+/// 无内部写锁的 ACL 规则处理器；规则列表构造后不可变。
 pub struct AclProcessor {
-    // Immutable rule vectors - no locks needed since they're never modified after creation
     inbound_rules: Vec<FastLookupRule>,
     outbound_rules: Vec<FastLookupRule>,
     forward_rules: Vec<FastLookupRule>,
@@ -248,32 +239,26 @@ pub struct AclProcessor {
 
     default_rule_stats: Arc<AtomicRuleStats>,
 
-    // Connection tracking table - shared across different processor instances if needed
+    // 连接跟踪表，热更新时可在新旧处理器间共享。
     conn_track: Arc<DashMap<String, ConnTrackEntry>>,
-
-    // Rate limiting buckets per rule using TokenBucket with optimized keys
     rate_limiters: Arc<DashMap<RateLimitKey, RateLimitValue>>,
 
-    // Rule lookup cache with LRU cleanup
     rule_cache: Arc<DashMap<AclCacheKey, AclCacheEntry>>,
     cache_max_size: usize,
     cache_cleanup_interval: Duration,
 
-    // Statistics
     stats: Arc<DashMap<AclStatKey, u64>>,
 
     tasks: JoinSet<()>,
 }
 
 impl AclProcessor {
-    /// Create a new ACL processor with pre-built immutable rules
-    /// This is the main constructor that should be used
+    /// 根据 ACL 配置构造预编译的不可变规则处理器。
     pub fn new(acl_config: Acl) -> Self {
         Self::new_with_shared_state(acl_config, None, None, None)
     }
 
-    /// Create a new ACL processor while preserving connection tracking and rate limiting state
-    /// This is useful for hot reloading where you want to preserve established connections
+    /// 构造新处理器并复用已有连接跟踪、限速与统计状态，供规则热更新使用。
     pub fn new_with_shared_state(
         acl_config: Acl,
         conn_track: Option<Arc<DashMap<String, ConnTrackEntry>>>,
@@ -297,9 +282,10 @@ impl AclProcessor {
             default_rule_stats: Arc::new(AtomicRuleStats::new(None)),
             conn_track: conn_track.unwrap_or_else(|| Arc::new(DashMap::new())),
             rate_limiters: rate_limiters.unwrap_or_else(|| Arc::new(DashMap::new())),
-            rule_cache: Arc::new(DashMap::new()), // Always start with fresh cache
-            cache_max_size: 1024,                 // Limit cache to 1k entries
-            cache_cleanup_interval: Duration::from_secs(20), // Cleanup every 5 minutes
+            // 每次重建处理器均使用空缓存，避免旧规则命中残留。
+            rule_cache: Arc::new(DashMap::new()),
+            cache_max_size: 1024,
+            cache_cleanup_interval: Duration::from_secs(20),
             stats: stats.unwrap_or_else(|| Arc::new(DashMap::new())),
             tasks,
         };
@@ -349,7 +335,6 @@ impl AclProcessor {
         )
     }
 
-    /// Build all rule vectors from configuration
     fn build_rules(
         acl_config: &Acl,
     ) -> (
@@ -361,7 +346,6 @@ impl AclProcessor {
         let mut outbound_rules = Vec::new();
         let mut forward_rules = Vec::new();
 
-        // Build new rule vectors
         if let Some(ref acl_v1) = acl_config.acl_v1 {
             for chain in &acl_v1.chains {
                 if !chain.enabled {
@@ -384,10 +368,10 @@ impl AclProcessor {
             }
         }
 
-        // Sort across all enabled chains of the same type (higher priority first)
-        inbound_rules.sort_by_key(|r| std::cmp::Reverse(r.priority));
-        outbound_rules.sort_by_key(|r| std::cmp::Reverse(r.priority));
-        forward_rules.sort_by_key(|r| std::cmp::Reverse(r.priority));
+        // 同类型所有启用链合并后按优先级降序排列。
+        inbound_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+        outbound_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+        forward_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
 
         tracing::info!(
             "ACL rules built: {} inbound, {} outbound, {} forward",
@@ -399,7 +383,6 @@ impl AclProcessor {
         (inbound_rules, outbound_rules, forward_rules)
     }
 
-    /// Start periodic cache cleanup task
     fn start_cache_cleanup_task(&mut self) {
         let rate_limiters = self.rate_limiters.clone();
         let rule_cache = self.rule_cache.clone();
@@ -413,7 +396,7 @@ impl AclProcessor {
                 Self::cleanup_cache(&rule_cache, cache_max_size);
                 rule_cache.shrink_to_fit();
 
-                rate_limiters.retain(|_, v| v.last_update.elapsed() < cleanup_interval);
+                rate_limiters.retain(|_, value| value.last_update.elapsed() < cleanup_interval);
                 rate_limiters.shrink_to_fit();
             }
         });
@@ -429,9 +412,8 @@ impl AclProcessor {
         });
     }
 
-    /// Clean up cache using LRU strategy
     fn cleanup_cache(cache: &DashMap<AclCacheKey, AclCacheEntry>, max_size: usize) {
-        // remove cache not be used in last 15 second
+        // 先移除超过 15 秒未命中的缓存条目。
         let expired_timepoint = Instant::now()
             .checked_sub(Duration::from_secs(15))
             .unwrap_or(Instant::now());
@@ -442,16 +424,14 @@ impl AclProcessor {
             return;
         }
 
-        // Remove oldest entries (LRU cleanup)
+        // 超出上限时按最近访问时间淘汰最旧条目，并额外预留 20% 空间。
         let mut entries: Vec<(AclCacheKey, Instant)> = cache
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().last_access))
             .collect();
 
-        // Sort by last_access (oldest first)
         entries.sort_by_key(|(_, last_access)| *last_access);
 
-        // Remove oldest 20% of entries
         let to_remove = current_size - max_size + (max_size / 5);
         for (key, _) in entries.into_iter().take(to_remove) {
             cache.remove(&key);
@@ -518,21 +498,16 @@ impl AclProcessor {
         stats
     }
 
-    /// Process a packet through ACL rules - Now lock-free!
     pub fn process_packet(&self, packet_info: &PacketInfo, chain_type: ChainType) -> AclResult {
-        // Check cache first for performance
         let cache_key = AclCacheKey::from_packet_info(packet_info, chain_type);
 
-        // If cache hit and can skip checks, return cached result
         if let Some(mut cached) = self.rule_cache.get_mut(&cache_key) {
-            // Update last access time for LRU
             cached.last_access = Instant::now();
 
             self.increment_stat(AclStatKey::CacheHits);
             return self.process_packet_with_cache_entry(packet_info, &cached);
         }
 
-        // Direct access to rules - no locks needed!
         let rules = match chain_type {
             ChainType::Inbound => &self.inbound_rules,
             ChainType::Outbound => &self.outbound_rules,
@@ -556,20 +531,20 @@ impl AclProcessor {
             rule_stats_vec: vec![],
         };
 
-        // Process rules in priority order
         for rule in rules.iter() {
             if !rule.enabled || !self.rule_matches(rule, packet_info) {
                 continue;
             }
 
-            // Check rate limiting if configured
             if rule.rate_limit > 0 {
                 let rule_key = RateLimitKey::new(chain_type, rule.priority, rule.rule_fingerprint);
-                cache_entry
-                    .rate_limit_keys
-                    .push((rule_key.clone(), rule.rate_limit, rule.burst_limit));
+                cache_entry.rate_limit_keys.push((
+                    rule_key.clone(),
+                    rule.rate_limit,
+                    rule.burst_limit,
+                ));
                 if !self.check_rate_limit(&rule_key, rule.rate_limit, rule.burst_limit, true) {
-                    // Record stats once for the rate-limited match before returning early.
+                    // 触发限速提前返回前计入一次规则命中统计。
                     rule.rule_stats.record(packet_info.packet_size);
                     return AclResult {
                         action: Action::Drop,
@@ -580,7 +555,6 @@ impl AclProcessor {
                 }
             }
 
-            // Handle stateful connections if configured
             if rule.stateful && rule.action == Action::Allow {
                 let conn_track_key = self.conn_track_key(packet_info);
                 self.check_connection_state(&conn_track_key, packet_info);
@@ -603,7 +577,6 @@ impl AclProcessor {
                     }),
                 });
             } else {
-                // Rule matched, return action
                 if !cache_entry
                     .rule_stats_vec
                     .iter()
@@ -624,7 +597,6 @@ impl AclProcessor {
                 });
             }
 
-            // Cache the result with rule info
             self.increment_stat(AclStatKey::RuleMatches);
             self.inc_cache_entry_stats(&cache_entry, packet_info);
             self.cache_result(&cache_key, cache_entry.clone());
@@ -638,7 +610,6 @@ impl AclProcessor {
             _ => Action::Allow,
         };
 
-        // No rule matched, return default drop
         if default_action == Action::Drop {
             self.increment_stat(AclStatKey::DefaultDrops);
         } else {
@@ -662,13 +633,11 @@ impl AclProcessor {
             log_context: Some(log_context),
         });
 
-        // Cache the default result (no rule info)
         self.inc_cache_entry_stats(&cache_entry, packet_info);
         self.cache_result(&cache_key, cache_entry.clone());
         cache_entry.acl_result.clone().unwrap()
     }
 
-    /// Get shared state for preserving across hot reloads
     pub fn get_shared_state(&self) -> SharedState {
         (
             self.conn_track.clone(),
@@ -677,11 +646,9 @@ impl AclProcessor {
         )
     }
 
-    /// Cache an ACL result
     fn cache_result(&self, cache_key: &AclCacheKey, cache_entry: AclCacheEntry) {
         self.rule_cache.insert(cache_key.clone(), cache_entry);
 
-        // Trigger cleanup if cache is getting too large
         if self.rule_cache.len() > self.cache_max_size * 2 {
             let cache = self.rule_cache.clone();
             let max_size = self.cache_max_size;
@@ -689,17 +656,14 @@ impl AclProcessor {
         }
     }
 
-    /// Check if a rule matches the packet
     fn rule_matches(&self, rule: &FastLookupRule, packet_info: &PacketInfo) -> bool {
         if rule.invalid_matcher {
             return false;
         }
-        // Protocol check
         if rule.protocol != Protocol::Any && rule.protocol as i32 != packet_info.protocol as i32 {
             return false;
         }
 
-        // Source IP check
         if !rule.src_ip_ranges.is_empty() {
             let matches = rule
                 .src_ip_ranges
@@ -714,7 +678,6 @@ impl AclProcessor {
             }
         }
 
-        // Destination IP check
         if !rule.dst_ip_ranges.is_empty() {
             let matches = rule
                 .dst_ip_ranges
@@ -729,7 +692,6 @@ impl AclProcessor {
             }
         }
 
-        // Source port check
         if !rule.src_port_ranges.is_empty() {
             let Some(src_port) = packet_info.src_port else {
                 return false;
@@ -743,7 +705,6 @@ impl AclProcessor {
             }
         }
 
-        // Destination port check
         if !rule.dst_port_ranges.is_empty() {
             let Some(dst_port) = packet_info.dst_port else {
                 return false;
@@ -757,7 +718,6 @@ impl AclProcessor {
             }
         }
 
-        // Source group check
         if !rule.source_groups.is_empty() {
             let matches = packet_info
                 .src_groups
@@ -768,7 +728,6 @@ impl AclProcessor {
             }
         }
 
-        // Destination group check
         if !rule.destination_groups.is_empty() {
             let matches = packet_info
                 .dst_groups
@@ -793,18 +752,17 @@ impl AclProcessor {
         )
     }
 
-    /// Check connection state for stateful rules
     fn check_connection_state(&self, conn_track_key: &str, packet_info: &PacketInfo) {
         self.conn_track
             .entry(conn_track_key.to_string())
-            .and_modify(|x| {
-                x.last_seen = SystemTime::now()
+            .and_modify(|entry| {
+                entry.last_seen = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
-                x.packet_count += 1;
-                x.byte_count += packet_info.packet_size as u64;
-                x.state = ConnState::Established as i32;
+                entry.packet_count += 1;
+                entry.byte_count += packet_info.packet_size as u64;
+                entry.state = ConnState::Established as i32;
             })
             .or_insert_with(|| ConnTrackEntry {
                 src_addr: Some(
@@ -828,7 +786,6 @@ impl AclProcessor {
             });
     }
 
-    /// Check rate limiting for a rule
     fn check_rate_limit(
         &self,
         rule_key: &RateLimitKey,
@@ -837,7 +794,7 @@ impl AclProcessor {
         allow_create: bool,
     ) -> bool {
         if rate == 0 {
-            return true; // No rate limiting
+            return true;
         }
 
         let mut rate_limiter = self
@@ -861,7 +818,6 @@ impl AclProcessor {
             rate_limiter.burst = burst;
         }
 
-        // Try to consume 1 token (1 packet)
         rate_limiter.last_update = Instant::now();
         rate_limiter.token_bucket.try_consume(1)
     }
@@ -882,7 +838,6 @@ impl AclProcessor {
         hasher.finish()
     }
 
-    /// Convert proto Rule to FastLookupRule
     fn convert_to_fast_lookup_rule(rule: &Rule) -> FastLookupRule {
         let mut invalid_matcher = false;
         let mut src_ip_ranges = Vec::with_capacity(rule.source_ips.len());
@@ -947,12 +902,10 @@ impl AclProcessor {
         }
     }
 
-    /// Convert IpInet to CIDR for fast lookup
     fn convert_ip_inet_to_cidr(input: &str) -> Option<cidr::IpCidr> {
         cidr::IpCidr::from_str(input).ok()
     }
 
-    /// Increment statistics counter
     pub fn increment_stat(&self, key: AclStatKey) {
         self.stats
             .entry(key)
@@ -960,7 +913,6 @@ impl AclProcessor {
             .or_insert(1);
     }
 
-    /// Get statistics
     pub fn get_stats(&self) -> HashMap<String, u64> {
         let mut stats = self
             .stats
@@ -968,7 +920,6 @@ impl AclProcessor {
             .map(|entry| (entry.key().as_str(), *entry.value()))
             .collect::<HashMap<_, _>>();
 
-        // Add cache statistics using enum keys
         stats.insert(AclStatKey::CacheSize.as_str(), self.rule_cache.len() as u64);
         stats.insert(
             AclStatKey::CacheMaxSize.as_str(),
@@ -978,7 +929,6 @@ impl AclProcessor {
         stats
     }
 
-    /// Clean up expired connection tracking entries
     pub fn cleanup_expired_connections(
         conn_track: Arc<DashMap<String, ConnTrackEntry>>,
         timeout_secs: u64,
@@ -1004,21 +954,19 @@ impl AclProcessor {
     }
 }
 
-fn parse_port_range(s: &str) -> Option<(u16, u16)> {
-    if let Some((start, end)) = s.split_once('-') {
+fn parse_port_range(raw: &str) -> Option<(u16, u16)> {
+    if let Some((start, end)) = raw.split_once('-') {
         let start = start.trim().parse().ok()?;
         let end = end.trim().parse().ok()?;
         Some((start, end))
     } else {
-        let port = s.trim().parse().ok()?;
+        let port = raw.trim().parse().ok()?;
         Some((port, port))
     }
 }
 
-// Statistics key enum for better performance
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum AclStatKey {
-    // Cache statistics
     CacheHits,
     CacheSize,
     CacheMaxSize,
@@ -1026,13 +974,11 @@ pub enum AclStatKey {
     DefaultAllows,
     DefaultDrops,
 
-    // Global packet statistics
     PacketsTotal,
     PacketsAllowed,
     PacketsDropped,
     PacketsNoop,
 
-    // Per-chain statistics
     InboundPacketsTotal,
     InboundPacketsAllowed,
     InboundPacketsDropped,
@@ -1709,11 +1655,15 @@ mod tests {
         let packet_info = create_test_packet_info();
 
         assert_eq!(
-            processor.process_packet(&packet_info, ChainType::Inbound).action,
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
             Action::Allow
         );
         assert_eq!(
-            processor.process_packet(&packet_info, ChainType::Inbound).action,
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
             Action::Drop
         );
 

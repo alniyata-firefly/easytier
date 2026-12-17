@@ -17,9 +17,9 @@ use easytier::{
             },
             instance::{InstanceIdentifier, ShowNodeInfoRequest, instance_identifier},
             manage::{
-                ConfigSource as RpcConfigSource, GetNetworkInstanceConfigRequest,
-                GetNetworkInterfacesRequest, GetNetworkInterfacesResponse, ManagedCredentialConfig,
-                ManagedCredentialSet, NetworkConfig, RunNetworkInstanceRequest,
+                ConfigSource as RpcConfigSource, GetNetworkInterfacesRequest,
+                GetNetworkInterfacesResponse, ManagedCredentialConfig, ManagedCredentialSet,
+                NetworkConfig, RunNetworkInstanceRequest,
             },
         },
         common::{CompressionAlgoPb, FlagsPatch, Ipv4Inet as RpcIpv4Inet},

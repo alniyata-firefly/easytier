@@ -144,6 +144,10 @@ jobs:
           toolchain: '1.95'
           cache: false
           rustflags: ''
+      - name: Check Rust formatting and repository code style
+        run: |
+          cargo fmt --all -- --check
+          python3 ci/check_code_style.py
       - name: Check Android TUN ownership without Android or a host TUN
         run: cargo test --locked --manifest-path ci/android/lease-tests/Cargo.toml
       - name: Check package helpers

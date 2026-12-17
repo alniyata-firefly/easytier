@@ -311,9 +311,8 @@ impl CentralNetworkService {
             .db
             .approve_device_rebind_request(user_id, request_id)
             .await?;
-        // Generation fencing takes effect at commit, before asynchronous stops.
-        // Never disconnect by the unchanged token hash: a newly authenticated
-        // replacement connection may already belong to the new generation.
+        // 凭据代际隔离在事务提交时即生效（早于异步断开）。
+        // 绝不按未变的令牌哈希踢线，以免误断已通过新代际完成认证的替换连接。
         self.client_manager
             .disconnect_sessions_by_device_token(user_id, &result.token_id, result.auth_generation)
             .await;
@@ -353,7 +352,7 @@ impl CentralNetworkService {
         self.network_instances.as_ref()
     }
 
-    /// Start only in central mode: Console supplies its own complete configs.
+    /// 仅在中心化模式下启动：外部 Console 模式由其自行下发完整配置。
     pub fn start_reconciler(self: &Arc<Self>) {
         if self.reconciler_started.swap(true, Ordering::AcqRel) {
             return;
@@ -388,8 +387,7 @@ impl CentralNetworkService {
         .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
         let mut users = users.into_iter().collect::<BTreeSet<_>>();
         if let Some(instances) = &self.network_instances {
-            // Include owners with no remaining intent or device rows so that
-            // deleting their last network also retires its Gateway runtime.
+            // 纳入已无残留意图或设备记录的租户，确保删除最后一个网络时一并回收其网关运行时。
             users.extend(
                 instances
                     .tracked_network_ids()
@@ -780,8 +778,7 @@ impl CentralNetworkService {
                 )));
             }
             let member_id = Uuid::new_v4();
-            // Device identity remains Core-owned. Permanent administrator
-            // members still have no credential; only temporary members use it.
+            // 设备身份仍由内核托管；永久管理员成员无需凭据，仅临时成员使用设备凭据。
             let credential_id = request.temporary.then(|| device_id.to_string());
             if credential_id.as_ref().is_some_and(|id| {
                 intent
@@ -1040,8 +1037,7 @@ impl CentralNetworkService {
         }
         if let Some(mut groups) = request.acl_groups {
             if let Some(required_group) = member_group {
-                // The dedicated member group expresses the existing role. It
-                // cannot be accidentally dropped by a custom group edit.
+                // 专属成员分组代表既有角色，自定义分组编辑不得将其意外移除。
                 if !groups.contains(&required_group) {
                     groups.push(required_group);
                 }
@@ -1060,8 +1056,7 @@ impl CentralNetworkService {
         if request.rotate_secret {
             credential.secret = random_secret();
         }
-        // Compile and persist the complete intent atomically; never bypass
-        // central ownership through the ephemeral Core credential RPC.
+        // 原子化编译并持久化完整意图，绝不通过易失的内核凭据 RPC 绕过中心化归属。
         self.persist(intent).await?;
         self.credential_info(user_id, network_id, credential_id)
             .await
@@ -1084,11 +1079,11 @@ impl CentralNetworkService {
                 "credential is used by a network member: {credential_id}"
             )));
         }
-        let before = intent.credentials.len();
+        let previous_count = intent.credentials.len();
         intent
             .credentials
             .retain(|credential| credential.id != credential_id);
-        if intent.credentials.len() == before {
+        if intent.credentials.len() == previous_count {
             return Err(CentralNetworkServiceError::NotFound(
                 credential_id.to_owned(),
             ));
@@ -1218,9 +1213,8 @@ impl CentralNetworkService {
         } else {
             None
         };
-        // A status RPC can outlive the connection it queried. Recheck the
-        // authenticated session after awaiting it, including replacement by a
-        // reconnect from the same device. Never attach an old result to it.
+        // 状态查询 RPC 可能晚于所查连接结束；await 后须重新校验当前已认证会话（含同设备重连替换），
+        // 绝不将旧会话的观测结果挂载到新会话上。
         let current_session = self.authorized_member_session(user_id, &device_id).await;
         let online = current_session.is_some();
         let observation_current = queried_session
@@ -1242,9 +1236,7 @@ impl CentralNetworkService {
                         error_msg = runtime_error;
                     }
                 }
-                // An observation transport failure says nothing about whether
-                // Core started its instance successfully. Keep that distinct
-                // from the instance's own error_msg and deployment failures.
+                // 观测链路传输失败不代表内核实例启动失败，需与实例自身 error_msg 及部署失败区分。
                 Some(Err(RpcError::Timeout(_))) => {
                     runtime_query_error = Some(MemberRuntimeQueryError::Timeout);
                 }
@@ -1311,8 +1303,7 @@ impl CentralNetworkService {
             if Arc::ptr_eq(&session, &current) {
                 return valid.then_some(session);
             }
-            // Authorization checks await storage. If a reconnect replaced the
-            // session during that await, validate its successor once instead.
+            // 鉴权检查需等待存储层返回；若等待期间重连替换了会话，则对新会话重试校验一次。
         }
         None
     }
@@ -1351,21 +1342,30 @@ impl CentralNetworkService {
         {
             last_error = session.reconciliation_error().await;
         }
-        // The revision is per-device and includes every managed instance. Also
-        // compare this network's durable desired config to the published row so
-        // an old applied revision cannot label a newly saved intent as applied
-        // when publication failed before writing the new device snapshot.
+        // 配置版本号按设备维度覆盖全部受管实例；此处额外比对本网络持久化期望配置与已发布记录，
+        // 防止发布在写入新设备快照前失败时，旧的已应用版本号误将新意图标记为已生效。
         let expected = expected_config
             .map(serde_json::to_value)
             .transpose()
             .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
         let published = sqlx::query_scalar::<_, String>(
-            "SELECT network_config FROM user_running_network_configs WHERE user_id = ? AND device_id = ? AND network_instance_id = ? AND source = 'web'",
-        ).bind(intent.user_id).bind(device_id.to_string()).bind(intent.id.to_string())
-            .fetch_optional(&self.db.inner()).await
-            .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?
-            .map(|json| serde_json::from_str::<serde_json::Value>(&json))
-            .transpose().map_err(|_| CentralNetworkServiceError::Database("invalid published network configuration".into()))?;
+            r#"
+            SELECT network_config
+            FROM user_running_network_configs
+            WHERE user_id = ? AND device_id = ? AND network_instance_id = ? AND source = 'web'
+            "#,
+        )
+        .bind(intent.user_id)
+        .bind(device_id.to_string())
+        .bind(intent.id.to_string())
+        .fetch_optional(&self.db.inner())
+        .await
+        .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?
+        .map(|json| serde_json::from_str::<serde_json::Value>(&json))
+        .transpose()
+        .map_err(|_| {
+            CentralNetworkServiceError::Database("invalid published network configuration".into())
+        })?;
         let published_matches = expected.is_some() && published == expected;
         let state = device_deployment_state(
             session.is_some(),
@@ -1388,9 +1388,7 @@ impl CentralNetworkService {
         intent: &CentralNetworkIntent,
     ) -> Result<NetworkDeploymentStatus, CentralNetworkServiceError> {
         let expected_configs = compiled_configs_by_device(intent)?;
-        // Materialize the futures before buffering them: keeping the
-        // borrowing iterator adapter in the Axum handler future imposes an
-        // invalid higher-ranked FnOnce bound on its member references.
+        // 缓冲前先物化全部 Future：在 Axum 处理器的 Future 中直接保留借用迭代器适配器会触发非法的高阶 FnOnce 约束。
         let pending = intent
             .members
             .iter()
@@ -1508,8 +1506,7 @@ impl CentralNetworkService {
             .map(|instances| instances.config())
     }
 
-    // The intent is already committed. Publishing is retryable and must not make
-    // an accepted business mutation appear to have rolled back.
+    // 意图事务已提交；发布过程可重试，不得让已接受的业务变更表现得像已回滚。
     async fn publish_user(&self, user_id: UserIdInDb) {
         if let Err(error) = self.publish_user_configs(user_id).await {
             tracing::error!(user_id, %error, "central configs will be retried");
@@ -1557,8 +1554,7 @@ impl CentralNetworkService {
                 Vec::new(),
             );
         }
-        // Build the entire snapshot before sending any Full. A failed load must
-        // never look like a removed network and erase its last published config.
+        // 下发全量配置前先构建完整快照，防止单次加载失败被误判为网络已删除而清空上次已发布配置。
         let mut intents = Vec::with_capacity(networks.len());
         for network in networks {
             let network_id = Uuid::parse_str(&network.id)
@@ -1600,9 +1596,7 @@ impl CentralNetworkService {
                 }
             }
             if gateway_failed {
-                // Do not move clients to a new mesh identity/credential set
-                // when its Gateway could not accept it. Keep the previous
-                // published device snapshot and retry the saved intent.
+                // 当网关无法接受新的组网身份或凭据集时，不切换客户端配置；保留既有设备快照并重试已保存意图。
                 return Err(CentralNetworkServiceError::Conflict(
                     "Gateway update failed; device snapshot publication deferred".into(),
                 ));
@@ -1753,8 +1747,8 @@ fn mode_from_settings(
             .ok_or_else(|| {
                 CentralNetworkServiceError::Invalid("Gateway runtime is disabled".into())
             }),
-        value => Err(CentralNetworkServiceError::Invalid(format!(
-            "unknown networking method: {value}"
+        method => Err(CentralNetworkServiceError::Invalid(format!(
+            "unknown networking method: {method}"
         ))),
     }
 }

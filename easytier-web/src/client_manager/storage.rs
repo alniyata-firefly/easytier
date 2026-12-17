@@ -9,7 +9,6 @@ use super::session::{
     SharedManagedRuntimeState, record_managed_config_reconcile_hint,
 };
 
-// use this to maintain Storage
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct StorageToken {
     #[serde(skip)]
@@ -39,10 +38,8 @@ struct ClientInfo {
 
 #[derive(Debug, Clone)]
 struct ManagedRuntimeContinuity {
-    // Accepted trade-off: continuity assumes managed configuration is only
-    // mutated through easytier-web. A local management RPC can make Core
-    // drift without invalidating this state; detecting that would require a
-    // Core-wide mutation generation outside this compatibility path.
+    // 已知权衡：运行时连续性假定受管配置仅经由 easytier-web 修改；
+    // 本地管理 RPC 可能导致内核配置漂移而未失效本状态，检测此类漂移需内核级全局变更代际号。
     runtime_id: Option<uuid::Uuid>,
     session_epoch: u64,
     state: SharedManagedRuntimeState,
@@ -56,29 +53,32 @@ pub struct StorageInner {
 }
 
 impl StorageInner {
-    pub(super) fn is_session_superseded(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
-        // This epoch is established after authentication and survives disconnects.
-        // A newer session need not still be online for an older one to be retired.
+    pub(super) fn is_session_superseded(
+        &self,
+        storage_token: &StorageToken,
+        session_epoch: u64,
+    ) -> bool {
+        // 该会话代际在认证后确立且跨断线保留，即便较新会话随后离线，旧会话仍应被淘汰。
         self.managed_runtime_states
-            .get(&(stoken.user_id, stoken.machine_id))
+            .get(&(storage_token.user_id, storage_token.machine_id))
             .is_some_and(|current| current.session_epoch > session_epoch)
     }
 
     pub(super) fn owns_authorized_session(
         &self,
-        stoken: &StorageToken,
+        storage_token: &StorageToken,
         session_epoch: u64,
     ) -> bool {
         self.user_clients_map
-            .get(&stoken.user_id)
+            .get(&storage_token.user_id)
             .and_then(|clients| {
-                clients.get(&stoken.machine_id).map(|client| {
+                clients.get(&storage_token.machine_id).map(|client| {
                     client.authorized
                         && client.session_epoch == session_epoch
-                        && client.storage_token.token == stoken.token
-                        && client.storage_token.client_url == stoken.client_url
-                        && client.storage_token.user_id == stoken.user_id
-                        && client.storage_token.machine_id == stoken.machine_id
+                        && client.storage_token.token == storage_token.token
+                        && client.storage_token.client_url == storage_token.client_url
+                        && client.storage_token.user_id == storage_token.user_id
+                        && client.storage_token.machine_id == storage_token.machine_id
                 })
             })
             .unwrap_or(false)
@@ -147,11 +147,7 @@ impl Storage {
         }
     }
 
-    pub(super) fn remove_managed_runtime_state(
-        &self,
-        user_id: UserIdInDb,
-        machine_id: uuid::Uuid,
-    ) {
+    pub(super) fn remove_managed_runtime_state(&self, user_id: UserIdInDb, machine_id: uuid::Uuid) {
         self.0.managed_runtime_states.remove(&(user_id, machine_id));
     }
 
@@ -176,9 +172,7 @@ impl Storage {
             return false;
         };
         let mut state = state.lock().expect("managed runtime state lock poisoned");
-        // Unrevisioned legacy updates carry no revision to compare against,
-        // so they always invalidate: record the hint and bump the epoch that
-        // fences in-flight reconcile rounds.
+        // 无版本号的旧式全量更新无法比对版本，始终触发失效：记录全量调谐提示并递增代际号以隔离在途调谐。
         let target_already_applied = config_revision
             .is_some_and(|revision| state.applied_config_revision.as_deref() == Some(revision));
         if target_already_applied && state.pending_managed_config_reconcile.is_none() {
@@ -243,40 +237,40 @@ impl Storage {
 
     fn remove_client_info_map(
         map: &DashMap<uuid::Uuid, ClientInfo>,
-        stoken: &StorageToken,
+        storage_token: &StorageToken,
         session_epoch: u64,
     ) -> bool {
-        map.remove_if(&stoken.machine_id, |_, v| {
-            v.storage_token.client_url == stoken.client_url
-                && v.storage_token.user_id == stoken.user_id
-                && v.session_epoch == session_epoch
+        map.remove_if(&storage_token.machine_id, |_, client| {
+            client.storage_token.client_url == storage_token.client_url
+                && client.storage_token.user_id == storage_token.user_id
+                && client.session_epoch == session_epoch
         })
         .is_some()
     }
 
     fn update_client_info_map(map: &DashMap<uuid::Uuid, ClientInfo>, client_info: &ClientInfo) {
         map.entry(client_info.storage_token.machine_id)
-            .and_modify(|e| {
-                let same_client = e.storage_token.client_url
+            .and_modify(|existing| {
+                let same_client = existing.storage_token.client_url
                     == client_info.storage_token.client_url
-                    && e.storage_token.user_id == client_info.storage_token.user_id;
-                let should_replace = if e.session_epoch != client_info.session_epoch {
-                    e.session_epoch < client_info.session_epoch
-                } else if (same_client && e.authorized != client_info.authorized)
-                    || (!e.authorized && client_info.authorized)
+                    && existing.storage_token.user_id == client_info.storage_token.user_id;
+                let should_replace = if existing.session_epoch != client_info.session_epoch {
+                    existing.session_epoch < client_info.session_epoch
+                } else if (same_client && existing.authorized != client_info.authorized)
+                    || (!existing.authorized && client_info.authorized)
                 {
                     true
-                } else if e.authorized && !client_info.authorized && !same_client {
+                } else if existing.authorized && !client_info.authorized && !same_client {
                     false
                 } else {
-                    e.report_time < client_info.report_time
+                    existing.report_time < client_info.report_time
                 };
                 if should_replace {
                     assert_eq!(
-                        e.storage_token.machine_id,
+                        existing.storage_token.machine_id,
                         client_info.storage_token.machine_id
                     );
-                    *e = client_info.clone();
+                    *existing = client_info.clone();
                 }
             })
             .or_insert(client_info.clone());
@@ -289,7 +283,7 @@ impl Storage {
 
     pub(super) fn update_session_client(
         &self,
-        stoken: StorageToken,
+        storage_token: StorageToken,
         report_time: i64,
         authorized: bool,
         session_epoch: u64,
@@ -297,7 +291,7 @@ impl Storage {
         let mut continuity = self
             .0
             .managed_runtime_states
-            .entry((stoken.user_id, stoken.machine_id))
+            .entry((storage_token.user_id, storage_token.machine_id))
             .or_insert_with(|| ManagedRuntimeContinuity {
                 runtime_id: None,
                 session_epoch,
@@ -308,10 +302,14 @@ impl Storage {
         }
         continuity.session_epoch = session_epoch;
 
-        let inner = self.0.user_clients_map.entry(stoken.user_id).or_default();
+        let inner = self
+            .0
+            .user_clients_map
+            .entry(storage_token.user_id)
+            .or_default();
 
         let client_info = ClientInfo {
-            storage_token: stoken.clone(),
+            storage_token,
             report_time,
             authorized,
             session_epoch,
@@ -319,15 +317,19 @@ impl Storage {
         Self::update_client_info_map(&inner, &client_info);
     }
 
-    pub fn remove_client(&self, stoken: &StorageToken) {
-        let _ = self.remove_session_client(stoken, 0);
+    pub fn remove_client(&self, storage_token: &StorageToken) {
+        let _ = self.remove_session_client(storage_token, 0);
     }
 
-    pub(super) fn remove_session_client(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+    pub(super) fn remove_session_client(
+        &self,
+        storage_token: &StorageToken,
+        session_epoch: u64,
+    ) -> bool {
         let Some(mut continuity) = self
             .0
             .managed_runtime_states
-            .get_mut(&(stoken.user_id, stoken.machine_id))
+            .get_mut(&(storage_token.user_id, storage_token.machine_id))
         else {
             return false;
         };
@@ -339,8 +341,8 @@ impl Storage {
         let mut removed = false;
         self.0
             .user_clients_map
-            .remove_if(&stoken.user_id, |_, set| {
-                removed = Self::remove_client_info_map(set, stoken, session_epoch);
+            .remove_if(&storage_token.user_id, |_, set| {
+                removed = Self::remove_client_info_map(set, storage_token, session_epoch);
                 set.is_empty()
             });
         removed
@@ -390,7 +392,7 @@ impl Storage {
         self.list_clients_with_auth(true)
     }
 
-    /// List authorized client sessions that belong to a single user only.
+    /// 仅列出属于指定用户的已认证客户端会话。
     pub fn list_user_client_tokens(&self, user_id: UserIdInDb) -> Vec<StorageToken> {
         self.0
             .user_clients_map

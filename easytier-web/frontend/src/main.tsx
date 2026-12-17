@@ -8,5 +8,11 @@ import './style.css';
 
 initTheme();
 i18nReady.finally(() => {
-  createRoot(document.getElementById('root')!).render(<StrictMode><Suspense fallback={<main className="loading" role="status" aria-label="Loading" />}><App/></Suspense></StrictMode>);
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <Suspense fallback={<main className="loading" role="status" aria-label="Loading" />}>
+        <App />
+      </Suspense>
+    </StrictMode>,
+  );
 });

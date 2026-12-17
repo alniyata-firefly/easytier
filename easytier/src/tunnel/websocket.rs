@@ -186,8 +186,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 }
 
 fn get_insecure_tls_client_config() -> rustls::ClientConfig {
-    // Library callers may not have initialized a process-wide provider.
-    // Use the same explicit backend for TLS and signature verification.
+    // 库调用方可能未初始化全局加密提供者，TLS 与签名校验统一显式使用同一个 ring 后端。
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -305,14 +305,10 @@ where
 
         let source = accepted.stream.stream;
         let policy = match accepted.transport {
-            // A KCP source resets an abandoned response only after the peer has
-            // acknowledged its whole request; deliver it before closing. A
-            // destination that answered and then stays silent is released by
-            // the response idle limit.
-            // During rolling upgrades we accept that a v2.7.1 destination
-            // may discard acknowledged request bytes still queued for TCP
-            // on RST. Both versions negotiate v1, so the source cannot tell
-            // whether the destination drains those bytes after FIN.
+            // KCP 源端仅在对端确认完整个请求后才重置已放弃的响应，关闭前需先投递完请求；
+            // 已应答但随后静默的目标端由响应空闲超时回收。
+            // 滚动升级期间，v2.7.1 目标端在收到 RST 时可能丢弃已确认但仍排队的 TCP 请求字节；
+            // 双方均协商 v1，源端无法区分目标端是否会在 FIN 后刷完这部分数据。
             WrappedTransportKind::Kcp => RelayPolicy {
                 request_shutdown_idle: Some(REQUEST_SHUTDOWN_IDLE_TIMEOUT),
                 response_write_failure: ResponseWriteFailure::FinishRequestIf(|_| true),

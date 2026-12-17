@@ -124,6 +124,7 @@ fn remove_entry_slot<S>(
     }
 }
 
+/// 套接字创建期间若异步任务被取消，通过守卫唤醒并发等待者并移除占位槽位。
 struct UdpSocketCreationGuard<S>
 where
     S: VirtualUdpSocket,

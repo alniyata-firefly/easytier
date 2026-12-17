@@ -244,7 +244,7 @@ impl Drop for AdaptiveValidatePermit {
     }
 }
 
-/// Webhook configuration for external integrations.
+/// 用于外部集成的 Webhook 配置。
 #[derive(Clone)]
 pub struct WebhookConfig {
     pub webhook_url: Option<String>,
@@ -258,7 +258,7 @@ pub struct WebhookConfig {
     handler: Option<Arc<dyn WebhookHandler>>,
 }
 
-/// An in-process consumer of the same management callbacks as an HTTP webhook.
+/// 与 HTTP Webhook 共享相同管理回调接口的进程内处理器。
 #[async_trait::async_trait]
 pub trait WebhookHandler: fmt::Debug + Send + Sync {
     fn uses_local_device_tokens(&self) -> bool {
@@ -284,9 +284,7 @@ impl WebhookConfig {
         web_instance_id: Option<String>,
         web_instance_api_base_url: Option<String>,
     ) -> Self {
-        // This constructor is also used without main (for example in tests).
-        // reqwest's rustls-no-provider needs a process default even if ring
-        // is the only compiled backend.
+        // 测试等场景会绕过 main 直接构造，reqwest 的 rustls-no-provider 需要进程级默认加密提供者。
         easytier::utils::init_crypto_provider();
         WebhookConfig {
             webhook_url,
@@ -331,8 +329,6 @@ impl WebhookConfig {
             .is_some_and(|token| !token.trim().is_empty())
     }
 }
-
-// --- Request/Response types ---
 
 #[derive(Serialize)]
 pub struct ValidateTokenRequest {
@@ -416,8 +412,6 @@ impl WebhookDeliveryError {
     }
 }
 
-// --- Webhook client ---
-
 impl WebhookConfig {
     fn webhook_base_url(&self) -> anyhow::Result<&str> {
         self.webhook_url
@@ -435,21 +429,21 @@ impl WebhookConfig {
         ))
     }
 
-    /// Validate a token through the configured webhook endpoint.
+    /// 通过已配置的 Webhook 端点或进程内处理器校验设备令牌。
     pub async fn validate_token(
         &self,
-        req: &ValidateTokenRequest,
+        request: &ValidateTokenRequest,
     ) -> anyhow::Result<ValidateTokenResponse> {
         if let Some(handler) = &self.handler {
-            return handler.validate_token(req).await;
+            return handler.validate_token(request).await;
         }
-        self.validate_token_with_http_timeout(req, WEBHOOK_HTTP_TIMEOUT)
+        self.validate_token_with_http_timeout(request, WEBHOOK_HTTP_TIMEOUT)
             .await
     }
 
     async fn validate_token_with_http_timeout(
         &self,
-        req: &ValidateTokenRequest,
+        request: &ValidateTokenRequest,
         http_timeout: Duration,
     ) -> anyhow::Result<ValidateTokenResponse> {
         let url = self.webhook_endpoint("validate-token")?;
@@ -457,51 +451,54 @@ impl WebhookConfig {
         let permit = self.validate_limiter.acquire().await;
         let queue_elapsed = started_at.elapsed();
         let http_started_at = Instant::now();
-        let ret = match tokio::time::timeout(http_timeout, async {
-            let resp = self
+        let result = match tokio::time::timeout(http_timeout, async {
+            let response = self
                 .client
                 .post(&url)
                 .header("X-Internal-Auth", self.webhook_auth_secret())
-                .json(req)
+                .json(request)
                 .send()
                 .await?;
 
-            if !resp.status().is_success() {
-                anyhow::bail!("webhook validate-token returned status {}", resp.status());
+            if !response.status().is_success() {
+                anyhow::bail!(
+                    "webhook validate-token returned status {}",
+                    response.status()
+                );
             }
 
-            Ok(resp.json().await?)
+            Ok(response.json().await?)
         })
         .await
         {
-            Ok(ret) => ret,
+            Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!("webhook validate-token timed out")),
         };
-        permit.complete(ret.is_ok());
+        permit.complete(result.is_ok());
         let http_elapsed = http_started_at.elapsed();
         let elapsed = started_at.elapsed();
         if queue_elapsed >= Duration::from_secs(1) || http_elapsed >= VALIDATE_TOKEN_SLOW_THRESHOLD
         {
             tracing::warn!(
-                machine_id = %req.machine_id,
+                machine_id = %request.machine_id,
                 queue_ms = queue_elapsed.as_millis(),
                 http_ms = http_elapsed.as_millis(),
                 elapsed_ms = elapsed.as_millis(),
-                success = ret.is_ok(),
+                success = result.is_ok(),
                 "validate-token completed slowly"
             );
         }
-        ret
+        result
     }
 
-    /// Notify the webhook receiver that a node has connected.
+    /// 通知 Webhook 接收方节点已上线。
     pub(crate) async fn notify_node_connected(
         &self,
-        req: &NodeConnectedRequest,
+        request: &NodeConnectedRequest,
     ) -> Result<(), WebhookDeliveryError> {
         if let Some(handler) = &self.handler {
             return handler
-                .node_connected(req)
+                .node_connected(request)
                 .await
                 .map_err(WebhookDeliveryError::Configuration);
         }
@@ -515,7 +512,7 @@ impl WebhookConfig {
             .client
             .post(&url)
             .header("X-Internal-Auth", self.webhook_auth_secret())
-            .json(req)
+            .json(request)
             .send()
             .await
             .map_err(WebhookDeliveryError::Transport)?;
@@ -525,10 +522,10 @@ impl WebhookConfig {
         Ok(())
     }
 
-    /// Notify the webhook receiver that a node has disconnected.
-    pub async fn notify_node_disconnected(&self, req: &NodeDisconnectedRequest) {
+    /// 通知 Webhook 接收方节点已离线。
+    pub async fn notify_node_disconnected(&self, request: &NodeDisconnectedRequest) {
         if let Some(handler) = &self.handler {
-            handler.node_disconnected(req).await;
+            handler.node_disconnected(request).await;
             return;
         }
         if !self.is_enabled() {
@@ -543,25 +540,25 @@ impl WebhookConfig {
             .client
             .post(&url)
             .header("X-Internal-Auth", self.webhook_auth_secret())
-            .json(req)
+            .json(request)
             .send()
             .await;
         let elapsed = started_at.elapsed();
         match result {
             Err(error) => tracing::warn!(
-                machine_id = %req.machine_id,
+                machine_id = %request.machine_id,
                 elapsed_ms = elapsed.as_millis(),
                 %error,
                 "node-disconnected webhook delivery failed"
             ),
             Ok(response) if !response.status().is_success() => tracing::warn!(
-                machine_id = %req.machine_id,
+                machine_id = %request.machine_id,
                 status = %response.status(),
                 elapsed_ms = elapsed.as_millis(),
                 "node-disconnected webhook returned failure status"
             ),
             Ok(_) if elapsed >= VALIDATE_TOKEN_SLOW_THRESHOLD => tracing::warn!(
-                machine_id = %req.machine_id,
+                machine_id = %request.machine_id,
                 elapsed_ms = elapsed.as_millis(),
                 "node-disconnected webhook completed slowly"
             ),

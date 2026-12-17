@@ -51,10 +51,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for AclCheckedReader<R> {
 }
 
 impl ProxyAclHandler {
-    pub fn handle_packet(&self, buf: &[u8]) -> anyhow::Result<()> {
-        self.handle_packet_size(buf.len())
-    }
-
     pub fn handle_packet_size(&self, packet_size: usize) -> anyhow::Result<()> {
         if !self.acl_filter.is_enabled() {
             return Ok(());
@@ -62,19 +58,17 @@ impl ProxyAclHandler {
         let mut packet_info = self.packet_info.clone();
         packet_info.packet_size = packet_size;
         let processor = self.acl_filter.get_processor();
-        let ret = processor.process_packet(&packet_info, self.chain_type);
+        let acl_result = processor.process_packet(&packet_info, self.chain_type);
         self.acl_filter
-            .handle_acl_result(&ret, &packet_info, self.chain_type, &processor);
-        if !matches!(ret.action, Action::Allow | Action::Noop) {
+            .handle_acl_result(&acl_result, &packet_info, self.chain_type, &processor);
+        if !matches!(acl_result.action, Action::Allow | Action::Noop) {
             anyhow::bail!("acl denied");
         }
 
         Ok(())
     }
 
-    /// Relays the request and the response between `src` and `dst`. The
-    /// request read side is inspected by the ACL; `policy` decides when the
-    /// relay ends.
+    /// 在 `src` 与 `dst` 之间双向转发请求与响应；请求读端受 ACL 校验，结束时机由 `policy` 决定。
     pub async fn copy_bidirection_with_acl(
         &self,
         src: impl AsyncRead + AsyncWrite + Unpin,

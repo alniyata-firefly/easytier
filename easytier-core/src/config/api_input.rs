@@ -1,4 +1,4 @@
-//! Conversion between the management NetworkConfig schema and shared TOML.
+//! 管理层 NetworkConfig 结构与共享 TOML 配置之间的转换。
 
 use std::net::SocketAddr;
 
@@ -188,8 +188,7 @@ pub(crate) fn merge_network_config_toml(
         .and_then(|value| value.try_into().ok())
         .unwrap_or_default();
 
-    // Normalize any camelCase aliases in original [flags] to their canonical field names
-    // so each field appears at most once in the merged table.
+    // 将原始 [flags] 中的 camelCase 别名归一化为规范字段名，确保合并后的表中每个字段仅出现一次。
     for field in Flags::flags() {
         if let (Some(name), Some(json_name)) = (field.name.as_deref(), field.json_name.as_deref()) {
             if name != json_name
@@ -200,8 +199,7 @@ pub(crate) fn merge_network_config_toml(
         }
     }
 
-    // The keys a config form owns are the flags it offers a control for, which
-    // the schema declares with `(easytier.flag)`.
+    // 配置表单管理的键集合由 schema 中带 `(easytier.flag)` 标注的开关决定。
     for key in Flags::form() {
         if let Some(value) = generated_flags.get(*key) {
             merged_flags.insert((*key).to_owned(), value.clone());
@@ -231,13 +229,13 @@ fn parse_peer(peer: &manage::NetworkPeerConfig) -> Result<Option<PeerConfig>, an
 }
 
 fn parse_peers(peers: &[manage::NetworkPeerConfig]) -> Result<Vec<PeerConfig>, anyhow::Error> {
-    let mut ret = Vec::new();
+    let mut parsed = Vec::new();
     for peer in peers {
         if let Some(peer) = parse_peer(peer)? {
-            ret.push(peer);
+            parsed.push(peer);
         }
     }
-    Ok(ret)
+    Ok(parsed)
 }
 
 fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Error> {
@@ -317,8 +315,7 @@ fn parse_socks5_proxy(value: &str) -> anyhow::Result<Option<url::Url>> {
     Ok(Some(url))
 }
 
-/// Shared by native and portable management projections. Lists retain their
-/// TOML presence so absent defaults cannot turn into explicitly disabled STUN.
+/// 供原生与便携管理视图共用；列表字段保留 TOML 显式存在性，避免缺省值被误转为显式禁用 STUN。
 pub(crate) fn populate_extended_config(config: &impl ConfigLoader, result: &mut NetworkConfig) {
     let patch = config.get_flags_patch();
     result.prefer_ipv6 = Some(config.get_flags().prefer_ipv6);
@@ -482,9 +479,8 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_udp_whitelist(list.values.clone());
         }
 
-        // The web UI does not expose credential inputs directly, but imported/saved
-        // NetworkConfig objects still need to preserve credential-mode instances via
-        // secure_mode.local_private_key + empty network_secret.
+        // Web UI 不直接暴露凭据输入框，但导入或保存的 NetworkConfig 仍需通过
+        // secure_mode.local_private_key 配合空 network_secret 保留凭据模式实例。
         let credential_secret = if self.network_secret.is_some() {
             None
         } else {
@@ -563,28 +559,28 @@ impl NetworkConfigExt for NetworkConfig {
         }
         cfg.set_listeners(listener_urls);
 
-        for n in self.proxy_cidrs.iter() {
-            add_proxy_network_to_config(n, &cfg)?;
+        for proxy_cidr in self.proxy_cidrs.iter() {
+            add_proxy_network_to_config(proxy_cidr, &cfg)?;
         }
 
         if !self.port_forwards.is_empty() {
             let mut port_forwards = Vec::with_capacity(self.port_forwards.len());
-            for pf in &self.port_forwards {
-                let (bind_addr, dst_addr) = pf.socket_addrs().ok_or_else(|| {
+            for port_forward in &self.port_forwards {
+                let (bind_addr, dst_addr) = port_forward.socket_addrs().ok_or_else(|| {
                     anyhow::anyhow!(
                         "invalid port forward entry: {}:{} -> {}:{}",
-                        pf.bind_ip,
-                        pf.bind_port,
-                        pf.dst_ip,
-                        pf.dst_port
+                        port_forward.bind_ip,
+                        port_forward.bind_port,
+                        port_forward.dst_ip,
+                        port_forward.dst_port
                     )
                 })?;
                 port_forwards.push(PortForwardConfig {
-                    comment: pf.comment.clone(),
+                    comment: port_forward.comment.clone(),
                     rule: PortForwardRule {
                         bind_addr,
                         dst_addr,
-                        proto: pf.proto.clone(),
+                        proto: port_forward.proto.clone(),
                     },
                 });
             }

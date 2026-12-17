@@ -49,8 +49,7 @@ use crate::common::ifcfg::RegistryManager;
 
 #[cfg(mobile)]
 struct MobileTunIo<T> {
-    // Rust drops fields in declaration order. The raw-fd adapter must be gone
-    // before its final owner closes the descriptor, even if never polled.
+    // Rust 按字段声明顺序析构；原始 fd 适配器必须先于其最后一个所有者释放，避免提前关闭描述符。
     io: T,
     _fd_owner: Option<Arc<OwnedFd>>,
 }
@@ -139,7 +138,7 @@ enum PacketProtocol {
     Other,
 }
 
-// Note: the protocol in the packet information header is platform dependent.
+// 不同平台的 TUN 包头协议字段定义存在差异。
 impl PacketProtocol {
     #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
     fn into_pi_field(self) -> Result<u16, io::Error> {
@@ -167,7 +166,7 @@ impl PacketProtocol {
     }
 }
 
-/// Infer the protocol based on the first nibble in the packet buffer.
+/// 根据 IP 包首字节高 4 位版本号推断网络层协议。
 fn infer_proto(buf: &[u8]) -> PacketProtocol {
     match buf[0] >> 4 {
         4 => PacketProtocol::IPv4,
@@ -190,9 +189,8 @@ impl TunZCPacketToBytes {
         mut buf: &mut [u8],
         proto: PacketProtocol,
     ) -> Result<(), io::Error> {
-        // flags is always 0
+        // flags 固定为 0，协议号按网络字节序写入。
         buf.write_u16::<NativeEndian>(0)?;
-        // write the protocol as network byte order
         buf.write_u16::<NetworkEndian>(proto.into_pi_field()?)?;
         Ok(())
     }
@@ -202,7 +200,7 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
     fn zcpacket_into_bytes(&self, zc_packet: ZCPacket) -> Result<Bytes, TunnelError> {
         let payload_offset = zc_packet.payload_offset();
         let mut inner = zc_packet.inner();
-        // we have peer manager header, so payload offset must larger than 4
+        // 存在 PeerManager 包头，payload_offset 必然不小于 4 字节。
         assert!(payload_offset >= 4);
 
         let ret = if self.has_packet_info {
@@ -296,8 +294,7 @@ pub struct VirtualNic {
     ifname: Option<String>,
     ifcfg: Box<dyn IfConfiguerTrait + Send + Sync + 'static>,
 
-    // Keep the name reserved through firewall cleanup. The device
-    // itself may already have disappeared when its forwarding tasks stop.
+    // 保留网卡名占位直至防火墙规则清理完成；转发任务停止时设备本身可能已销毁。
     #[cfg(target_os = "windows")]
     name_reservation: Option<std::os::windows::io::OwnedHandle>,
 }
@@ -313,7 +310,7 @@ impl VirtualNic {
     #[cfg(target_os = "windows")]
     pub(crate) fn clear_windows_device(&mut self) {
         if let Some(ifname) = self.ifname.take() {
-            // Try to clean up firewall rules, but don't panic in destructor
+            // 析构期间尽力清理防火墙规则，避免 panic。
             if let Err(error) = crate::arch::windows::remove_interface_firewall_rules(&ifname) {
                 tracing::warn!(
                     %error,
@@ -335,13 +332,12 @@ impl VirtualNic {
         }
     }
 
-    /// Check and create TUN device node if necessary on Linux systems
+    /// 在 Linux 上检查并在缺失时创建 /dev/net/tun 设备节点。
     #[cfg(target_os = "linux")]
     async fn ensure_tun_device_node() {
         const TUN_DEV_PATH: &str = "/dev/net/tun";
         const TUN_DIR_PATH: &str = "/dev/net";
 
-        // Check if /dev/net/tun already exists
         if tokio::fs::metadata(TUN_DEV_PATH).await.is_ok() {
             tracing::debug!("TUN device node {} already exists", TUN_DEV_PATH);
             return;
@@ -352,7 +348,6 @@ impl VirtualNic {
             TUN_DEV_PATH
         );
 
-        // Check if TUN kernel module is available
         let tun_module_available = tokio::fs::metadata("/proc/net/dev").await.is_ok()
             && (tokio::fs::read_to_string("/proc/modules").await)
                 .map(|content| content.contains("tun"))
@@ -363,7 +358,6 @@ impl VirtualNic {
             tracing::warn!("\tYou may need to load it with: sudo modprobe tun.");
         }
 
-        // Try to create /dev/net directory if it doesn't exist
         if tokio::fs::metadata(TUN_DIR_PATH).await.is_err() {
             if let Err(error) = tokio::fs::create_dir_all(TUN_DIR_PATH).await {
                 tracing::warn!(
@@ -380,8 +374,7 @@ impl VirtualNic {
             tracing::info!("Created directory {}", TUN_DIR_PATH);
         }
 
-        // Try to create the TUN device node
-        // Major number 10, minor number 200 for /dev/net/tun
+        // /dev/net/tun 的字符设备主设备号为 10，次设备号为 200。
         let dev_node = nix::sys::stat::makedev(10, 200);
 
         match nix::sys::stat::mknod(
@@ -404,7 +397,6 @@ impl VirtualNic {
         }
     }
 
-    /// Print troubleshooting information for TUN device issues
     #[cfg(target_os = "linux")]
     fn print_troubleshooting_info() {
         tracing::info!(
@@ -418,7 +410,6 @@ impl VirtualNic {
         );
     }
 
-    /// FreeBSD specific: Rename a TUN interface
     #[cfg(target_os = "freebsd")]
     async fn rename_tun_interface(old_name: &str, new_name: &str) -> Result<(), Error> {
         let output = tokio::process::Command::new("ifconfig")
@@ -443,12 +434,11 @@ impl VirtualNic {
                 new_name,
                 stderr
             );
-            // Return Ok even if rename fails, as it's not critical
+            // 重命名失败不影响核心通信，仅记录告警。
             Ok(())
         }
     }
 
-    /// FreeBSD specific: List all TUN interface names
     #[cfg(target_os = "freebsd")]
     async fn list_tun_names() -> Result<Vec<String>, Error> {
         let output = tokio::process::Command::new("ifconfig")
@@ -473,7 +463,6 @@ impl VirtualNic {
         }
     }
 
-    /// FreeBSD specific: Get interface information
     #[cfg(target_os = "freebsd")]
     async fn get_interface_info(ifname: &str) -> Result<String, Error> {
         let output = tokio::process::Command::new("ifconfig")
@@ -493,7 +482,6 @@ impl VirtualNic {
         }
     }
 
-    /// FreeBSD specific: Extract original name from interface information
     #[cfg(target_os = "freebsd")]
     fn extract_original_name(ifinfo: &str) -> Option<String> {
         ifinfo
@@ -503,18 +491,16 @@ impl VirtualNic {
             .map(|name| name.to_string())
     }
 
-    /// FreeBSD specific: Check if interface is used by any process
     #[cfg(target_os = "freebsd")]
     fn is_interface_used(ifinfo: &str) -> bool {
         ifinfo.contains("Opened by PID")
     }
 
-    /// FreeBSD specific: Restore TUN interface name to its original value
+    /// FreeBSD 上将未被进程占用的残留同名 TUN 接口恢复为其原始驱动名。
     #[cfg(target_os = "freebsd")]
     async fn restore_tun_name(dev_name: &str) -> Result<(), Error> {
         let tun_names = Self::list_tun_names().await?;
 
-        // Check if desired dev_name is in use
         if tun_names.iter().any(|name| name == dev_name) {
             tracing::debug!(
                 "Desired dev_name {} is in TUN interfaces list, checking if it can be renamed",
@@ -523,9 +509,7 @@ impl VirtualNic {
 
             let ifinfo = Self::get_interface_info(dev_name).await?;
 
-            // Check if interface is not occupied
             if !Self::is_interface_used(&ifinfo) {
-                // Extract original name
                 if let Some(orig_name) = Self::extract_original_name(&ifinfo) {
                     if orig_name != dev_name {
                         tracing::info!(
@@ -533,7 +517,6 @@ impl VirtualNic {
                             dev_name,
                             orig_name
                         );
-                        // Rename interface
                         Self::rename_tun_interface(dev_name, &orig_name).await?;
                     }
                 }
@@ -552,20 +535,17 @@ impl VirtualNic {
         let mut config = Configuration::default();
         config.layer(Layer::L3);
 
-        // FreeBSD specific: Check and restore TUN interfaces before creating new one
         #[cfg(target_os = "freebsd")]
         {
             let dev_name = self.config.dev_name.clone();
 
             if !dev_name.is_empty() {
-                // Restore TUN interface name if needed, ignoring errors as it's not critical
                 let _ = Self::restore_tun_name(&dev_name).await;
             }
         }
 
         #[cfg(target_os = "linux")]
         {
-            // Check and create TUN device node if necessary (Linux only)
             Self::ensure_tun_device_node().await;
 
             let dev_name = self.config.dev_name.clone();
@@ -576,7 +556,7 @@ impl VirtualNic {
 
         #[cfg(all(target_os = "macos", not(feature = "macos-ne")))]
         config.platform_config(|config| {
-            // disable packet information so we can process the header by ourselves, see tun2 impl for more details
+            // 关闭库内置 packet_information 处理，由上层自行维护 4 字节 PI 头。
             config.packet_information(false);
         });
 
@@ -602,8 +582,7 @@ impl VirtualNic {
 
             config.tun_name(&dev_name);
             config.platform_config(|config| {
-                // Wintun uses the GUID for Windows network profile identity.
-                // Include the name so explicitly shared NICs use the same GUID.
+                // Wintun 通过 GUID 标识 Windows 网络配置文件，结合网卡名派生以保证共享网卡使用一致 GUID。
                 config.device_guid(crate::arch::windows::tun_device_guid(&dev_name).as_u128());
                 config.skip_config(true);
                 config.ring_cap(Some(std::cmp::min(
@@ -635,7 +614,7 @@ impl VirtualNic {
 
         #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "macos-ne")))]
         config.platform_config(|config| {
-            // disable packet information so we can process the header by ourselves, see tun2 impl for more details
+            // 关闭库内置 packet_information 处理，由上层自行维护 4 字节 PI 头。
             config.packet_information(false);
         });
 
@@ -674,13 +653,11 @@ impl VirtualNic {
         let mut ifname = dev.tun_name()?;
         self.ifcfg.wait_interface_show(ifname.as_str()).await?;
 
-        // FreeBSD TUN interface rename functionality
         #[cfg(target_os = "freebsd")]
         {
             let dev_name = self.config.dev_name.clone();
 
             if !dev_name.is_empty() && dev_name != ifname {
-                // Use ifconfig to rename the TUN interface
                 if Self::rename_tun_interface(&ifname, &dev_name).await.is_ok() {
                     ifname = dev_name;
                 }
@@ -699,7 +676,6 @@ impl VirtualNic {
                     );
                 }
 
-                // Disable NetBIOS over TCP/IP
                 if let Err(e) = RegistryManager::disable_netbios(&guid) {
                     tracing::error!(
                         "Failed to disable netbios for interface {} {}: {}",
@@ -714,7 +690,7 @@ impl VirtualNic {
         let dev = AsyncDevice::new(dev)?;
 
         {
-            // set mtu by ourselves, rust-tun does not handle it correctly on windows
+            // 由上层统一设置 MTU，规避 rust-tun 在 Windows 下的设置异常。
             let _g = self.config.net_ns.guard();
             self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
         }
@@ -724,7 +700,7 @@ impl VirtualNic {
             target_os = "freebsd"
         ))]
         {
-            // remove the 10.0.0.0/24 route (which is added by rust-tun by default)
+            // 移除 rust-tun 默认添加的 10.0.0.0/24 路由。
             let _ = self
                 .ifcfg
                 .remove_ipv4_route(&ifname, "10.0.0.0".parse().unwrap(), 24)
@@ -746,7 +722,6 @@ impl VirtualNic {
 
         #[cfg(target_os = "windows")]
         {
-            // Add firewall rules for virtual NIC interface to allow all traffic
             match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
                 Ok(_) => {
                     tracing::info!(
@@ -976,10 +951,9 @@ impl NicBackend {
     }
 
     #[cfg(not(target_os = "linux"))]
-    /// Returns a raw ifcfg handle and interface name for platform cleanup.
+    /// 返回底层 ifcfg 句柄与接口名供平台清理使用。
     ///
-    /// This does not carry `VirtualNic`'s netns guard. Use the typed
-    /// `NicBackend` methods for normal IP and route configuration.
+    /// 该接口不携带 `VirtualNic` 的 netns 守卫；常规 IP 与路由配置请使用 `NicBackend` 类型化方法。
     pub async fn ifcfg_and_ifname(&self) -> Result<(IfConfiger, String), Error> {
         match self {
             Self::Dedicated(nic) => {
@@ -1169,7 +1143,7 @@ impl NicCtx {
             net_ns: NetNS::new(None),
             ..nic_config
         };
-        // Only an explicitly configured name opts into sharing.
+        // 仅当显式配置了网卡名（或移动端）时才启用共享虚拟网卡。
         let backend = if cfg!(mobile) || !global_ctx.get_flags().dev_name.is_empty() {
             NicBackend::Shared(registry.lock().await.create_member(
                 nic_config.dev_name.clone(),
@@ -1195,8 +1169,7 @@ impl NicCtx {
     }
 
     pub(crate) async fn shutdown(&mut self) {
-        // The forwarding tasks own the TUN stream and sink. Wait until both
-        // release the device before another NIC with the same name is created.
+        // 转发任务持有 TUN 读写句柄，须等其完全退出并释放设备后再创建同名网卡。
         self.tasks.shutdown().await;
     }
 
@@ -1295,7 +1268,6 @@ impl NicCtx {
         &mut self,
         stream: Pin<Box<dyn ZCPacketStream>>,
     ) -> Result<(), Error> {
-        // read from nic and write to corresponding tunnel
         let packet_plane = self.packet_plane.clone();
         let close_notifier = self.close_notifier.clone();
         #[cfg(not(mobile))]
@@ -1306,8 +1278,7 @@ impl NicCtx {
             _fd_owner: self.mobile_tun_fd.clone(),
         };
         self.tasks.spawn(async move {
-            // JoinSet drop aborts asynchronously. Keep the owned descriptor
-            // alive until the task has actually dropped its raw-fd adapter.
+            // JoinSet 析构为异步中止，须确保任务真正释放原始 fd 适配器前持续持有 fd 所有权。
             #[cfg(mobile)]
             let stream = stream.io_mut();
             while let Some(ret) = stream.next().await {
@@ -1337,7 +1308,7 @@ impl NicCtx {
         self.tasks.spawn(async move {
             #[cfg(mobile)]
             let sink = sink.io_mut();
-            // unlock until coroutine finished
+            // 在转发协程结束前持续持有接收端锁。
             let mut channel = channel.lock().await;
             while let Some(packet) = channel.recv().await {
                 tracing::trace!(
@@ -1395,7 +1366,6 @@ impl NicCtx {
     ) -> Result<(), Error> {
         tracing::debug!(?added, ?removed, "applying proxy_cidrs route changes");
 
-        // Remove routes
         for cidr in removed {
             if !cur_proxy_cidrs.contains(&cidr) {
                 continue;
@@ -1414,7 +1384,6 @@ impl NicCtx {
             cur_proxy_cidrs.remove(&cidr);
         }
 
-        // Add routes
         let mut first_error = None;
         for cidr in added {
             if cur_proxy_cidrs.contains(&cidr) {
@@ -1480,7 +1449,6 @@ impl NicCtx {
 
         let mut cur_proxy_cidrs = BTreeSet::<cidr::Ipv4Cidr>::new();
 
-        // Initial sync: get current proxy_cidrs state and apply routes
         let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
             tracing::error!("proxy CIDR monitor host is unavailable");
             return Ok(());
@@ -1514,7 +1482,7 @@ impl NicCtx {
                     continue;
                 }
 
-                // Full sync also retries routes that previously failed to apply.
+                // 全量同步同时会重试此前应用失败的路由。
                 let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
                     tracing::error!("proxy CIDR monitor host is unavailable");
                     return;
@@ -1677,7 +1645,6 @@ impl NicCtx {
 
         self.start_tunnel_forwarding(tunnel)?;
 
-        // Assign IPv4 address if provided
         if let Some(ipv4_addr) = ipv4_addr {
             self.assign_ipv4_to_tun_device(ipv4_addr).await?;
             #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
@@ -1688,15 +1655,13 @@ impl NicCtx {
             self.start_windows_udp_broadcast_relay(ipv4_addr);
         }
 
-        // Assign IPv6 address if provided
         if let Some(ipv6_addr) = ipv6_addr {
             self.assign_ipv6_to_tun_device(ipv6_addr).await?;
         }
 
         self.run_proxy_cidrs_route_updater().await?;
         self.run_public_ipv6_route_updater().await?;
-        // Keep the updater running so runtime config patches can enable auto mode
-        // without recreating the NIC.
+        // 保持更新任务常驻，以便运行时配置补丁开启自动模式时无需重建网卡。
         self.run_public_ipv6_addr_updater().await?;
 
         Ok(())
@@ -1776,7 +1741,7 @@ impl NicCtx {
         replace_tun_fd: bool,
         claims: super::shared_virtual_nic::SharedIfConfigClaims,
     ) -> Result<(), Error> {
-        // Reject the entire member configuration before touching the shared fd.
+        // 先整体校验并登记成员配置，再操作共享 fd。
         self.apply_mobile_tun_claims(claims).await?;
         let (tunnel, ifname) = match self
             .backend

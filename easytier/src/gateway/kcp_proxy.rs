@@ -324,10 +324,9 @@ impl WrappedTransportEngine for KcpProxyService {
         let (endpoint, dst_conn_peers) = {
             let state = self.state.lock().await;
             match (state.as_ref(), role) {
-                (Some(state), WrappedTransportRole::Source) => (
-                    state.src.as_ref().map(KcpProxySrc::get_kcp_endpoint),
-                    None,
-                ),
+                (Some(state), WrappedTransportRole::Source) => {
+                    (state.src.as_ref().map(KcpProxySrc::get_kcp_endpoint), None)
+                }
                 (Some(state), WrappedTransportRole::Destination) => (
                     state.dst.as_ref().map(|dst| dst.kcp_endpoint.clone()),
                     state.dst.as_ref().map(|dst| dst.conn_peers.clone()),

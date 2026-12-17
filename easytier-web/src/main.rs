@@ -49,7 +49,7 @@ static GLOBAL_MIMALLOC: MiMalloc = MiMalloc;
 rust_i18n::i18n!("locales", fallback = "en");
 
 #[derive(Parser, Debug)]
-#[command(name = "easytier-web", author, version = EASYTIER_VERSION , about, long_about = None)]
+#[command(name = "easytier-web", author, version = EASYTIER_VERSION, about, long_about = None)]
 struct Cli {
     #[arg(
         short,
@@ -83,27 +83,27 @@ struct Cli {
 
     #[arg(
         long,
-        short='c',
+        short = 'c',
         env = "ET_CONFIG_SERVER_PORT",
         default_value = "22020",
         help = t!("cli.config_server_port").to_string(),
     )]
     config_server_port: u16,
 
-    /// Bind the configuration server to this IP; defaults to IPv4 and IPv6 wildcard listeners.
+    /// 配置服务器绑定的 IP 地址；未指定时默认同时监听 IPv4 与 IPv6 通配地址。
     #[arg(long, env = "ET_CONFIG_SERVER_ADDR")]
     config_server_addr: Option<IpAddr>,
 
     #[arg(
         long,
-        short='p',
+        short = 'p',
         env = "ET_CONFIG_SERVER_PROTOCOL",
         default_value = "udp",
         help = t!("cli.config_server_protocol").to_string(),
     )]
     config_server_protocol: String,
 
-    /// Additional explicit configuration-server listener URLs (repeatable or comma-separated), e.g. ws://127.0.0.1:22021,wss://[::]:22022.
+    /// 额外显式指定的配置服务器监听 URL（可重复或逗号分隔），如 ws://127.0.0.1:22021,wss://[::]:22022。
     #[arg(
         long = "config-server-listener",
         env = "ET_CONFIG_SERVER_LISTENERS",
@@ -112,7 +112,7 @@ struct Cli {
     )]
     config_server_listeners: Vec<url::Url>,
 
-    /// Public configuration-server URLs, without the device token (repeatable or comma-separated). A path prefix is allowed.
+    /// 对外通告的配置服务器 URL（不含设备令牌，可重复或逗号分隔），允许携带路径前缀。
     #[arg(
         long,
         env = "ET_ADVERTISED_CONFIG_SERVER_URL",
@@ -128,13 +128,13 @@ struct Cli {
     )]
     config_server_host: Option<String>,
 
-    /// Optional static X25519 private key (base64 or hex) for Noise_NK controller authentication; auto-generated and persisted in DB if omitted.
+    /// 可选的 Noise_NK 控制器静态 X25519 私钥（base64 或 hex）；未指定时自动生成并持久化至数据库。
     #[arg(long, env = "ET_CONFIG_SERVER_PRIVATE_KEY", hide_env_values = true)]
     config_server_private_key: Option<String>,
 
     #[arg(
         long,
-        short='a',
+        short = 'a',
         env = "ET_API_SERVER_PORT",
         default_value = "11211",
         help = t!("cli.api_server_port").to_string(),
@@ -181,7 +181,7 @@ struct Cli {
     #[cfg(feature = "embed")]
     #[arg(
         long,
-        short='l',
+        short = 'l',
         env = "ET_WEB_SERVER_PORT",
         help = t!("cli.web_server_port").to_string(),
     )]
@@ -228,32 +228,30 @@ struct Cli {
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct WebhookOptions {
-    /// Base URL of the webhook endpoint for token validation and event delivery.
-    /// When set, incoming tokens are validated via this webhook before local fallback.
+    /// 用于令牌校验和事件投递的 Webhook 根 URL；配置后优先通过 Webhook 校验接入令牌。
     #[arg(long, env = "ET_WEBHOOK_URL")]
     pub webhook_url: Option<String>,
 
-    /// Shared secret used to authenticate outbound webhook calls.
+    /// 用于鉴权外发 Webhook 请求的共享密钥。
     #[arg(long, env = "ET_WEBHOOK_SECRET", hide_env_values = true)]
     pub webhook_secret: Option<String>,
 
-    /// Token for X-Internal-Auth header. When set, API requests with this header
-    /// bypass session authentication.
+    /// X-Internal-Auth 请求头令牌；配置后携带该请求头的内部接口将跳过会话认证。
     #[arg(long, env = "ET_INTERNAL_AUTH_TOKEN", hide_env_values = true)]
     pub internal_auth_token: Option<String>,
 
-    /// Stable identifier for this easytier-web instance when routing webhook callbacks.
+    /// 当前 easytier-web 实例的稳定标识，用于路由 Webhook 回调。
     #[arg(long, env = "ET_WEB_INSTANCE_ID")]
     pub web_instance_id: Option<String>,
 
-    /// Reachable base URL for this easytier-web instance's internal REST API.
+    /// 当前 easytier-web 实例内部 REST API 的可达根 URL。
     #[arg(long, env = "ET_WEB_INSTANCE_API_BASE_URL")]
     pub web_instance_api_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct FeatureFlags {
-    /// Whether user registration via the web UI is disabled.
+    /// 是否禁止通过 Web 界面注册新用户。
     #[arg(
         long,
         env = "ET_DISABLE_REGISTRATION",
@@ -262,7 +260,7 @@ pub struct FeatureFlags {
     )]
     pub disable_registration: bool,
 
-    /// Whether to auto-create users when they connect via heartbeat with an unknown token.
+    /// 收到未知令牌的心跳连接时是否自动创建用户。
     #[arg(
         long,
         env = "ET_ALLOW_AUTO_CREATE_USER",
@@ -303,24 +301,32 @@ fn underlay_listener_context(addr: std::net::SocketAddr) -> SocketContext {
 
 pub fn get_listener_by_url(
     scheme: IpScheme,
-    l: &url::Url,
+    listener_url: &url::Url,
 ) -> Option<Box<dyn SocketListener<Accepted = Box<dyn Tunnel>>>> {
     Some(match scheme {
         IpScheme::Tcp => {
-            let addr = l.socket_addrs(|| Some(11010)).ok()?.into_iter().next()?;
+            let addr = listener_url
+                .socket_addrs(|| Some(11010))
+                .ok()?
+                .into_iter()
+                .next()?;
             let context = underlay_listener_context(addr);
             Box::new(runtime_rpc_listener_with_context(addr, context))
         }
         IpScheme::Udp => {
-            let addr = l.socket_addrs(|| Some(11010)).ok()?.into_iter().next()?;
+            let addr = listener_url
+                .socket_addrs(|| Some(11010))
+                .ok()?
+                .into_iter()
+                .next()?;
             let context = underlay_listener_context(addr);
             Box::new(runtime_udp_tunnel_listener_with_context(
-                l.clone(),
+                listener_url.clone(),
                 addr,
                 context,
             ))
         }
-        IpScheme::Ws | IpScheme::Wss => Box::new(WsTunnelListener::new(l.clone())),
+        IpScheme::Ws | IpScheme::Wss => Box::new(WsTunnelListener::new(listener_url.clone())),
         _ => return None,
     })
 }
@@ -364,7 +370,10 @@ fn parse_config_server_listener_url(value: &str) -> Result<url::Url, String> {
                 .into(),
         );
     }
-    let host = url.host_str().unwrap().trim_matches(|c| c == '[' || c == ']');
+    let host = url
+        .host_str()
+        .unwrap()
+        .trim_matches(|c| c == '[' || c == ']');
     host.parse::<IpAddr>()
         .map_err(|_| format!("Listener host must be a literal IP address, got '{host}'"))?;
     Ok(url)
@@ -434,42 +443,42 @@ fn build_listener_specs(
             bind_addr: SocketAddr::new(ip, port),
             url: extra.clone(),
         };
-        if !specs.iter().any(|existing| {
-            existing.scheme == spec.scheme && existing.bind_addr == spec.bind_addr
-        }) {
+        if !specs
+            .iter()
+            .any(|existing| existing.scheme == spec.scheme && existing.bind_addr == spec.bind_addr)
+        {
             specs.push(spec);
         }
     }
 
-    // Validate L4 transport collisions: UDP and TCP may share a port,
-    // while TCP/WS/WSS all bind TCP and cannot share the same IP+port.
+    // 校验四层传输端口冲突：UDP 与 TCP 可共用端口，但 TCP/WS/WSS 均绑定 TCP，不能复用同一 IP 与端口。
     for i in 0..specs.len() {
         for j in (i + 1)..specs.len() {
-            let a = &specs[i];
-            let b = &specs[j];
-            let a_is_udp = a.scheme == IpScheme::Udp;
-            let b_is_udp = b.scheme == IpScheme::Udp;
-            if a_is_udp != b_is_udp {
+            let left = &specs[i];
+            let right = &specs[j];
+            let left_is_udp = left.scheme == IpScheme::Udp;
+            let right_is_udp = right.scheme == IpScheme::Udp;
+            if left_is_udp != right_is_udp {
                 continue;
             }
-            if a.bind_addr.port() == 0 || b.bind_addr.port() == 0 {
+            if left.bind_addr.port() == 0 || right.bind_addr.port() == 0 {
                 continue;
             }
-            if a.bind_addr.port() != b.bind_addr.port() {
+            if left.bind_addr.port() != right.bind_addr.port() {
                 continue;
             }
-            if a.bind_addr.is_ipv4() != b.bind_addr.is_ipv4() {
+            if left.bind_addr.is_ipv4() != right.bind_addr.is_ipv4() {
                 continue;
             }
-            let overlaps = a.bind_addr.ip() == b.bind_addr.ip()
-                || a.bind_addr.ip().is_unspecified()
-                || b.bind_addr.ip().is_unspecified();
+            let overlaps = left.bind_addr.ip() == right.bind_addr.ip()
+                || left.bind_addr.ip().is_unspecified()
+                || right.bind_addr.ip().is_unspecified();
             if overlaps {
                 return Err(format!(
                     "listener conflict between {} and {} on the same transport port {}",
-                    a.url,
-                    b.url,
-                    a.bind_addr.port()
+                    left.url,
+                    right.url,
+                    left.bind_addr.port()
                 ));
             }
         }
@@ -477,6 +486,7 @@ fn build_listener_specs(
     Ok(specs)
 }
 
+#[cfg(test)]
 fn get_dual_stack_listener(
     protocol: &str,
     port: u16,
@@ -498,27 +508,27 @@ fn get_dual_stack_listener(
         return Err(Error::InvalidUrl(protocol.to_string()));
     }
     if let Some(bind_addr) = bind_addr {
-        let local = std::net::SocketAddr::new(bind_addr, port);
-        let listener =
-            get_listener_by_url(scheme, &format!("{protocol}://{local}").parse().unwrap());
+        let local_addr = std::net::SocketAddr::new(bind_addr, port);
+        let listener = get_listener_by_url(
+            scheme,
+            &format!("{protocol}://{local_addr}").parse().unwrap(),
+        );
         return Ok(if bind_addr.is_ipv6() {
             (listener, None)
         } else {
             (None, listener)
         });
     }
-    // Wildcard binding does not require an Internet route (or even a
-    // configured global address). Let the actual bind report support for
-    // each address family instead of probing an external destination.
-    let v6_listener = get_listener_by_url(
+    // 通配地址绑定不依赖默认公网路由，直接由底层绑定结果反馈双栈支持情况。
+    let ipv6_listener = get_listener_by_url(
         scheme,
         &format!("{protocol}://[::]:{port}").parse().unwrap(),
     );
-    let v4_listener = get_listener_by_url(
+    let ipv4_listener = get_listener_by_url(
         scheme,
         &format!("{protocol}://0.0.0.0:{port}").parse().unwrap(),
     );
-    Ok((v6_listener, v4_listener))
+    Ok((ipv6_listener, ipv4_listener))
 }
 
 #[cfg(test)]
@@ -538,7 +548,6 @@ fn get_config_server_listeners(
     }
     Ok(listeners)
 }
-
 fn parse_advertised_config_server_url(value: &str) -> Result<String, String> {
     let url = url::Url::parse(value)
         .map_err(|_| "Expected a complete configuration-server URL".to_string())?;
@@ -586,8 +595,7 @@ async fn main() {
         "easytier-web starting"
     );
 
-    // Validate OIDC configuration: check split-deploy specific requirements
-    // Basic OIDC parameter validation is handled in OidcConfig::from_params
+    // 校验前后端分离部署模式下的 OIDC 必填项；基础参数校验在 OidcConfig::from_params 中完成。
     if cli.oidc.any_param_provided() {
         let is_split_deploy = {
             #[cfg(feature = "embed")]
@@ -612,7 +620,6 @@ async fn main() {
         }
     }
 
-    // let db = db::Db::new(":memory:").await.unwrap();
     let db = db::Db::new(cli.db).await.unwrap();
     let feature_flags = Arc::new(cli.feature_flags);
     let mut webhook_config = webhook::WebhookConfig::new(
@@ -697,7 +704,7 @@ async fn main() {
         "controller Noise_NK identity ready"
     );
 
-    let mut mgr = client_manager::ClientManager::new(
+    let mut client_manager = client_manager::ClientManager::new(
         db.clone(),
         cli.geoip_db,
         heartbeat_policy,
@@ -710,34 +717,34 @@ async fn main() {
             tracing::warn!(url = %spec.url, "unsupported configuration listener skipped");
             continue;
         };
-        // add_listener owns listen(). A family that is unavailable must not
-        // prevent the other family from serving LAN-only clients.
+        // add_listener 内部负责调用 listen()；单个地址族不可用时不得阻断其他地址族为客户端提供服务。
         let result = if let Some(instances) = network_instances.as_ref() {
             let endpoints = shared_udp_control.clone();
-            mgr.add_listener_with_lifetime(
-                gateway::listener::GatewayListener::new(listener, instances.clone()),
-                move |actual_url| endpoints.register(actual_url),
-            )
-            .await
+            client_manager
+                .add_listener_with_lifetime(
+                    gateway::listener::GatewayListener::new(listener, instances.clone()),
+                    move |actual_url| endpoints.register(actual_url),
+                )
+                .await
         } else {
-            mgr.add_listener(listener).await
+            client_manager.add_listener(listener).await
         };
         if let Err(error) = result {
             tracing::warn!(%error, url = %spec.url, "configuration listener address family unavailable");
         }
     }
-    if !mgr.is_running() {
+    if !client_manager.is_running() {
         eprintln!(
             "Cannot bind a configuration-server listener; check protocol, port and address-family support"
         );
         std::process::exit(2);
     }
 
-    let mgr = Arc::new(mgr);
+    let client_manager = Arc::new(client_manager);
     let central_service = Arc::new(
         central_network::service::CentralNetworkService::with_gateway(
             db.clone(),
-            mgr.clone(),
+            client_manager.clone(),
             network_instances,
         ),
     );
@@ -765,8 +772,8 @@ async fn main() {
     let oidc_config = if cli.oidc.oidc_issuer_url.is_some() {
         match restful::oidc::OidcConfig::from_params(cli.oidc).await {
             Ok(config) => config,
-            Err(e) => {
-                eprintln!("Failed to initialize OIDC: {:?}", e);
+            Err(error) => {
+                eprintln!("Failed to initialize OIDC: {:?}", error);
                 eprintln!("Please check your OIDC configuration (issuer URL, client ID, etc.)");
                 std::process::exit(1);
             }
@@ -784,12 +791,12 @@ async fn main() {
     let primary_protocol = scheme_name(config_protocols[0]).to_owned();
     let advertised_protocols: Vec<String> = config_protocols
         .iter()
-        .map(|&s| scheme_name(s).to_owned())
+        .map(|&scheme| scheme_name(scheme).to_owned())
         .collect();
 
     let _restful_server_tasks = restful::RestfulServer::new(
         std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port),
-        mgr.clone(),
+        client_manager.clone(),
         central_service,
         db,
         web_router_restful,

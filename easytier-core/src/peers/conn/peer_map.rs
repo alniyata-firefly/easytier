@@ -66,12 +66,6 @@ impl PeerMap {
         }
     }
 
-    async fn add_new_peer(&self, peer: Peer) {
-        let peer_id = peer.peer_node_id;
-        self.peer_map.insert(peer_id, Arc::new(peer));
-        self.context.issue_event(PeerEvent::PeerAdded(peer_id));
-    }
-
     pub(crate) fn peer_supports_header_comp(&self, peer_id: PeerId) -> bool {
         self.peer_map
             .get(&peer_id)
@@ -231,13 +225,12 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        // get route info
         for route in self.routes.read().await.iter() {
             if let Some(gateway_peer_id) = route
                 .get_next_hop_with_policy(dst_peer_id, policy.clone())
                 .await
             {
-                // NOTIC: for foreign network, gateway_peer_id may not connect to me
+                // 注意：对于跨网络路由，返回的 gateway_peer_id 可能未与本节点直连。
                 return Some(gateway_peer_id);
             }
         }
@@ -455,7 +448,7 @@ impl PeerMap {
     }
 
     pub async fn need_relay_by_foreign_network(&self, dst_peer_id: PeerId) -> Result<bool, Error> {
-        // if gateway_peer_id is not connected to me, means need relay by foreign network
+        // 若下一跳网关未直连本节点，说明需要通过跨网络中继转发。
         let gateway_id = self
             .get_gateway_peer_id(dst_peer_id, NextHopPolicy::LeastHop)
             .await
@@ -482,8 +475,7 @@ impl Drop for PeerMap {
     }
 }
 
-/// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, keeping the lowest observed latency per peer.
+/// 汇总多个节点映射表中的直连节点信息为 PeerCenter 上报格式，每个节点保留观测到的最低延迟。
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
@@ -518,14 +510,10 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
     ret
 }
 
-/// Lowest latency among the connections that already have a latency sample.
+/// 返回已有延迟样本的连接中的最低延迟。
 ///
-/// A freshly established connection reports `latency_us == 0` until its first
-/// ping completes. Treating that as a real value would advertise the peer as
-/// 1 ms away to the peer center, so latency-first routing could detour through
-/// a slow or lossy link until the next report. Unmeasured connections are
-/// skipped instead; a peer with none measured is left out of the report and is
-/// reported once its first sample arrives, because the peer list changes then.
+/// 新建连接在首次 Ping 完成前 `latency_us == 0`，若将其视为有效值会导致延迟优先路由误判为
+/// 1 ms 直连而绕行劣质链路；因此此处跳过未测量连接，待首个样本到达后再随节点列表变更上报。
 fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Option<u64> {
     latencies_us.into_iter().filter(|lat| *lat > 0).min()
 }

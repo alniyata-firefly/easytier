@@ -29,7 +29,6 @@ const fn max(a: usize, b: usize) -> usize {
     [a, b][(a < b) as usize]
 }
 
-// TCP TunnelHeader
 #[repr(C, packed)]
 #[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
 pub struct TCPTunnelHeader {
@@ -46,10 +45,9 @@ pub enum UdpPacketType {
     Data = 3,
     Fin = 4,
     HolePunch = 5,
-    V4HolePunch = 6, // when receiving v4 hole punch packet, the packet contains a socket addr of other peer, we
-    // will send a hole punch packet to that peer. we only accept this packet from loopback interface.
-    V6HolePunch = 7, // when receiving v6 hole punch packet, the packet contains a socket addr of other peer, we
-                     // will send a hole punch packet to that peer. we only accept this packet from lookback interface.
+    // 携带目标对端 IPv4/IPv6 地址的本地打洞触发包，仅接受来自回环接口的报文。
+    V4HolePunch = 6,
+    V6HolePunch = 7,
 }
 
 #[repr(C, packed)]
@@ -87,19 +85,18 @@ pub const WG_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<WGTunnelHeader>();
 
 #[derive(AsBytes, FromZeroes, Copy, Clone, Debug)]
 #[repr(u8)]
-// Keep ordinary peer packet types below 64. The UDP FEC envelope reserves
-// the high two bits at this field's wire offset (byte 8) to distinguish its
-// independent frames from plain peer packets, including reordered handshakes.
-// See peers/conn/fec/wire.rs; these are not UDP transport message types.
+// 普通节点包类型必须保持在 64 以下：UDP FEC 封装在该字段线缆偏移（第 8 字节）
+// 保留高两位，用于在包含乱序握手的场景下区分独立 FEC 帧与普通节点包。
+// 详见 peers/conn/fec/wire.rs；此处与 UDP 传输层消息类型无关。
 pub enum PacketType {
     Invalid = 0,
     Data = 1,
     HandShake = 2,
-    RoutePacket = 3, // deprecated
+    RoutePacket = 3, // 已废弃
     Ping = 4,
     Pong = 5,
-    TaRpc = 6, // deprecated
-    Route = 7, // deprecated
+    TaRpc = 6, // 已废弃
+    Route = 7, // 已废弃
     RpcReq = 8,
     RpcResp = 9,
     ForeignNetworkPacket = 10,
@@ -113,18 +110,16 @@ pub enum PacketType {
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
 
-    // used internally,
+    // 内部状态标记
     DataWithKcpSrcModified = 18,
     DataWithQuicSrcModified = 19,
 }
 
-/// Largest expansion relative to a complete peer packet: the independent
-/// 14-byte FEC repair header and the encoded original length.
+/// 相对于完整节点包的最大扩展开销：14 字节独立 FEC 修复头 + 2 字节编码原始长度。
 pub const FEC_MAX_OVERHEAD: usize = 14 + 2;
 
-// The independent FEC envelope and ordinary peer packets share a discriminator
-// at byte 8. Keep these values shared with peers/conn/fec/wire.rs: UDP queue
-// admission must treat FEC frames as lossy data, not as reserved control traffic.
+// 独立 FEC 封装与普通节点包共享第 8 字节类型判别位，需与 peers/conn/fec/wire.rs 保持一致，
+// 以便 UDP 发送队列准入逻辑将 FEC 帧视为可丢弃数据流量而非保留控制流量。
 pub(crate) const FEC_SOURCE_KIND: u8 = 0x40;
 pub(crate) const FEC_REPAIR_KIND: u8 = 0x80;
 pub(crate) const FEC_KIND_MASK: u8 = 0xc0;
@@ -136,7 +131,6 @@ bitflags::bitflags! {
         const EXIT_NODE = 0b0000_0100;
         const NO_PROXY = 0b0000_1000;
         const COMPRESSED = 0b0001_0000;
-        // deprecated flags, can be reused.
         const LIVENESS_PROBE = 0b0010_0000;
         const NOT_SEND_TO_TUN = 0b0100_0000;
         const LIVENESS_ECHO = 0b1000_0000;
@@ -318,7 +312,7 @@ pub struct ForeignNetworkPacketHeader {
     pub dst_peer_id: U32<DefaultEndian>,
     pub network_name_offset: U16<DefaultEndian>,
     pub network_name_len: U16<DefaultEndian>,
-    /* variable length network_name string */
+    // 后续紧跟变长 network_name UTF-8 字节
 }
 
 impl ForeignNetworkPacketHeader {
@@ -351,7 +345,7 @@ impl ForeignNetworkPacketHeader {
     }
 }
 
-// reserve space for AEAD authentication tag and nonce
+// 为 AEAD 认证标签和随机数预留尾部空间
 #[repr(C, packed)]
 #[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug)]
 pub struct AeadTail<const TAG_SIZE: usize, const NONCE_SIZE: usize> {
@@ -465,15 +459,15 @@ pub struct ZCPacketOffsets {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZCPacketType {
-    // received from peer tcp connection
+    /// 来自对端 TCP 连接
     TCP,
-    // received from peer udp connection
+    /// 来自对端 UDP 连接
     UDP,
-    // received from peer wireguard connection
+    /// 来自对端 WireGuard 连接
     WG,
-    // received from local tun device, should reserve header space for tcp or udp tunnel
+    /// 来自本地 TUN 设备，预留 TCP/UDP/WG 隧道头部空间
     NIC,
-    // tunnel without header
+    /// 无隧道头封装
     DummyTunnel,
 }
 
@@ -482,8 +476,8 @@ const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
     WG_TUNNEL_HEADER_SIZE,
 ) + PEER_MANAGER_HEADER_SIZE;
 
-// UDP Tunnel: TUN MTU + 24 (Easy) + 20 (Encrypted) + 8(UDP) + 20(IP) = TUN MTU + 72
-// TCP Tunnel: TUN MTU + 20 (Easy) + 20 (Encrypted) + 20(TCP) + 20(IP) = TUN MTU + 80
+// UDP 隧道开销：TUN MTU + 24（EasyTier）+ 20（加密）+ 8（UDP）+ 20（IP）= TUN MTU + 72
+// TCP 隧道开销：TUN MTU + 20（EasyTier）+ 20（加密）+ 20（TCP）+ 20（IP）= TUN MTU + 80
 
 const INVALID_OFFSET: usize = usize::MAX;
 
@@ -572,13 +566,12 @@ impl ZCPacketType {
 pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
-    /// Local scheduling metadata; never serialized into a tunnel packet.
+    /// 本地调度元数据，不会序列化进入隧道报文。
     pub(crate) flow_hash: Option<FlowHash>,
-    /// Remaining RPC fragments, kept together only until the connection writer.
-    /// Box the Vec header so ordinary packets only carry one extra pointer.
+    /// 同一 RPC 的其余分片，仅保留到连接写协程发送前再展开；使用 Box 避免普通报文膨胀。
     #[allow(clippy::box_collection)]
     batch: Option<Box<Vec<ZCPacket>>>,
-    /// A locally selected relay session; encryption is deferred to the writer.
+    /// 本地选定的中继会话，实际加密推迟到连接写协程执行。
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
 }
 
@@ -595,7 +588,7 @@ impl std::fmt::Debug for ZCPacket {
 }
 
 impl ZCPacket {
-    /// Keep a locally generated RPC in one queue entry without changing its wire format.
+    /// 将本地生成的 RPC 分片合并为单个队列项，线缆格式保持不变。
     pub(crate) fn batch(mut packets: Vec<Self>) -> Self {
         let mut first = packets.remove(0);
         debug_assert!(first.batch.is_none());
@@ -788,7 +781,6 @@ impl ZCPacket {
         WGTunnelHeader::mut_from_prefix(bytes)
     }
 
-    // ref versions
     pub fn payload(&self) -> &[u8] {
         &self.inner[self.payload_offset()..]
     }
@@ -904,7 +896,7 @@ impl ZCPacket {
         tracing::trace!(?self.packet_type, ?target_packet_type, ?new_offset, "convert zc packet type");
 
         if new_offset == INVALID_OFFSET {
-            // copy peer manager header and payload to new buffer
+            // 目标隧道头更大时无法就地前移，重新分配缓冲区拷贝 PeerManagerHeader 与载荷。
             let tunnel_payload = self.tunnel_payload();
             let new_pm_offset = target_packet_type
                 .get_packet_offsets()
@@ -943,8 +935,7 @@ impl ZCPacket {
     pub fn is_lossy(&self) -> bool {
         self.peer_manager_header()
             .map(|hdr| {
-                // For FEC this byte is the envelope discriminator, not an
-                // actual peer header. No other peer fields are inspected.
+                // 对 FEC 帧而言，此处第 8 字节为封装判别位而非节点包头，不检查其他字段。
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
                     || kind == FEC_SOURCE_KIND

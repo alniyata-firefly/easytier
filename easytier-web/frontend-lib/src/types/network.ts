@@ -56,8 +56,7 @@ export const PEER_PROTOCOLS: { [proto: string]: number } = {
   srv: 0,
 }
 
-// Configuration JSON uses transparent repeated wrappers, as Rust Serde does.
-// Derive the value types from the protocol schema rather than copying fields.
+// 配置 JSON 与 Rust Serde 一致，会对 repeated 包装消息做透明展开；直接从协议类型推导，避免重复手写字段。
 type ConfigJson<T> = T extends { items: Array<infer Item> }
   ? ConfigJson<Item>[]
   : T extends DnsRecordRaw
@@ -83,9 +82,7 @@ export type NetworkConfig = Omit<
   instance_recv_bps_limit: number | string | null
   foreign_relay_bps_limit?: number | string | null
   networking_method: NetworkingMethod | string
-  /// Form-only field: an admin-issued credential secret for joining as a
-  /// temporary device. Saved as secure_mode.local_private_key with an empty
-  /// network_secret - the CLI `--credential` equivalent.
+  // 仅用于表单：管理员签发的临时节点接入凭证；提交时会写入 secure_mode.local_private_key 并清空 network_secret（等价于 CLI `--credential`）。
   credential_secret?: string
 }
 
@@ -122,11 +119,11 @@ function emptyAcl(): Acl {
   }
 }
 
-/** A flag of `common.Flags` that carries an annotation. */
+// 带有注解的 `common.Flags` 字段元数据。
 interface AnnotatedFlag {
-  /** The name the management API uses for the flag. */
+  // 管理端 API 使用的字段名。
   field: string
-  /** Whether the schema types the flag as a boolean. */
+  // 协议定义中是否为布尔类型。
   boolean: boolean
   meta: FlagMeta
 }
@@ -142,39 +139,33 @@ const annotatedFlags: AnnotatedFlag[] = FlagsPb.fields.flatMap((flag) => {
   }]
 })
 
-/** The value a flag's annotation declares, as the flag itself is typed. */
+// 按字段注解还原其默认布尔值（处理 API 取反语义）。
 function declaredValue(flag: AnnotatedFlag): boolean {
   const declared = flag.meta.default === 'true'
 
   return flag.meta.api?.negate ? !declared : declared
 }
 
-/**
- * The value a flag runs with when the configuration does not state one, so a
- * form shows what an unset flag means instead of showing it as off.
- */
+// 返回未显式配置时该开关实际生效的默认值，避免表单将未设置项误显示为关闭。
 export function defaultFlagValue(field: keyof NetworkConfig): boolean {
   const flag = annotatedFlags.find((flag) => flag.field === field)
 
   return flag ? declaredValue(flag) : false
 }
 
-/** The flags the management API carries, so a form's value reaches the backend. */
+// 判断管理端 API 是否承载该字段，确保表单变更能传递到后端。
 export function apiCarries(field: string): boolean {
   return NetworkConfigPb.fields.some((declared) => declared.name === field)
 }
 
-/**
- * The flags a config form offers as checkboxes, in schema order: every boolean
- * flag the message declares that the management API carries, less the deprecated ones.
- */
+// 按协议声明顺序返回可供表单勾选的布尔开关（排除已废弃项及 API 未承载项）。
 export function formFlags(): { field: keyof NetworkConfig; help: string }[] {
   return annotatedFlags
     .filter((flag) => flag.boolean && !flag.meta.deprecated && apiCarries(flag.field))
     .map((flag) => ({ field: flag.field as keyof NetworkConfig, help: `${flag.field}_help` }))
 }
 
-/** The value the schema declares for every boolean flag, by form field. */
+// 构造所有布尔开关的协议默认值映射。
 function newFlagValues(): Record<string, boolean> {
   const values: Record<string, boolean> = {}
   for (const flag of annotatedFlags) {
@@ -413,9 +404,7 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
   }
   normalized.acl = config.acl === undefined ? undefined : normalizeAcl(normalized.acl)
 
-  // A credential-mode instance (no network secret, private key from the
-  // admin-issued credential) surfaces its key in the form's credential
-  // field instead of a raw secure_mode key.
+  // 凭证模式（无网络密钥，仅携带管理员签发私钥）映射到表单的 credential_secret 字段，而非暴露原始 secure_mode 私钥。
   normalized.credential_secret = config.credential_secret
   if (!normalized.network_secret && normalized.secure_mode?.local_private_key) {
     normalized.credential_secret ??= normalized.secure_mode.local_private_key
@@ -439,9 +428,7 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
     backend.acl = undefined
   }
 
-  // The form credential field compiles into the credential-identity shape:
-  // empty network secret plus secure mode keyed by the credential (the CLI
-  // `--credential` equivalent); the node derives the matching public key.
+  // 将表单中的凭证字段转换为后端凭证身份结构：清空 network_secret 并将凭证写入 secure_mode.local_private_key，由节点自行推导公钥。
   const credentialSecret = (config.credential_secret ?? '').trim()
   if (credentialSecret) {
     backend.network_secret = undefined
@@ -452,8 +439,7 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
     useProtoFieldName: true,
   }) as unknown as NetworkConfig
   if (dns !== undefined) json.dns = dns
-  // Message presence distinguishes inheritance from an explicitly empty list.
-  // Retain values:[] in exported JSON rather than protobuf's equivalent {}.
+  // 包装消息的有无用于区分“继承默认”与“显式置空”，导出 JSON 时保留 values:[] 而非 protobuf 等价的 {}。
   for (const key of ['stun_servers', 'tcp_stun_servers', 'stun_servers_v6', 'tcp_whitelist', 'udp_whitelist'] as const) {
     const list = backend[key]
     if (list !== undefined) json[key] = { values: [...list.values] }
@@ -461,8 +447,7 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   return preserveUnknownNetworkConfigFields(config, json)
 }
 
-/// Central member forms edit optional overrides rather than effective defaults.
-/// Keep an omitted preference omitted, including protobuf JSON's camel case.
+// 中心化成员表单仅编辑可选覆盖项，需保持未设置的 prefer_ipv6（含 protobuf camelCase 形式）处于省略状态。
 export function normalizeMemberNetworkConfig(config: NetworkConfig): NetworkConfig {
   const normalized = normalizeNetworkConfig(config)
   const raw = config as unknown as Record<string, unknown>
@@ -613,7 +598,6 @@ export interface CommonUuid {
   part4?: number
 }
 
-// 添加新行
 export const addRow = (rows: PortForwardConfig[]) => {
   rows.push({
     proto: 'tcp',
@@ -621,13 +605,12 @@ export const addRow = (rows: PortForwardConfig[]) => {
     bind_port: 65535,
     dst_ip: '',
     dst_port: 65535,
-  });
-};
+  })
+}
 
-// 删除行
 export const removeRow = (index: number, rows: PortForwardConfig[]) => {
-  rows.splice(index, 1);
-};
+  rows.splice(index, 1)
+}
 
 export enum EventType {
   TunDeviceReady = 'TunDeviceReady', // string

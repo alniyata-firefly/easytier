@@ -47,11 +47,22 @@ pnpm --dir easytier-web/frontend-lib codegen:proto
 
 默认 Web 和 GUI 使用 React。保留的上游 Vue 工具只是可选源码，不属于默认管理界面。修改 React 时不要通过递归构建整个工作区来准备环境。`.github/upstream-workflows/` 中的归档文件不是活动 CI。
 
+## 代码规范与编码约束
+
+本仓库对全部新增及修改的源码执行统一的整洁代码约束：
+
+- **排版与缩进**：遵循根目录 [`.editorconfig`](.editorconfig) 与 [`rustfmt.toml`](rustfmt.toml)（Rust、Kotlin、Python 使用 4 空格；TypeScript、TSX、CSS、Vue、YAML 使用 2 空格；统一 UTF-8 与 LF 行尾）。禁止将多段 JSX、TypeScript 或 CSS 压缩堆积在单行内。
+- **语义化命名**：局部变量、辅助函数与常量应准确表达业务语义及物理单位（如 `_ms`、`_us`、`_bytes`、`packet_count`），避免无意义单字母缩写和魔法数字；重构不得破坏公开 API、Protobuf/JSON 协议字段、CLI 参数或跨文件 CSS 类名契约。
+- **中文注释与禁用 Emoji**：新增及修改的业务源码注释统一使用简明简体中文，仅记录协议边界、并发或安全不变量及关键算法依据，禁止复述代码的冗余注释；管理界面、桌面/移动端界面及项目源码严禁使用 Emoji，统一使用专业图标组件。
+- **零告警与发布卫生**：Rust 生产代码构建应保持零编译告警，测试专用辅助代码必须通过 `#[cfg(test)]` 严格隔离；预发布分支不得包含单元测试、集成测试、基准测试或临时验证脚本。
+
 ## 按改动范围验证
 
 在仓库根目录运行与改动有关的检查：
 
 ```bash
+cargo fmt --all -- --check
+python3 ci/check_code_style.py
 pnpm --dir easytier-web/frontend typecheck
 pnpm --dir easytier-web/frontend test
 pnpm --dir easytier-gui typecheck

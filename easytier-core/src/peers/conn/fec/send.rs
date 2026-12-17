@@ -12,9 +12,8 @@ const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
 const FEEDBACK_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
 const BURST_HOLD_DURATION: Duration = Duration::from_secs(2);
-// For small partial batches (e.g. a single 60B DNS/game packet trailing large
-// 1400B bulk packets in the sliding window), avoid padding a tail repair up to
-// the historical bulk symbol size when amplification would exceed 4x batch bytes.
+// 针对紧跟在 1400B 大包之后的少量小包（如 60B DNS/游戏包）尾批次，
+// 若按整个滑动窗口历史大包长度补零会导致超过 4 倍字节放大，则缩窄尾部修复覆盖范围。
 const MAX_TAIL_REPAIR_AMPLIFICATION: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,18 +28,15 @@ impl RepairRate {
         per_sources: BATCH_SIZE,
     };
 
-    /// Map receiver-measured raw loss & burst length into a paced sliding-window
-    /// RLC rate (IEEE FlEC/QUIRL + RFC 9265 severe-loss guard).
+    /// 将接收端实测丢包率与最大突发长度映射为平滑滑动窗口 RLC 冗余率（含 RFC 9265 重度丢包保护）。
     pub(super) fn from_feedback(fb: wire::FecFeedback) -> Self {
         let loss = fb.loss_permille;
         let burst = fb.max_burst;
-        // RFC 9265 severe-congestion / blackout guard: beyond 35% raw loss,
-        // 50% redundancy exceeds decoding capacity; avoid amplifying congestion.
+        // RFC 9265 重度拥塞/断流保护：原始丢包超过 35% 时 50% 冗余已超出译码能力，回退基线避免放大拥塞。
         if loss > 350 {
             return Self::DEFAULT;
         }
-        // Clean / reorder-only link: cut steady-state FEC overhead by 75% (5%)
-        // while keeping minimal proactive protection + 20ms tail repair.
+        // 干净或仅存在乱序的链路：稳态 FEC 开销降至 5%，同时保留基础前向保护与 20ms 尾包修复。
         if loss == 0 && burst == 0 && fb.sample_count >= 16 {
             return Self {
                 repairs: 1,
@@ -52,7 +48,7 @@ impl RepairRate {
             26..=65 => 2,   // 20%
             66..=110 => 3,  // 30%
             111..=165 => 4, // 40%
-            _ => 5,         // 50% cap
+            _ => 5,         // 上限 50%
         };
         let by_burst = match burst {
             0..=1 => 0,
@@ -117,10 +113,8 @@ impl Tx {
             self.last_burst_at = Some(now);
         }
         let mut next = RepairRate::from_feedback(fb);
-        // Sparse-burst hysteresis: after observing a multi-packet burst, hold at
-        // least baseline 20% protection for BURST_HOLD_DURATION before stepping
-        // down to 5% clean mode, preventing sparse bursts (e.g. b2x4) from
-        // catching the sender at minimal redundancy.
+        // 稀疏突发迟滞保持：观测到连续多包突发丢包后，至少维持 20% 基线冗余 BURST_HOLD_DURATION，
+        // 避免迅速退回 5% 干净模式而被稀疏突发丢包击穿。
         if let Some(burst_at) = self.last_burst_at
             && now.saturating_duration_since(burst_at) < BURST_HOLD_DURATION
             && next.repairs * RepairRate::DEFAULT.per_sources
@@ -142,8 +136,7 @@ impl Tx {
         self.rate
     }
 
-    /// Preparing a source does not consume its ID or repair allowance. The
-    /// writer commits it only after the underlying sink accepts the frame.
+    /// 构造源帧时不消耗序号或修复额度，待底层 Sink 实际接受发送后再由写协程提交。
     pub fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
         packet.peer_manager_header()?;
         let peer = packet.tunnel_payload();
@@ -210,10 +203,10 @@ impl Tx {
                 .is_some_and(|start| start + BATCH_DELAY <= now);
         let clamped_sources = self.batch_sources.min(rate.per_sources);
         let total = if finished {
-            // Preserve prompt tail protection without waiting for more sources.
+            // 批次结束时向上取整，确保尾包及时获得修复保护而无需继续等待源包。
             (clamped_sources * rate.repairs).div_ceil(rate.per_sources)
         } else {
-            // Spend each paced repair allowance evenly across the batch.
+            // 批次进行中按比例均匀分摊平滑修复额度。
             (clamped_sources * rate.repairs) / rate.per_sources
         };
         let batch_sources_snapshot = self.batch_sources;
@@ -238,8 +231,7 @@ impl Tx {
             self.batch_started = None;
             return Vec::new();
         };
-        // Scope tail repairs to the recent batch when full-window padding would
-        // amplify small mixed-traffic packets beyond MAX_TAIL_REPAIR_AMPLIFICATION.
+        // 若全窗口补零会令混合流量中的小包尾批次超过放大阈值，则仅对最近批次源包编码修复帧。
         let max_window_len = self
             .sources
             .iter()
@@ -273,8 +265,7 @@ impl Tx {
         repairs
     }
 
-    /// Shed due repairs when outbound business traffic is congested so repair
-    /// frames never stall real-time business packets.
+    /// 出站业务队列拥塞时丢弃到期修复额度，确保冗余帧不会阻塞实时业务包。
     pub fn shed_due_repairs(&mut self, now: Instant) {
         self.expire(now);
         if !self.repairs_due(now) {
@@ -291,7 +282,8 @@ impl Tx {
             self.batch_repairs = 0;
             self.batch_started = None;
         } else {
-            let paced = (self.batch_sources.min(rate.per_sources) * rate.repairs) / rate.per_sources;
+            let paced =
+                (self.batch_sources.min(rate.per_sources) * rate.repairs) / rate.per_sources;
             self.batch_repairs = self.batch_repairs.max(paced);
         }
     }

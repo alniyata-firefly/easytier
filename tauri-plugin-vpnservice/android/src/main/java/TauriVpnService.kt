@@ -39,8 +39,7 @@ class TauriVpnService : VpnService() {
         const val REQUEST_ID = "REQUEST_ID"
         const val INSTANCE_ID = "INSTANCE_ID"
 
-        // All transitions and snapshots run on Android's main thread. A queued
-        // start/stop receipt is not proof that the service established/exited.
+        // 所有状态切换与快照读取均在 Android 主线程执行；仅收到 start/stop 排队回执并不代表服务已真正建立或退出。
         private var state = "stopped"
         private var requestId: String? = null
         private var instanceId: String? = null
@@ -71,8 +70,7 @@ class TauriVpnService : VpnService() {
             establishedFd = null
             self?.closeTunnel()
             val stopping = context.stopService(Intent(context, TauriVpnService::class.java))
-            // false with no service also covers an already cancelled pending
-            // start. A real service is acknowledged only by onDestroy.
+            // 返回 false 且 self 为空也覆盖已取消的待启动请求；真正运行过的服务仅以 onDestroy 确认停止。
             if (!stopping && self == null) state = "stopped"
         }
 
@@ -94,7 +92,7 @@ class TauriVpnService : VpnService() {
         private const val NOTIFICATION_CHANNEL_ID = "easytier_vpn_channel"
         private const val NOTIFICATION_ID = 1356
 
-        // This preference controls management keepalive; Rust owns the VPN/TUN switch.
+        // 该偏好仅控制管理端保活服务，VPN/TUN 开关由 Rust 侧持有。
         private const val CLIENT_PREFERENCES = "easytier_client_lifecycle"
         private const val CLIENT_ENABLED = "enabled"
 
@@ -142,15 +140,14 @@ class TauriVpnService : VpnService() {
         val instance = intent?.getStringExtra(INSTANCE_ID)
         if (request == null || instance == null || request != requestId || instance != instanceId
             || state != "starting") {
-            // Reject cancelled/old intents. Do not revoke a newer established
-            // owner merely because an old queued intent was delivered late.
+            // 拒绝已取消或过期的 intent，避免旧的排队 intent 晚到时误停新建立的会话。
             if (state == "stopped" || state == "stopping") {
                 state = "stopping"
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !foregroundActive) {
                     try {
                         startVpnForegroundService()
                     } catch (_: Exception) {
-                        // Best-effort foreground promotion before stopping on Android O+.
+                        // Android O 及以上停止前尽力提升为前台服务，避免触发系统超时崩溃。
                     }
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     foregroundActive = false
@@ -203,8 +200,7 @@ class TauriVpnService : VpnService() {
             state = "stopped"
             clearStatus()
             try {
-                // Start MainForegroundService while this FGS is still active to
-                // preserve foreground service launch eligibility on Android 12+.
+                // 在当前前台服务仍活跃时拉起 MainForegroundService，保留 Android 12+ 的前台服务启动资格。
                 clientForegroundPolicy(this).onVpnChanged(false)
             } catch (_: Exception) {
                 if (errorMsg == null) errorMsg = "client_foreground_start_failed"
@@ -220,8 +216,7 @@ class TauriVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        // Android may deliver revocation on a Binder thread. Serialize it with
-        // start, stop and status snapshots before touching the shared owner.
+        // Android 可能在 Binder 线程回调权限吊销，需切回主线程与启停及快照操作串行化。
         if (Looper.myLooper() == Looper.getMainLooper()) {
             revokeOnMain()
         } else {
@@ -230,8 +225,7 @@ class TauriVpnService : VpnService() {
     }
 
     private fun revokeOnMain() {
-        // Called by Android, never manually by the plugin. Keep self until
-        // onDestroy so getVpnStatus cannot acknowledge an incomplete stop.
+        // 仅由系统吊销触发，保留 self 直至 onDestroy，防止 getVpnStatus 过早确认停止完成。
         val revokedCurrent = self === this
         if (revokedCurrent) {
             state = "stopping"
@@ -248,8 +242,7 @@ class TauriVpnService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundActive = false
         try {
-            // Publish before onDestroy so an in-flight route update cannot
-            // recreate a VPN whose permission Android has just revoked.
+            // 在 onDestroy 前提前通知，防止在途路由更新重新拉起已被系统吊销权限的 VPN。
             if (revokedCurrent) triggerCallback("vpn_service_stop", statusSnapshot())
         } finally {
             stopSelf()
@@ -313,8 +306,7 @@ class TauriVpnService : VpnService() {
         }
 
         foregroundActive = true
-        // A TUN-backed network is now protected by this foreground service, so the
-        // no-TUN keepalive service is redundant and would show a second notification.
+        // 当前 VPN 前台服务已接管进程保活，关闭无 TUN 保活服务以避免重复通知。
         clientForegroundPolicy(this).onVpnChanged(true)
     }
 
@@ -343,15 +335,15 @@ class TauriVpnService : VpnService() {
     }
 
     private fun createVpnInterface(args: Bundle?): ParcelFileDescriptor {
-        var builder = Builder()
-                .setSession("TauriVpnService")
-                .setBlocking(false)
-        
-        var mtu = args?.getInt(MTU, 1500)?.takeIf { it > 0 } ?: 1500
-        var ipv4Addrs = getIpv4Addrs(args)
-        var dns: String? = args?.getString(DNS)
-        var routes = args?.getStringArray(ROUTES) ?: emptyArray()
-        var disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
+        val builder = Builder()
+            .setSession("TauriVpnService")
+            .setBlocking(false)
+
+        val mtu = args?.getInt(MTU, 1500)?.takeIf { it > 0 } ?: 1500
+        val ipv4Addrs = getIpv4Addrs(args)
+        val dns: String? = args?.getString(DNS)
+        val routes = args?.getStringArray(ROUTES) ?: emptyArray()
+        val disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
 
         println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dns:" +
             "$dns, routes: ${java.util.Arrays.toString(routes)}," +
@@ -373,15 +365,12 @@ class TauriVpnService : VpnService() {
             builder.addRoute(ipParts[0], ipParts[1].toInt())
         }
         
-        // The installed application ID can differ from the Kotlin namespace
-        // (for example a separately signed build). Always bypass this VPN for
-        // our own tunnel sockets using the native runtime identity.
+        // 实际安装的 applicationId 可能与 Kotlin 命名空间不同（如独立签名包），始终按运行时 packageName 绕过自身隧道流量。
         for (app in (disallowedApplications.toList() + packageName).distinct()) {
             try {
                 builder.addDisallowedApplication(app)
             } catch (_: PackageManager.NameNotFoundException) {
-                // An optional excluded application may have been uninstalled;
-                // it cannot produce VPN traffic and must not prevent startup.
+                // 可选排除的应用可能已卸载，无法产生流量，不应阻塞 VPN 启动。
                 android.util.Log.w("EasyTierVpn", "Skipping an unavailable excluded application")
             }
         }

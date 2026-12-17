@@ -65,8 +65,7 @@ use crate::{
 pub type PeerConnId = uuid::Uuid;
 
 fn tunnel_uses_ipv6_underlay(info: &TunnelInfo) -> bool {
-    // Discovery keeps the requested domain in remote_addr. Only the resolved
-    // transport endpoint tells us the actual underlay family in that case.
+    // 节点发现会在 remote_addr 中保留域名，需优先依据解析后的传输端点判断实际底层地址族。
     info.resolved_remote_addr
         .as_ref()
         .or(info.remote_addr.as_ref())
@@ -172,13 +171,13 @@ fn declared_key(request: &PeerConnNoiseMsg1Pb) -> anyhow::Result<Option<[u8; 32]
     }
 }
 
-/// The proof of client secret.
+/// 客户端网络密钥证明。
 struct SecretProof {
     challenge: Vec<u8>,
     proof: Vec<u8>,
 }
 
-/// The result of noise handshake.
+/// Noise 握手结果。
 struct NoiseHandshakeResult {
     peer_id: PeerId,
     pending: Option<PendingSession>,
@@ -325,14 +324,13 @@ impl TunnelFilter for PeerSessionTunnelFilter {
 
         if let Err(e) = session.decrypt_payload(from_peer_id, my_peer_id, &mut data) {
             if !session.is_valid() {
-                // Session auto-invalidated after too many consecutive failures.
-                // Close the connection to trigger reconnection with a fresh handshake.
+                // 连续解密失败达到阈值后会话已自动失效，关闭连接以触发重新握手。
                 tracing::error!(?e, "session invalidated, closing connection");
                 return Some(Err(TunnelError::InternalError(
                     "session invalidated due to consecutive decrypt failures".to_string(),
                 )));
             }
-            // Transient failure, drop this packet but keep the connection alive.
+            // 偶发解密失败仅丢弃当前报文，保持连接存活。
             return None;
         }
 
@@ -556,7 +554,7 @@ impl PeerConn {
             .unwrap_or(false)
     }
 
-    // pri, pub
+    /// 返回本节点静态密钥对 `(私钥, 公钥)`。
     fn get_keypair(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let cfg = self
             .secure_mode_cfg
@@ -585,7 +583,7 @@ impl PeerConn {
 
     fn max_ping_interval(&self) -> Duration {
         match self.origin {
-            // TCP hole-punched connections need frequent traffic to stay alive.
+            // TCP 打洞连接需要高频保活流量维持 NAT 映射。
             PeerConnectionOrigin::TcpHolePunch => Duration::from_secs(1),
             PeerConnectionOrigin::Manual
             | PeerConnectionOrigin::Direct
@@ -626,7 +624,8 @@ impl PeerConn {
 
     #[cfg(test)]
     pub(super) fn set_test_loss_rate_pct(&self, loss_pct: u32) {
-        self.loss_rate_stats.store(loss_pct.min(100), Ordering::Relaxed);
+        self.loss_rate_stats
+            .store(loss_pct.min(100), Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -727,12 +726,11 @@ impl PeerConn {
             ..Default::default()
         };
 
-        // only send network secret digest if the network is the same
+        // 仅在同网络场景下携带真实网络密钥摘要，跨网络填充全零。
         if send_secret_digest {
             req.network_secret_digest
                 .extend_from_slice(&network.secret_digest().unwrap_or_default());
         } else {
-            // fill zero
             req.network_secret_digest
                 .extend_from_slice(&[0u8; std::mem::size_of::<NetworkSecretDigest>()]);
         }
@@ -752,7 +750,7 @@ impl PeerConn {
         })?;
         self.record_control_tx(metric_network_name, pkt_len);
 
-        // yield to send the response packet
+        // 让出当前调度以尽快发出握手包。
         tokio::task::yield_now().await;
 
         Ok(())
@@ -856,27 +854,27 @@ impl PeerConn {
         Ok(pkt)
     }
 
-    /// Unified remote peer authentication verification.
+    /// 统一的对端身份认证校验。
     ///
-    /// Auth outcome matrix (current behavior):
+    /// 认证结果矩阵：
     ///
-    /// | Client role | Server role | Typical credential condition | Client auth level | Server auth level | Client sees server type | Server sees client type |
+    /// | 客户端角色 | 服务端角色 | 凭据条件 | 客户端认证级别 | 服务端认证级别 | 客户端识别服务端类型 | 服务端识别客户端类型 |
     /// | --- | --- | --- | --- | --- | --- | --- |
-    /// | Admin | Admin | same network_secret, proof verified | NetworkSecretConfirmed | NetworkSecretConfirmed | Admin | Admin |
-    /// | Credential | Admin | admin key is pinned and client key is trusted | PeerVerified | PeerVerified | Admin | Credential |
-    /// | Credential | Admin | client pubkey is trusted, admin key is not pinned | EncryptedUnauthenticated | PeerVerified | SharedNode | Credential |
-    /// | Credential | Admin | client pubkey is unknown | handshake may fail | handshake reject | unknown | unknown |
-    /// | Admin | SharedNode | pinned key match | PeerVerified | EncryptedUnauthenticated | SharedNode | Admin |
-    /// | Admin | SharedNode | local has no pinned key requirement | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Admin |
-    /// | Credential | SharedNode | no pin and not trusted | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Credential |
-    /// | Credential | Credential | both keys are trusted | PeerVerified | PeerVerified | Credential | Credential |
+    /// | Admin | Admin | 相同 network_secret 且证明校验通过 | NetworkSecretConfirmed | NetworkSecretConfirmed | Admin | Admin |
+    /// | Credential | Admin | 固定了服务端公钥且客户端公钥受信任 | PeerVerified | PeerVerified | Admin | Credential |
+    /// | Credential | Admin | 客户端公钥受信任，未固定服务端公钥 | EncryptedUnauthenticated | PeerVerified | SharedNode | Credential |
+    /// | Credential | Admin | 客户端公钥未知 | 握手可能失败 | 拒绝握手 | unknown | unknown |
+    /// | Admin | SharedNode | 固定公钥匹配 | PeerVerified | EncryptedUnauthenticated | SharedNode | Admin |
+    /// | Admin | SharedNode | 本地无固定公钥要求 | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Admin |
+    /// | Credential | SharedNode | 未固定公钥且不受信任 | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Credential |
+    /// | Credential | Credential | 双方公钥均受信任 | PeerVerified | PeerVerified | Credential | Credential |
     ///
-    /// Logic (in priority order):
-    /// 1. **NetworkSecretConfirmed**: proof verification succeeds
-    /// 2. **PeerVerified**: pinned_pubkey matches
-    /// 3. **PeerVerified**: pubkey is in trusted list
-    /// 4. **EncryptedUnauthenticated**: initiator cannot verify an admin proof
-    /// 5. **Reject**: none of the above
+    /// 判定优先级：
+    /// 1. `NetworkSecretConfirmed`：网络密钥证明验证通过；
+    /// 2. `PeerVerified`：固定公钥匹配；
+    /// 3. `PeerVerified`：对端公钥位于受信任列表；
+    /// 4. `EncryptedUnauthenticated`：发起方无法校验管理节点证明时仅作连接级加密引导；
+    /// 5. 拒绝认证：上述条件均不满足。
     #[allow(clippy::too_many_arguments)]
     fn verify_remote_auth(
         &self,
@@ -888,7 +886,7 @@ impl PeerConn {
         is_initiator: bool,
         remote_network_name: &str,
     ) -> Result<SecureAuthLevel, Error> {
-        // 1. Verify proof
+        // 1. 校验固定公钥及网络密钥证明
         if pinned_pubkey.is_some_and(|pinned| pinned != remote_pubkey) {
             return Err(Error::WaitRespError(
                 "pinned remote static pubkey mismatch".to_owned(),
@@ -901,14 +899,14 @@ impl PeerConn {
             return Ok(SecureAuthLevel::NetworkSecretConfirmed);
         }
 
-        // 2. Check pinned pubkey
+        // 2. 匹配固定公钥
         if pinned_pubkey.is_some()
             && (!has_network_secret || remote_network_name != self.context.network_name())
         {
             return Ok(SecureAuthLevel::PeerVerified);
         }
 
-        // 3. Check if pubkey is in trusted list
+        // 3. 检查受信任凭据或 OSPF 节点公钥列表
         if self
             .context
             .is_credential_trusted(remote_pubkey, remote_network_name)
@@ -922,12 +920,12 @@ impl PeerConn {
             return Ok(SecureAuthLevel::PeerVerified);
         }
 
-        // 4. An unverifiable admin proof permits only a connection-local bootstrap.
+        // 4. 无法校验的管理节点证明仅允许建立连接级未认证加密引导
         if is_initiator && !has_network_secret && proof.is_some_and(|mac| mac.len() == 32) {
             return Ok(SecureAuthLevel::EncryptedUnauthenticated);
         }
 
-        // 5. Reject
+        // 5. 拒绝未知对端
         Err(Error::WaitRespError(
             "authentication failed: invalid proof and unknown credential".to_owned(),
         ))
@@ -1072,8 +1070,7 @@ impl PeerConn {
             .secret_proof(&handshake_hash_for_proof)
             .map(|mac| mac.finalize().into_bytes().to_vec());
 
-        // Send a full digest even without a network secret, so servers that
-        // expect exactly 32 bytes can read it.
+        // 即使未配置网络密钥也发送完整 32 字节摘要（全零），兼容严格校验长度的服务端。
         let secret_digest =
             Self::noise_secret_digest_from_msg3(&self.context.secret_digest(&network))?;
 
@@ -1085,7 +1082,6 @@ impl PeerConn {
         };
         let remote_static_key = Self::remote_key(&hs)?;
 
-        // Verify server authentication using unified logic
         let secure_auth_level = if msg2_pb.role_hint != 1 && pinned_remote_pubkey.is_none() {
             SecureAuthLevel::EncryptedUnauthenticated
         } else {
@@ -1095,7 +1091,7 @@ impl PeerConn {
                 &remote_static_key,
                 pinned_remote_pubkey.as_deref(),
                 network.network_secret.is_some(),
-                true, // is_initiator
+                true,
                 &remote_network_name,
             )?
         };
@@ -1161,7 +1157,7 @@ impl PeerConn {
             secure_auth_level,
             peer_identity_type,
             remote_network_name,
-            // we have authorized the peer with noise handshake, so just set secret digest same as us even remote is a shared node.
+            // 已通过 Noise 握手鉴权，即使对端是共享节点也统一填充本地摘要。
             secret_digest,
             remote_secret_proof: msg2_pb.secret_proof_32.map(|proof| SecretProof {
                 challenge: server_handshake_hash,
@@ -1171,11 +1167,8 @@ impl PeerConn {
         })
     }
 
-    /// Converts the secret digest carried by Noise msg3 into a full network digest.
-    ///
-    /// An initiator without a network secret sends an empty digest when HMAC
-    /// digests are enabled. Treat it like the all-zero digest, which already
-    /// means "no digest". Any other length is malformed.
+    /// 将 Noise msg3 携带的密钥摘要转为定长网络摘要；
+    /// 启用 HMAC 摘要且无网络密钥的发起方会发送空切片，此处视作全零（无摘要），其他长度一律拒绝。
     fn noise_secret_digest_from_msg3(digest: &[u8]) -> Result<NetworkSecretDigest, Error> {
         if digest.is_empty() {
             return Ok(NetworkSecretDigest::default());
@@ -1264,7 +1257,7 @@ impl PeerConn {
         let declared = declared_key(&msg1_pb)?;
         self.record_control_rx(&remote_network_name, first_msg1_len);
 
-        // this may update my peer id
+        // 回调中可能会更新本端 my_peer_id。
         handshake_recved(self, &remote_network_name)?;
 
         let server_network_name = self.context.network_name();
@@ -1272,13 +1265,8 @@ impl PeerConn {
         if remote_peer_id == self.my_peer_id || (self.is_attached() && !name_matches) {
             return Err(Error::SecretKeyError("invalid peer or network".to_owned()));
         }
-        // Reply with our real name only to a peer that already declared it (the
-        // normal same-network join). Any other peer gets an echo of its own declared
-        // name instead: msg2 is sent before the secret proof in msg3 is verified, so
-        // it must not disclose ours.
-        // The "fg-" prefix keeps the echo from ever matching the peer's own name,
-        // which would trip the peer-side check that a matching name requires
-        // role_hint == 1.
+        // 仅在客户端已声明本端网络名时回复真实网络名；由于 msg2 发送时尚未校验 msg3 中的密钥证明，
+        // 跨网络或未匹配场景必须回显带 "fg-" 前缀的客户端网络名，避免泄露本端网络名并防止触发同网络 role_hint 校验。
         let b_network_name_for_reply = if name_matches {
             server_network_name.clone()
         } else {
@@ -1398,16 +1386,15 @@ impl PeerConn {
             return Err(Error::WaitRespError("noise client key mismatch".to_owned()));
         }
 
-        // Verify client authentication using unified logic
-        // Note: Server doesn't use pinned_pubkey since it's the responder
+        // 服务端作为响应方不使用固定公钥，统一通过认证逻辑校验客户端。
         let secure_auth_level = if role_hint == 1 {
             self.verify_remote_auth(
                 msg3_pb.secret_proof_32.as_deref(),
                 &handshake_hash_for_proof,
                 &remote_static,
-                None, // Server doesn't have pinned_remote_pubkey
+                None,
                 self.context.network_identity().network_secret.is_some(),
-                false, // is_initiator
+                false,
                 &remote_network_name,
             )?
         } else {
@@ -1614,7 +1601,7 @@ impl PeerConn {
             let noise = self
                 .do_noise_handshake_as_server(first_pkt, handshake_recved)
                 .await?;
-            // construct handshake rsp from noise result for compat.
+            // 由 Noise 握手结果构造兼容 HandshakeRequest 结构供上层统一读取。
             let handshake_rsp = self.build_handshake_rsp(&noise);
             self.noise_handshake_result = Some(noise);
 
@@ -1631,8 +1618,7 @@ impl PeerConn {
             self.is_client = Some(false);
 
             let send_digest = self.get_network_identity() == self.context.network_identity();
-            // Same rule as the noise msg2 path: reply with the real name only to a
-            // peer that already declared it, echo from the peer's own name otherwise.
+            // 与 Noise msg2 规则一致：仅对已声明相同网络名的对端返回真实网络名，其余回显 "fg-" 前缀。
             let my_name = self.context.network_identity().network_name;
             let peer_name = self
                 .info
@@ -1864,15 +1850,13 @@ impl PeerConn {
             self.close_event_notifier.notify_close();
             return Err(Error::SecretKeyError("retired peer session".into()));
         }
-        // A slow ordinary queue must not stall a shared packet dispatcher.
-        // Drop the current item (including its whole RPC batch) on overflow.
+        // 慢速普通队列不得阻塞共享分发器；溢出时直接丢弃当前包（含其整批 RPC 分片）。
         let result = if is_heartbeat(&msg) {
             self.sink.send(msg).await
         } else {
             let result = self.sink.try_send(msg);
             if result.is_ok() && self.sink.should_yield_after_send() {
-                // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
+                // 队列接近饱和时主动让出一次调度给写协程消费，避免后续连续丢包，但不阻塞等待或重试。
                 tokio::task::yield_now().await;
             }
             result
@@ -2027,7 +2011,7 @@ impl PeerConn {
 
 impl Drop for PeerConn {
     fn drop(&mut self) {
-        // if someone drop a conn manually, the notifier is not called.
+        // 手动释放连接时可能尚未触发关闭通知，此处兜底通知。
         self.close_event_notifier.notify_close();
     }
 }

@@ -27,10 +27,9 @@ const FLOW_SKIP_FAIL_THRESHOLD: u8 = 3;
 const FLOW_SKIP_BASE_WINDOW: u16 = 16;
 const FLOW_SKIP_MAX_LEVEL: u8 = 3;
 
-/// Lock-free direct-mapped flow-compressibility cache (IEEE WAN Compression Skip).
-/// Tracks per-5-tuple high-entropy streams (TLS/QUIC/media/random) so incompressible
-/// flows bypass compression with exponential probe backoff (16 -> 32 -> 64 -> 128)
-/// while compressible flows pay zero skip penalty.
+/// 无锁直接映射流可压缩性缓存（WAN 压缩跳过策略）。
+/// 追踪按五元组划分的高熵流（TLS/QUIC/媒体/随机数据），对不可压缩流按指数退避窗口
+/// （16 -> 32 -> 64 -> 128）跳过压缩探测，同时避免对可压缩流引入额外开销。
 struct FlowSkipCache {
     slots: [AtomicU64; FLOW_SKIP_SLOTS],
 }
@@ -58,11 +57,11 @@ impl FlowSkipCache {
     }
 
     #[inline]
-    fn unpack(val: u64) -> (u32, u8, u16, u8) {
-        let tag = (val >> 32) as u32;
-        let streak = ((val >> 24) & 0xff) as u8;
-        let skip_remaining = ((val >> 8) & 0xffff) as u16;
-        let level = (val & 0xff) as u8;
+    fn unpack(packed: u64) -> (u32, u8, u16, u8) {
+        let tag = (packed >> 32) as u32;
+        let streak = ((packed >> 24) & 0xff) as u8;
+        let skip_remaining = ((packed >> 8) & 0xffff) as u16;
+        let level = (packed & 0xff) as u8;
         (tag, streak, skip_remaining, level)
     }
 
@@ -169,8 +168,7 @@ impl DefaultCompressor {
         }
     }
 
-    /// Compress packet with optional negotiated ROHC-style L3/L4 header compression
-    /// stacked cleanly ahead of payload compression + flow-level high-entropy skip.
+    /// 结合对端协商结果执行 ROHC 风格 L3/L4 头部压缩、载荷压缩以及高熵流跳过策略。
     pub async fn compress_for_peer(
         &self,
         zc_packet: &mut ZCPacket,
@@ -197,11 +195,9 @@ impl DefaultCompressor {
                         .mut_peer_manager_header()
                         .unwrap()
                         .set_compressed(true);
-                    zc_packet.mut_inner().extend_from_slice(&[
-                        cid,
-                        epoch,
-                        TAIL_HEADER_IR,
-                    ]);
+                    zc_packet
+                        .mut_inner()
+                        .extend_from_slice(&[cid, epoch, TAIL_HEADER_IR]);
                     return Ok(());
                 }
                 HeaderCompDecision::Co {
@@ -247,10 +243,8 @@ impl DefaultCompressor {
                     inner_buf.extend_from_slice(&dyn_bytes[..dyn_len]);
                     if let Some(comp) = inner_compressed {
                         inner_buf.extend_from_slice(&comp);
-                        inner_buf.extend_from_slice(&[
-                            compress_algo as u8,
-                            TAIL_HEADER_CO_PLUS_PAYLOAD,
-                        ]);
+                        inner_buf
+                            .extend_from_slice(&[compress_algo as u8, TAIL_HEADER_CO_PLUS_PAYLOAD]);
                     } else {
                         inner_buf.extend_from_slice(inner_copy.as_deref().unwrap());
                         inner_buf.extend_from_slice(&[TAIL_HEADER_CO_ONLY]);
@@ -377,7 +371,7 @@ impl Compressor for DefaultCompressor {
             let payload = zc_packet.payload();
             let cid = payload[0];
             let epoch = payload[1];
-            let tpl = GLOBAL_HEADER_COMP
+            let template = GLOBAL_HEADER_COMP
                 .lookup_rx(from_peer_id, to_peer_id, cid, epoch)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -387,7 +381,7 @@ impl Compressor for DefaultCompressor {
                         epoch
                     )
                 })?;
-            let dyn_len = tpl.dynamic_len();
+            let dyn_len = template.dynamic_len();
             let body_end = if tail_byte == TAIL_HEADER_CO_PLUS_PAYLOAD {
                 payload_len - 2
             } else {
@@ -403,16 +397,20 @@ impl Compressor for DefaultCompressor {
                     algo: payload[payload_len - 2],
                 }
                 .get_algo()
-                .ok_or_else(|| anyhow::anyhow!("Unknown inner algo: {}", payload[payload_len - 2]))?;
-                let expected_inner = expected_len.checked_sub(tpl.orig_hdr_len()).ok_or_else(|| {
-                    anyhow::anyhow!("Header-comp expected length smaller than header")
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Unknown inner algo: {}", payload[payload_len - 2])
                 })?;
+                let expected_inner = expected_len
+                    .checked_sub(template.orig_hdr_len())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Header-comp expected length smaller than header")
+                    })?;
                 let inner = self
                     .decompress_raw_with_hint(body_slice, inner_algo, Some(expected_inner))
                     .await?;
-                tpl.restore(dyn_slice, &inner)
+                template.restore(dyn_slice, &inner)
             } else {
-                tpl.restore(dyn_slice, body_slice)
+                template.restore(dyn_slice, body_slice)
             }
             .ok_or_else(|| anyhow::anyhow!("Failed to restore compressed IP header"))?;
 
@@ -644,13 +642,20 @@ pub mod tests {
             assert!(pkt.peer_manager_header().unwrap().is_compressed());
             if *pkt.payload().last().unwrap() == TAIL_HEADER_CO_PLUS_PAYLOAD {
                 saw_stacked = true;
-                assert!(pkt.payload_len() < 40, "expected header+payload shrink: {}", pkt.payload_len());
+                assert!(
+                    pkt.payload_len() < 40,
+                    "expected header+payload shrink: {}",
+                    pkt.payload_len()
+                );
             }
             compressor.decompress(&mut pkt).await.unwrap();
             assert!(!pkt.peer_manager_header().unwrap().is_compressed());
             assert_eq!(pkt.payload(), v6_udp.as_slice());
         }
-        assert!(saw_stacked, "expected CO+payload stacked compression after IR packets");
+        assert!(
+            saw_stacked,
+            "expected CO+payload stacked compression after IR packets"
+        );
     }
 
     #[cfg(feature = "lzo")]

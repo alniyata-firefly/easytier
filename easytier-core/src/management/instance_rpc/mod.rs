@@ -49,8 +49,7 @@ pub trait ReadOnlyInstanceResolver: Clone + Send + Sync + 'static {
         identifier: Option<&easytier_proto::api::instance::InstanceIdentifier>,
     ) -> rpc_types::error::Result<Arc<CoreInstance<Self::Host>>>;
 
-    // Acquire before resolving an Instance, then keep through persistence and
-    // runtime commit. Process overwrite/removal uses this same lock first.
+    // 解析实例前获取，并贯穿持久化与运行时提交；进程级覆盖与删除同样优先获取此锁。
     #[cfg(feature = "web-client")]
     fn mutation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
         None
@@ -66,7 +65,7 @@ pub trait ReadOnlyInstanceResolver: Clone + Send + Sync + 'static {
     }
 }
 
-/// Resolver used by the public process-level management RPC type.
+/// 进程级公开管理 RPC 类型使用的实例解析器。
 #[doc(hidden)]
 pub struct ManagerInstanceResolver<F>
 where
@@ -157,7 +156,7 @@ where
     }
 }
 
-/// Instance-targeted management RPC backed by a selector resolver.
+/// 基于实例选择器解析器的单实例管理 RPC 实现。
 #[doc(hidden)]
 pub struct ResolvedInstanceManagementRpc<R> {
     resolver: R,
@@ -190,7 +189,7 @@ where
     }
 }
 
-/// One process-level implementation for Instance-targeted management RPC.
+/// 进程级单实例管理 RPC 别名。
 pub type InstanceManagementRpc<F> = ResolvedInstanceManagementRpc<ManagerInstanceResolver<F>>;
 
 impl<F, H> ResolvedInstanceManagementRpc<ManagerInstanceResolver<F>>
@@ -205,6 +204,7 @@ where
             config_patch_persistence: None,
         }
     }
+
     #[cfg(feature = "web-client")]
     pub fn new_with_config_storage(
         manager: Arc<InstanceManager<F>>,

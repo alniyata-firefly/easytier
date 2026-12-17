@@ -45,7 +45,6 @@ use easytier_core::{
     },
 };
 
-//region packet
 #[derive(Debug, Constructor)]
 struct QuicPacket {
     addr: SocketAddr,
@@ -55,9 +54,7 @@ struct QuicPacket {
 }
 
 type PacketMargins = BufMargins;
-//endregion
 
-//region socket
 #[derive(Debug)]
 struct QuicSocketPoller {
     tx: PollSender<QuicPacket>,
@@ -109,7 +106,7 @@ impl AsyncUdpSocket for QuicSocket {
                 let chunks = transmit.contents.chunks(segment_size);
                 let segment = segment_size + self.margins.size();
 
-                // The length of the last chunk could be smaller than segment_size
+                // 最后一个分片的长度可能小于 segment_size。
                 let mut payload = BufPool::new(chunks.len() * segment);
                 for chunk in chunks {
                     payload.write(chunk, self.margins);
@@ -189,9 +186,7 @@ impl AsyncUdpSocket for QuicSocket {
         Ok(self.addr)
     }
 }
-//endregion
 
-//region addr
 #[derive(Debug, Clone, Copy, Constructor)]
 struct QuicAddr {
     peer_id: PeerId,
@@ -227,9 +222,7 @@ impl TryFrom<SocketAddr> for QuicAddr {
         })
     }
 }
-//endregion
 
-//region stream
 type QuicStreamInner = Join<RecvStream, SendStream>;
 #[derive(Debug, Deref, DerefMut, From, Into)]
 struct QuicStream {
@@ -244,20 +237,16 @@ impl From<(SendStream, RecvStream)> for QuicStream {
         join(value.1, value.0).into()
     }
 }
-//endregion
 
-/// How long to keep dialing a peer with legacy QUIC version 1 after it
-/// rejected `QUIC_VERSION_ETQ1`, before probing ETQ1 again. Bounds the set
-/// and lets peers that upgrade mid-flight pick up the fix.
+/// 对端拒绝 `QUIC_VERSION_ETQ1` 后回退使用旧版 QUIC v1 的缓存时长；
+/// 过期后重新探测 ETQ1，既限制集合大小，也让中途升级的对端能够自动切换。
 const LEGACY_VERSION_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct NatDstQuicConnector {
     pub(crate) endpoint: Endpoint,
     pub(crate) conn_map: Cache<PeerId, Connection>,
-    /// Peers that recently rejected `QUIC_VERSION_ETQ1` via version
-    /// negotiation and are dialed with legacy version 1 until the entry
-    /// expires.
+    /// 近期在版本协商中拒绝 `QUIC_VERSION_ETQ1` 的对端集合，条目过期前改用旧版 v1 拨号。
     pub(crate) legacy_version_peers: Arc<ExpiringSet<PeerId>>,
 }
 
@@ -291,9 +280,7 @@ impl NatDstQuicConnector {
                     if let Some(ConnectionError::VersionMismatch) =
                         ret.as_ref().err().and_then(|e| e.downcast_ref())
                     {
-                        // Remote only supports legacy version 1; remember it
-                        // so later connects skip the rejected version for a
-                        // while.
+                        // 对端仅支持旧版 v1，短期内记录以便后续连接直接跳过 ETQ1。
                         legacy_version_peers.insert(dst_peer, LEGACY_VERSION_TTL);
                     }
                     ret
@@ -428,7 +415,7 @@ impl QuicProxyRole {
     }
 }
 
-// Send to peers packets received from the QUIC endpoint
+/// 将 QUIC 端点发出的数据包封装并转发到对端。
 #[derive(Debug)]
 struct QuicPacketSender {
     datagrams: Sender<WrappedTransportDatagram>,
@@ -707,10 +694,8 @@ impl QuicProxy {
             Arc::new(socket),
             default_runtime().unwrap(),
         )
-        .unwrap(); // TODO: maybe a different transport config
-        // Default stays on legacy version 1; ETQ1 is negotiated per attempt in
-        // NatDstQuicConnector so that peers which only speak version 1 keep
-        // working.
+        .unwrap();
+        // 默认客户端配置保持旧版 v1；由 NatDstQuicConnector 按次尝试协商 ETQ1，确保仅支持 v1 的对端保持兼容。
         endpoint.set_default_client_config(client_config());
         self.endpoint = Some(endpoint.clone());
 
@@ -734,8 +719,9 @@ impl QuicProxy {
             self.source_connector = Some(NatDstQuicConnector {
                 endpoint: endpoint.clone(),
                 conn_map: Cache::builder()
-                    .max_capacity(u8::MAX.into()) // cf. quinn transport config (max_concurrent_bidi_streams)
-                    .time_to_idle(Duration::from_secs(600)) // cf. quinn transport config (max_idle_timeout)
+                    // 与 quinn 传输配置中的 max_concurrent_bidi_streams 和 max_idle_timeout 保持一致。
+                    .max_capacity(u8::MAX.into())
+                    .time_to_idle(Duration::from_secs(600))
                     .build(),
                 legacy_version_peers: Arc::new(ExpiringSet::default()),
             });

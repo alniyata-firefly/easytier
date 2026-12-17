@@ -12,7 +12,7 @@ const FEEDBACK: u8 = SOURCE | 1;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
 pub(super) const FEEDBACK_SIZE: usize = 14;
-// Keep native TUN reservation tied to the largest expansion of a peer packet.
+// 确保原生 TUN 头部预留与单个节点包的最大 FEC 封装膨胀量一致。
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,16 +32,11 @@ pub(super) struct FecFeedback {
     pub sample_count: u8,
 }
 
-/// Both plain peer packets and independent FEC frames put their discriminator
-/// at byte 8 of the tunnel payload. For plain packets this is packet_type:
-/// values 0..63 are reserved for that namespace. FEC uses the high two bits,
-/// without adding a second peer header or changing the UDP transport header.
+/// 普通节点包与独立 FEC 帧均将类型判别字节置于隧道载荷第 8 字节：普通包占用 0..63，
+/// FEC 占用高两位，从而无需叠加第二层节点头或修改 UDP 传输头。
 ///
-/// This offset is intentional. The first eight bytes of a plain packet are
-/// arbitrary peer IDs, so a type in an eight-byte prefix would be ambiguous.
-/// A nine-byte source prefix puts its type in the shared discriminator slot.
-/// Classification must not switch with negotiation state: a FEC frame can
-/// overtake the final handshake, and a plain packet can arrive after activation.
+/// 第 8 字节偏移不可随意更改：普通包前 8 字节为任意对端 ID，若放在 8 字节前缀内会产生歧义；
+/// 9 字节源头恰好把判别位对齐到共享槽位。分类逻辑不得依赖协商状态，以兼容乱序到达的 FEC 帧与普通包。
 pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
     let Some(&kind) = packet.tunnel_payload().get(KIND_OFFSET) else {
         return FrameKind::Invalid;
@@ -56,10 +51,8 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
 }
 
 pub(super) fn eligible_peer(peer: &[u8]) -> bool {
-    // The original peer length describes the uncompressed payload, and is not
-    // necessarily its wire length after compression or encryption.
-    // This is the receive format's capability, not the local send policy.
-    // KCP and QUIC participation is selected separately during negotiation.
+    // 节点包头中的 len 字段表示未压缩载荷长度，压缩或加密后可能与线缆长度不同。
+    // 此处仅表示接收格式支持编码的报文类型，KCP/QUIC 实际是否参与由协商策略决定。
     (PEER_MANAGER_HEADER_SIZE..=u16::MAX as usize).contains(&peer.len())
         && [
             PacketType::Data as u8,

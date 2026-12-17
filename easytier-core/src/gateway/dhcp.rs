@@ -22,8 +22,7 @@ pub enum DhcpDecision<I = Ipv4Inet> {
     },
 }
 
-// Give an already-addressed peer time to announce its subnet before a fresh
-// network's first node falls back to the bootstrap subnet.
+// 在新网络的首个节点回退到引导网段前，为已有地址的对端预留通告子网的等待轮次。
 const BOOTSTRAP_WAIT_ROUNDS: u32 = 2;
 
 #[derive(Debug)]
@@ -143,8 +142,7 @@ impl DhcpAllocator<Ipv4Inet> {
             |subnet, retry| {
                 let first = u32::from(subnet.first_address());
                 let span = u32::from(subnet.last_address()) - first;
-                // Spread simultaneous bootstrap allocations and conflict retries across
-                // the subnet. Existing route announcements still detect collisions.
+                // 在同时启动或冲突重试时将地址分散到整个子网，已有路由通告仍负责检测冲突。
                 let offset = if span > 1 && (used.is_empty() || retry) {
                     rng.gen_range(1..span)
                 } else {
@@ -153,8 +151,10 @@ impl DhcpAllocator<Ipv4Inet> {
                 (offset..span).chain(1..offset).find_map(|offset| {
                     let candidate =
                         Ipv4Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    (!used.iter().any(|peer| peer.address() == candidate.address()))
-                        .then_some(candidate)
+                    (!used
+                        .iter()
+                        .any(|peer| peer.address() == candidate.address()))
+                    .then_some(candidate)
                 })
             },
         )
@@ -190,11 +190,9 @@ impl DhcpAllocator<Ipv6Inet> {
                 if span <= 1 {
                     return None;
                 }
-                // Reserve the subnet endpoints. In particular, older EasyTier peers
-                // flood packets addressed to the last address of an IPv6 subnet.
+                // 保留子网首尾地址；旧版 EasyTier 会将发往 IPv6 子网末尾地址的数据包视为广播泛洪。
                 let mut offset = rng.gen_range(1..span);
-                // There can be at most used_ips.len() occupied candidates. This
-                // bound avoids ever walking an entire IPv6 subnet.
+                // 已占用地址至多有 used_ips.len() 个，限定探测次数以避免遍历整个 IPv6 子网。
                 for _ in 0..(used_ips.len() as u128 + 1).min(span - 1) {
                     let candidate =
                         Ipv6Inet::new((first + offset).into(), subnet.network_length()).ok()?;
@@ -257,8 +255,7 @@ impl DhcpRouteSource for PeerManagerCore {
 pub trait DhcpHost: Send + Sync + 'static {
     fn take_interface_closed(&self) -> bool;
 
-    /// Only enabled DHCP families are supplied. The Host merges static addresses
-    /// when configuring its interface, without publishing those static snapshots.
+    /// 仅传入已启用的 DHCP 地址族；宿主配置接口时自行合并静态地址，但不对外发布静态地址快照。
     async fn apply_dhcp(&self, next: DhcpAddresses) -> DhcpApplyOutcome;
 
     fn publish_dhcp(&self, _previous: DhcpAddresses, _actual: DhcpAddresses) {}
@@ -427,7 +424,7 @@ impl DhcpService {
             if previous == next && !state.needs_apply && !interface_closed {
                 return snapshot.has_routes;
             }
-            // Also retain the retry on cancellation while awaiting the Host.
+            // 等待宿主应用期间若任务被取消，保持待应用标记以便下轮重试。
             state.needs_apply = true;
             (previous, next, state.ipv4.is_some(), state.ipv6.is_some())
         };

@@ -5,7 +5,7 @@ use easytier_proto::common::TunnelInfo;
 
 use crate::rpc::standalone::RpcServerHook;
 
-/// Restricts the process-level management endpoint to configured client CIDRs.
+/// 按配置的客户端网段白名单限制进程级管理 RPC 端点的访问。
 pub struct ManagementRpcServerHook {
     whitelist: Vec<IpCidr>,
 }

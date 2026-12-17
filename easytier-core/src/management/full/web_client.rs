@@ -32,7 +32,7 @@ use super::{LoggerControl, register_management_rpc};
 
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const AUTH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-// Keep retry ownership in this loop when transport or protocol handshakes stall.
+// 当传输或协议握手卡住时，由本循环统一超时并接管重试。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const FEATURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const PROTOCOL_STAGGER_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
@@ -126,7 +126,10 @@ fn strip_ws_trailing_token_segment(url: &mut Url) {
 }
 
 fn decode_last_path_segment(url: &Url) -> anyhow::Result<Option<String>> {
-    let Some(segment) = url.path_segments().and_then(|mut segments| segments.next_back()) else {
+    let Some(segment) = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+    else {
         return Ok(None);
     };
     if segment.is_empty() {
@@ -199,7 +202,7 @@ fn parse_single_endpoint(
     Ok(ConfigServerEndpoint { connect_url, token })
 }
 
-/// Normalized config-server endpoint and authentication token.
+/// 归一化后的配置服务端点与认证令牌。
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigServerEndpoint {
     connect_url: Url,
@@ -237,7 +240,7 @@ impl ConfigServerEndpoint {
     }
 }
 
-/// Ordered list of normalized config-server endpoints sharing one authentication token.
+/// 共享同一认证令牌的有序配置服务端点列表。
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigServerEndpoints {
     connect_urls: Vec<Url>,
@@ -376,7 +379,7 @@ impl ConnectionState {
     }
 
     fn transport_state(&self, state: WebClientConnectionState) {
-        // A redial must not hide a known authentication failure from a polling UI.
+        // 重连不得覆盖已明确的鉴权拒绝/待审批状态，避免轮询 UI 丢失失败提示。
         if !self.has_auth_decision() {
             self.set(state);
         }
@@ -395,8 +398,7 @@ impl ConnectionState {
             Some(HeartbeatAuthState::Rejected) => WebClientConnectionState::Rejected,
             Some(HeartbeatAuthState::PendingApproval) => WebClientConnectionState::PendingApproval,
             _ => {
-                // Older servers acknowledge heartbeats before asynchronous validation.
-                // An acknowledgement without an auth result cannot prove authorization.
+                // 旧版服务端会在异步鉴权前先应答心跳，未返回鉴权结果时无法确认已授权。
                 self.set(WebClientConnectionState::Unknown);
                 return true;
             }
@@ -501,7 +503,7 @@ struct WebClientController {
     connection_state: ConnectionState,
 }
 
-/// Portable config-server client. Hosts only supply identity and adapters.
+/// 跨平台配置服务客户端，宿主仅需提供设备身份与适配器实现。
 pub struct WebClient<F> {
     _controller: Arc<WebClientController>,
     _tasks: AbortOnDropHandle<()>,
@@ -591,8 +593,7 @@ impl<F> WebClient<F> {
         }
     }
 
-    /// Legacy liveness check. Older servers do not report authorization, so callers
-    /// that display authentication status must inspect `connection_state` instead.
+    /// 旧版连通性检查；旧服务端不上报授权状态，需要展示鉴权结果的调用方应读取 `connection_state`。
     pub fn is_connected(&self) -> bool {
         matches!(
             self.connection_state(),
@@ -612,8 +613,7 @@ async fn establish_session_on_connector(
     let scheme = connector.remote_url().scheme().to_owned();
     let connection = connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await?;
 
-    // Fast single-connection Noise_NK authenticated handshake when a controller
-    // static public key is pinned: 1 RTT, zero GetFeature probe, zero downgrade.
+    // 固定控制器静态公钥时直接执行单连接 Noise_NK 认证握手：1 RTT、免 GetFeature 探测且禁止降级。
     if let Some(server_pubkey) = controller.config.server_public_key {
         anyhow::ensure!(
             web_security::web_secure_tunnel_supported(),
@@ -631,8 +631,7 @@ async fn establish_session_on_connector(
         return Ok(WebClientSession::new(connection, controller));
     }
 
-    // Single-connection direct Noise_NN handshake: eliminates the 2-RTT
-    // GetFeature plaintext probe and zombie probe session on modern easytier-web.
+    // 直连单连接 Noise_NN 握手：避免对新版 easytier-web 发起 2-RTT 明文 GetFeature 探测及残留探测会话。
     if controller.config.direct_secure_handshake && web_security::web_secure_tunnel_supported() {
         let connection = time::timeout(
             CONNECT_TIMEOUT,
@@ -673,10 +672,15 @@ async fn establish_session_on_connector(
     if support_encryption && web_security::web_secure_tunnel_supported() {
         drop(session);
         let connection = connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await?;
-        let connection = time::timeout(CONNECT_TIMEOUT, web_security::upgrade_client_tunnel(connection))
-            .await
-            .map_err(|_| anyhow::anyhow!("config-server secure handshake timed out on {scheme}"))?
-            .map_err(|error| anyhow::anyhow!("config-server secure handshake failed on {scheme}: {error}"))?;
+        let connection = time::timeout(
+            CONNECT_TIMEOUT,
+            web_security::upgrade_client_tunnel(connection),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("config-server secure handshake timed out on {scheme}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("config-server secure handshake failed on {scheme}: {error}")
+        })?;
         return Ok(WebClientSession::new(connection, controller));
     }
 
@@ -716,22 +720,21 @@ async fn race_config_server_connectors(
     let mut race_set: JoinSet<anyhow::Result<(usize, WebClientSession)>> = JoinSet::new();
     let mut last_error: Option<anyhow::Error> = None;
 
-    let spawn_branch =
-        |race_set: &mut JoinSet<anyhow::Result<(usize, WebClientSession)>>, idx: usize| {
-            let connector = connectors[idx].clone();
-            let controller = controller.clone();
-            race_set.spawn(async move {
-                let session = establish_session_on_connector(connector, controller).await?;
-                Ok((idx, session))
-            });
-        };
+    let spawn_branch = |race_set: &mut JoinSet<anyhow::Result<(usize, WebClientSession)>>,
+                        idx: usize| {
+        let connector = connectors[idx].clone();
+        let controller = controller.clone();
+        race_set.spawn(async move {
+            let session = establish_session_on_connector(connector, controller).await?;
+            Ok((idx, session))
+        });
+    };
 
     spawn_branch(&mut race_set, order[next_pos]);
     next_pos += 1;
 
     let winner = loop {
-        let can_stagger =
-            next_pos < order.len() && race_set.len() < MAX_CONCURRENT_PROTOCOL_DIALS;
+        let can_stagger = next_pos < order.len() && race_set.len() < MAX_CONCURRENT_PROTOCOL_DIALS;
         if can_stagger {
             tokio::select! {
                 _ = time::sleep(PROTOCOL_STAGGER_DELAY) => {
@@ -783,13 +786,13 @@ async fn race_config_server_connectors(
                 }
             }
         } else {
-            break Err(last_error
-                .unwrap_or_else(|| anyhow::anyhow!("all config-server endpoints failed")));
+            break Err(
+                last_error.unwrap_or_else(|| anyhow::anyhow!("all config-server endpoints failed"))
+            );
         }
     };
 
-    // Lifecycle barrier: ensure all losing tunnels and probe RPC managers are
-    // fully aborted and closed before the single winner sends its first Heartbeat.
+    // 生命周期屏障：在胜出连接发送首条心跳前，先终止并回收所有落选隧道与探测 RPC 管理器。
     race_set.abort_all();
     while race_set.join_next().await.is_some() {}
     winner
@@ -810,14 +813,15 @@ async fn web_client_routine(
             .connection_state
             .transport_state(WebClientConnectionState::Connecting);
 
-        // When the controller explicitly denied auth (Rejected / PendingApproval),
-        // retry only the sticky endpoint first so we do not hammer every backup
-        // protocol with a revoked or unapproved token; fall back to full race only
-        // if that sticky endpoint is no longer reachable.
+        // 当控制器明确拒绝鉴权（Rejected / PendingApproval）时，优先仅重试当前粘性端点，
+        // 避免携带已吊销或未审批令牌高频冲击全部备用协议；仅在粘性端点不可达时再回退全量竞速。
         let established = if controller.connection_state.has_auth_decision() && connectors.len() > 1
         {
-            match establish_session_on_connector(connectors[sticky_index].clone(), controller.clone())
-                .await
+            match establish_session_on_connector(
+                connectors[sticky_index].clone(),
+                controller.clone(),
+            )
+            .await
             {
                 Ok(session) => Ok((sticky_index, session)),
                 Err(sticky_error) => {
@@ -1288,10 +1292,9 @@ mod tests {
         assert_eq!(root_ws.token(), "team");
         assert_eq!(root_ws.connect_url().as_str(), "wss://example.com/");
 
-        let prefixed_ws = ConfigServerEndpoint::parse("wss://example.com/ws/team", |url| {
-            url.scheme() == "wss"
-        })
-        .unwrap();
+        let prefixed_ws =
+            ConfigServerEndpoint::parse("wss://example.com/ws/team", |url| url.scheme() == "wss")
+                .unwrap();
         assert_eq!(prefixed_ws.token(), "team");
         assert_eq!(prefixed_ws.connect_url().as_str(), "wss://example.com/ws");
 
@@ -1848,7 +1851,7 @@ mod tests {
     #[tokio::test]
     async fn single_connection_noise_nk_succeeds_and_wrong_pubkey_blocks_heartbeat() {
         use crate::tunnel::web_security::{
-            accept_or_upgrade_server_tunnel_with_key, WebServerStaticKeypair,
+            WebServerStaticKeypair, accept_or_upgrade_server_tunnel_with_key,
         };
 
         struct NoiseServerDialer {

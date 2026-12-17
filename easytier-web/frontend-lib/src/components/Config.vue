@@ -25,13 +25,11 @@ const props = withDefaults(defineProps<{
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
-  /// Hide the secure-mode switch and the temporary-credential entry; for
-  /// callers where secure mode is a network-level property managed
-  /// elsewhere.
+  // 隐藏安全模式开关与临时凭证入口（由上层网络统一管理安全模式时使用）。
   hideSecureMode?: boolean
-  /// Central members save their clients through the configuration owner.
+  // 中心化成员由配置持有者统一保存 VPN Portal 客户端列表。
   editVpnPortalClients?: boolean
-  /// A central member can inherit this network-wide preference.
+  // 中心化成员可继承该网络级 IPv6 偏好。
   networkDefaultPreferIpv6?: boolean
 }>(), { networkDefaultPreferIpv6: undefined })
 
@@ -44,11 +42,10 @@ const curNetwork = defineModel('curNetwork', {
   default: DEFAULT_NETWORK_CONFIG,
 })
 
-// --- network identity: shared secret (default) or admin-issued credential ---
+// 网络身份模式：共享密钥（默认）或管理员签发的临时凭证。
 const identityMode = ref<'secret' | 'credential'>('secret')
 
-// A pasted credential switches the form to credential mode; replacing the
-// whole config object (loading another network) re-derives the mode from it.
+// 粘贴凭证时自动切到凭证模式；整体替换配置对象（切换网络）时重新推导当前模式。
 watch(
   () => curNetwork.value.credential_secret,
   (secret) => {
@@ -71,8 +68,7 @@ const useCredentialMode = () => {
 }
 
 const useSecretMode = () => {
-  // Switching back is an explicit choice: drop the credential so saving
-  // uses the network secret instead of silently joining as the credential.
+  // 显式切回共享密钥模式时清空凭证，避免保存时仍按凭证身份加入网络。
   curNetwork.value.credential_secret = undefined
   identityMode.value = 'secret'
 }
@@ -177,7 +173,6 @@ const editingPortForwardData = ref();
 
 function openPortForwardEditor(index: number) {
   editingPortForwardIndex.value = index;
-  // deep copy
   editingPortForwardData.value = JSON.parse(JSON.stringify(curNetwork.value.port_forwards[index]));
   editingPortForward.value = true;
 }
@@ -224,7 +219,7 @@ function syncNormalizedNetwork(network: NetworkConfig | undefined): void {
   Object.assign(network, isCentralMemberConfig.value
     ? normalizeMemberNetworkConfig(network) : normalizeNetworkConfig(network))
   if (isCentralMemberConfig.value) {
-    // Object.assign cannot remove a previously present optional field.
+    // Object.assign 无法删除原对象上已存在的可选字段，需手动清理。
     if (network.prefer_ipv6 == null) delete network.prefer_ipv6
   }
   if (network.vpn_portal_config?.enabled !== false && network.vpn_portal_config
@@ -612,7 +607,7 @@ function removeVpnPortalClient(index: number) {
                     <label for="port_forwards">{{ t('port_forwards_help') }}</label>
                   </div>
                   <div v-for="(row, index) in curNetwork.port_forwards" :key="index" class="form-row">
-                    <!-- Wide screen view -->
+                    <!-- 宽屏视图 -->
                     <div v-if="!isCompact" class="flex gap-2 items-end">
                       <SelectButton v-model="row.proto" :options="portForwardProtocolOptions" :allow-empty="false" />
                       <div style="flex-grow: 4;">
@@ -640,7 +635,7 @@ function removeVpnPortalClient(index: number) {
                           rounded @click="removeRow(index, curNetwork.port_forwards)" />
                       </div>
                     </div>
-                    <!-- Small screen view -->
+                    <!-- 窄屏视图 -->
                     <div v-else class="flex justify-between items-center p-2 border-b">
                       <div class="min-w-0 break-all">
                         <span>{{ row.proto }}://{{ row.bind_ip }}:{{ row.bind_port }}/{{ row.dst_ip }}:{{ row.dst_port }}</span>

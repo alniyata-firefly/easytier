@@ -17,7 +17,7 @@ use super::{
 };
 
 pub fn router() -> Router<AppStateInner> {
-    let r = Router::new()
+    let protected_routes = Router::new()
         .route("/api/v1/auth/password", put(self::put::change_password))
         .route(
             "/api/v1/auth/check_login_status",
@@ -25,7 +25,7 @@ pub fn router() -> Router<AppStateInner> {
         )
         .route_layer(login_required!(Backend));
     Router::new()
-        .merge(r)
+        .merge(protected_routes)
         .route("/api/v1/auth/login", post(self::post::login))
         .route("/api/v1/auth/logout", post(self::get::logout))
         .route("/api/v1/auth/captcha", get(self::get::get_captcha))
@@ -42,17 +42,20 @@ mod put {
 
     pub async fn change_password(
         auth_session: AuthSession,
-        Json(req): Json<ChangePassword>,
+        Json(request): Json<ChangePassword>,
     ) -> Result<Json<Void>, HttpHandleError> {
-        if let Err(e) = auth_session
+        if let Err(error) = auth_session
             .backend()
-            .change_password(crate::restful::authed_user_id(&auth_session).await?, &req)
+            .change_password(
+                crate::restful::authed_user_id(&auth_session).await?,
+                &request,
+            )
             .await
         {
-            tracing::error!("Failed to change password: {:?}", e);
+            tracing::error!("Failed to change password: {:?}", error);
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json::from(other_error(format!("{:?}", e))),
+                Json::from(other_error(format!("{:?}", error))),
             ));
         }
 
@@ -77,9 +80,9 @@ mod post {
 
     pub async fn login(
         auth_session: AuthSession,
-        Json(creds): Json<Credentials>,
+        Json(credentials): Json<Credentials>,
     ) -> Result<Json<Void>, HttpHandleError> {
-        let user = match auth_session.authenticate(creds.clone()).await {
+        let user = match auth_session.authenticate(credentials.clone()).await {
             Ok(Some(user)) => user,
             Ok(None) => {
                 return Err((
@@ -87,18 +90,18 @@ mod post {
                     Json::from(other_error("Invalid credentials")),
                 ));
             }
-            Err(e) => {
+            Err(error) => {
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json::from(other_error(format!("{:?}", e))),
+                    Json::from(other_error(format!("{:?}", error))),
                 ));
             }
         };
 
-        if let Err(e) = auth_session.login(&user).await {
+        if let Err(error) = auth_session.login(&user).await {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json::from(other_error(format!("{:?}", e))),
+                Json::from(other_error(format!("{:?}", error))),
             ));
         }
 
@@ -109,9 +112,8 @@ mod post {
         Extension(feature_flags): Extension<Arc<FeatureFlags>>,
         auth_session: AuthSession,
         captcha_session: tower_sessions::Session,
-        Json(req): Json<RegisterNewUser>,
+        Json(request): Json<RegisterNewUser>,
     ) -> Result<Json<Void>, HttpHandleError> {
-        // Check if registration is disabled
         if feature_flags.disable_registration {
             tracing::warn!("Registration attempt blocked: registration is disabled");
             return Err((
@@ -120,19 +122,18 @@ mod post {
             ));
         }
 
-        // 调用CaptchaUtil的静态方法验证验证码是否正确
-        if !CaptchaUtil::ver(&req.captcha, &captcha_session).await {
+        if !CaptchaUtil::ver(&request.captcha, &captcha_session).await {
             return Err((
                 StatusCode::BAD_REQUEST,
-                other_error(format!("captcha verify error, input: {}", req.captcha)).into(),
+                other_error(format!("captcha verify error, input: {}", request.captcha)).into(),
             ));
         }
 
-        if let Err(e) = auth_session.backend().register_new_user(&req).await {
-            tracing::error!("Failed to register new user: {:?}", e);
+        if let Err(error) = auth_session.backend().register_new_user(&request).await {
+            tracing::error!("Failed to register new user: {:?}", error);
             return Err((
                 StatusCode::BAD_REQUEST,
-                other_error(format!("{:?}", e)).into(),
+                other_error(format!("{:?}", error)).into(),
             ));
         }
 
@@ -159,11 +160,11 @@ mod get {
     pub async fn logout(auth_session: AuthSession) -> Result<Json<Void>, HttpHandleError> {
         match auth_session.logout().await {
             Ok(_) => Ok(Json(Void::default())),
-            Err(e) => {
-                tracing::error!("Failed to logout: {:?}", e);
+            Err(error) => {
+                tracing::error!("Failed to logout: {:?}", error);
                 Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json::from(other_error(format!("{:?}", e))),
+                    Json::from(other_error(format!("{:?}", error))),
                 ))
             }
         }
@@ -173,9 +174,9 @@ mod get {
         let mut captcha: CaptchaUtil<SpecCaptcha> = CaptchaUtil::with_size_and_len(127, 48, 4);
         match captcha.out(&session).await {
             Ok(response) => Ok(response),
-            Err(e) => Err((
+            Err(error) => Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json::from(other_error(format!("{:?}", e))),
+                Json::from(other_error(format!("{:?}", error))),
             )),
         }
     }

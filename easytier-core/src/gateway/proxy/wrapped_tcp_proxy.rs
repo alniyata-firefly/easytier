@@ -27,10 +27,8 @@ pub trait WrappedTcpPeerGroupResolver: Send + Sync {
         None
     }
 
-    /// Returns `Some(true)` if `src_ip` is owned by `peer_id` (virtual IP or
-    /// advertised proxy CIDR), `Some(false)` if owned by another peer or
-    /// rejected, and `None` when peer route metadata is unavailable and
-    /// `src_ip` is not owned by another peer.
+    /// 若 `src_ip` 归属 `peer_id`（虚拟 IP 或其通告的代理网段）返回 `Some(true)`；
+    /// 若归属其他对端或被拒绝返回 `Some(false)`；若路由元数据暂不可用且未被其他对端占用则返回 `None`。
     async fn verify_peer_src_ip(&self, _peer_id: u32, _src_ip: &IpAddr) -> Option<bool> {
         None
     }
@@ -59,14 +57,15 @@ where
                 IpAddr::V4(v4) => info
                     .ipv4_addr
                     .is_some_and(|addr| std::net::Ipv4Addr::from(addr) == *v4),
-                IpAddr::V6(v6) => info
-                    .ipv6_addr
-                    .and_then(|inet| inet.address)
-                    .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6)
-                    || info
-                        .ipv6_public_addr_lease
+                IpAddr::V6(v6) => {
+                    info.ipv6_addr
                         .and_then(|inet| inet.address)
-                        .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6),
+                        .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6)
+                        || info
+                            .ipv6_public_addr_lease
+                            .and_then(|inet| inet.address)
+                            .is_some_and(|addr| std::net::Ipv6Addr::from(addr) == *v6)
+                }
             };
             if matches_virtual_ip {
                 return Some(true);
@@ -118,7 +117,10 @@ where
     let src_ip = request.src.ip();
     let dst_ip = mapped_dst.ip();
     let (src_groups, dst_groups) = if let Some(from_peer_id) = request.from_peer_id {
-        match group_resolver.verify_peer_src_ip(from_peer_id, &src_ip).await {
+        match group_resolver
+            .verify_peer_src_ip(from_peer_id, &src_ip)
+            .await
+        {
             Some(false) => {
                 anyhow::bail!(
                     "wrapped TCP proxy rejected spoofed src ip {src_ip} from peer {from_peer_id}"
@@ -232,7 +234,7 @@ where
     let is_syn = tcp_packet.syn() && !tcp_packet.ack();
 
     if is_syn {
-        // Own virtual IP traffic must stay local; it can never reach a peer.
+        // 发往本机虚拟 IP 的流量应留在本地，不得进入对端代理路径。
         if ctx.local_ipv4 == Some(dst_ip) {
             return false;
         }

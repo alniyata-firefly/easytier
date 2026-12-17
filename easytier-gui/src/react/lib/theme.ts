@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 
 export const clientThemeKey = 'easytier.client.theme';
 export const supportedThemes = ['system', 'light', 'dark'] as const;
-export type ThemeMode = typeof supportedThemes[number];
+export type ThemeMode = (typeof supportedThemes)[number];
+
 export const isThemeMode = (value: unknown): value is ThemeMode =>
   value === 'system' || value === 'light' || value === 'dark';
 
@@ -31,17 +32,19 @@ export function initTheme() {
   try {
     const saved = window.localStorage.getItem(clientThemeKey);
     if (isThemeMode(saved)) currentMode = saved;
-  } catch { /* Storage can be disabled. */ }
+  } catch {
+    // 浏览器可能禁用了本地存储。
+  }
   applyTheme(currentMode);
   if (typeof window.matchMedia === 'function') {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => {
+    const handleChange = () => {
       if (currentMode === 'system') {
         applyTheme(currentMode);
         listeners.forEach(listener => listener());
       }
     };
-    media.addEventListener?.('change', onChange);
+    media.addEventListener?.('change', handleChange);
   }
 }
 
@@ -53,7 +56,11 @@ export function getThemeMode(): ThemeMode {
 export function setThemeMode(mode: ThemeMode) {
   initTheme();
   currentMode = mode;
-  try { window.localStorage.setItem(clientThemeKey, mode); } catch { /* Storage can be disabled. */ }
+  try {
+    window.localStorage.setItem(clientThemeKey, mode);
+  } catch {
+    // 浏览器可能禁用了本地存储。
+  }
   applyTheme(mode);
   listeners.forEach(listener => listener());
 }
@@ -69,7 +76,9 @@ export function useTheme(): [ThemeMode, (mode: ThemeMode) => void] {
     const sync = () => setMode(currentMode);
     listeners.add(sync);
     sync();
-    return () => { listeners.delete(sync); };
+    return () => {
+      listeners.delete(sync);
+    };
   }, []);
   return [mode, setThemeMode];
 }

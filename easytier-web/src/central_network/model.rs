@@ -154,6 +154,8 @@ impl NetworkTransportSettings {
         if let Some(value) = &self.default_protocol {
             flags.default_protocol = value.clone();
         }
+        // 为兼容旧版对端，保留对已弃用字段 flags.tld_dns_zone 的同步写入。
+        #[allow(deprecated)]
         if let Some(value) = &self.tld_dns_zone {
             flags.tld_dns_zone = value.clone();
         }
@@ -261,9 +263,7 @@ pub struct NetworkMemberIntent {
     #[serde(default)]
     pub config_override: Option<NetworkConfig>,
     pub credential_id: Option<String>,
-    /// HMAC material for permanent administrator group proofs. Temporary
-    /// members authenticate their groups through their credential grant and
-    /// must leave this empty.
+    /// 永久管理员分组证明所用的 HMAC 密钥材料；临时成员通过凭据授权认证分组，须留空。
     pub acl_group_secret: Option<String>,
 }
 

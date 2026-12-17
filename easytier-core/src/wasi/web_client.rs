@@ -231,7 +231,7 @@ impl Handler for HostManagementHandler {
                     .config
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("config is required"))?;
-                let config = hosted_network_config(&network_config).gen_config()?;
+                let config = hosted_network_config(network_config).gen_config()?;
                 let instance_id = request
                     .inst_id
                     .map(Into::into)

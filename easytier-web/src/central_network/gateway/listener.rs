@@ -1,4 +1,4 @@
-//! Routes Gateway peers away from the ordinary Web configuration listener.
+//! 将网关对端连接从普通 Web 配置监听器中分流路由。
 
 use std::{sync::Arc, time::Duration};
 
@@ -71,8 +71,7 @@ impl<L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static> SocketListener
             {
                 let mut inner = self.inner.take().expect("idle listener");
                 self.local_info = Some((inner.local_url(), inner.connection_counter()));
-                // WebSocket acceptance includes its HTTP upgrade. Preserve
-                // this future across other completions and accept() returns.
+                // WebSocket 接入包含 HTTP 协议升级，需在其他分支完成或 accept 返回期间保留该 Future。
                 self.accepting = Some(
                     async move {
                         let accepted = inner.accept().await;
@@ -134,7 +133,7 @@ impl<L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static> SocketListener
     }
 }
 
-/// Routing decision for a connection accepted on the shared Web listener.
+/// 共享 Web 监听器上已接入连接的路由判定结果。
 enum AcceptedTunnelRoute {
     Peer(Box<dyn Tunnel>, String),
     Web(Box<dyn Tunnel>),
@@ -188,10 +187,9 @@ fn is_peer_handshake_first_packet(packet: &ZCPacket) -> bool {
     })
 }
 
-/// Classify a shared listener connection without upgrading its Web transport.
-/// The first packet is replayed so the ordinary Web accept path performs the
-/// Noise handshake exactly once. Idle connections are closed at the routing
-/// timeout so they cannot block the serial Web handshake path.
+/// 在不升级 Web 传输的前提下对共享监听器连接进行分流。
+/// 首包会被重放，确保普通 Web 接入路径仅执行一次 Noise 握手；
+/// 空闲连接会在路由超时后关闭，防止阻塞串行的 Web 握手路径。
 async fn accept_demux_server_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<AcceptedTunnelRoute, TunnelError> {

@@ -1,4 +1,4 @@
-//! Local IP flow metadata for unfragmented TCP and UDP packets.
+//! 面向未分片 TCP 与 UDP 报文的本地 IP 流元数据。
 
 use std::{
     hash::{BuildHasher, RandomState},
@@ -19,8 +19,8 @@ pub struct FlowKey {
     pub protocol: u8,
 }
 
-/// Process-local correlation token, not a unique identifier or a wire field.
-/// Each peer independently hashes this token into its binding table.
+/// 进程内流关联令牌，并非全局唯一标识，也不进入线缆协议字段。
+/// 每个节点独立将该令牌哈希到自身的流绑定表中。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FlowHash(NonZeroU64);
 
@@ -47,7 +47,7 @@ pub(crate) fn parse_flow_hash(packet: &ZCPacket) -> Option<FlowHash> {
 
 fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
     let parsed = parse_ip_packet(packet.payload())?;
-    // Skip every actual fragment, including the first one with ports.
+    // 跳过所有分片报文（含携带端口的首片）。
     if parsed.is_fragment || !parsed.has_valid_length {
         return None;
     }

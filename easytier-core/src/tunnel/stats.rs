@@ -47,11 +47,8 @@ impl WindowLatency {
         if prev_count > 0 {
             let delta = latency_us.abs_diff(prev_sample);
             let prev_jitter = self.jitter_us.load(Relaxed);
-            // RFC 3550-style EWMA jitter: J <- J + (|D| - J) / 4
-            let next_jitter = prev_jitter
-                .saturating_mul(3)
-                .saturating_add(delta)
-                / 4;
+            // RFC 3550 风格 EWMA 抖动估算：J <- J + (|D| - J) / 4
+            let next_jitter = prev_jitter.saturating_mul(3).saturating_add(delta) / 4;
             self.jitter_us.store(next_jitter, Relaxed);
         }
 

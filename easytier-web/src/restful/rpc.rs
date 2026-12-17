@@ -199,10 +199,10 @@ pub(crate) async fn handle_proxy_rpc_by_session(
     }
 
     match resp {
-        Ok(v) => Ok(Json(v)),
-        Err(e) => Err((
+        Ok(value) => Ok(Json(value)),
+        Err(error) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            other_error(format!("RPC Error: {:?}", e)).into(),
+            other_error(format!("RPC Error: {:?}", error)).into(),
         )),
     }
 }
@@ -248,8 +248,7 @@ async fn ensure_instance_mutation_allowed(
         Some(instance_identifier::Selector::InstanceSelector(selector))
             if selector.name.is_some() =>
         {
-            // Resolve names on the same session that receives the mutation:
-            // the desired network name may differ from the running instance.
+            // 在将要执行变更的同一会话上解析实例名称，因为期望网络名可能与运行中实例不同。
             let response = client
                 .get_config(BaseController::default(), GetConfigRequest { instance })
                 .await
@@ -278,7 +277,7 @@ async fn ensure_instance_mutation_allowed(
     {
         return Err(super::network::central_ownership_conflict());
     }
-    // Pin the authorized instance so a concurrent rename cannot retarget it.
+    // 锁定已通过鉴权的实例 ID，防止并发重命名将变更重定向到受管实例。
     req.payload["instance"] = serde_json::json!(InstanceIdentifier {
         selector: Some(instance_identifier::Selector::Id(instance_id.into())),
     });
@@ -422,7 +421,7 @@ pub async fn handle_proxy_rpc(
         .ok_or((StatusCode::UNAUTHORIZED, other_error("Unauthorized").into()))?
         .id();
 
-    let _mutation = if proxy_rpc_mutates_runtime_config(&req.service_name, &req.method_name) {
+    let mutation_guard = if proxy_rpc_mutates_runtime_config(&req.service_name, &req.method_name) {
         Some(network_service.lock_mutations().await)
     } else {
         None
@@ -439,7 +438,7 @@ pub async fn handle_proxy_rpc(
             other_error("device management access is no longer authorized").into(),
         ));
     }
-    if _mutation.is_some() {
+    if mutation_guard.is_some() {
         let central = network_service
             .db
             .central_owned_runtime_configs(user_id, machine_id)
@@ -531,7 +530,7 @@ async fn handle_prometheus_stats_internal(
     prometheus_stats_for_session(session.as_ref(), instance_id).await
 }
 
-/// Internal proxy-rpc handler: no AuthSession, resolves the active session by machine_id.
+/// 内部令牌鉴权的代理 RPC 处理器：不依赖浏览器会话，按 user_id 与 machine_id 解析活跃会话。
 pub async fn handle_proxy_rpc_internal(
     State(client_mgr): AppState,
     Path((user_id, machine_id)): Path<(UserIdInDb, uuid::Uuid)>,
@@ -919,7 +918,10 @@ mod tests {
             ("api.manage.WebClientService", "delete_network_instance"),
             ("api.manage.WebClientService", "stop_network_instance"),
             ("api.manage.WebClientService", "StopNetworkInstance"),
-            ("api.manage.WebClientService", "save_network_instance_config"),
+            (
+                "api.manage.WebClientService",
+                "save_network_instance_config",
+            ),
             ("api.manage.WebClientService", "SaveNetworkInstanceConfig"),
             ("api.config.ConfigRpcService", "PatchConfig"),
             (

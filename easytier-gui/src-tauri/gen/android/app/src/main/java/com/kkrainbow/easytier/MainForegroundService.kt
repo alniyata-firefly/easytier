@@ -1,4 +1,5 @@
 package com.kkrainbow.easytier
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -6,14 +7,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
 import android.util.Log
+import androidx.core.app.NotificationCompat
 
 class MainForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "easytier_channel"
         const val NOTIFICATION_ID = 1355
-        // You can add more constants if needed
     }
 
     override fun onCreate() {
@@ -52,14 +52,14 @@ class MainForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          try {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "easytier notice",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "easytier notice",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+                val manager = getSystemService(NotificationManager::class.java)
+                manager?.createNotificationChannel(channel)
             } catch (e: Exception) {
                 Log.e("MainForegroundService", "Failed to create notification channel", e)
             }

@@ -1,4 +1,4 @@
-//! Control endpoints borrowed from the Web-owned UDP listeners.
+//! 借用自 Web 持有的 UDP 监听器的控制端点集合。
 
 use std::{
     net::Ipv4Addr,
@@ -20,12 +20,12 @@ fn normalize_udp_control_url(actual_url: &Url) -> Option<Url> {
     let mut normalized = actual_url.clone();
     match actual_url.host()? {
         Host::Ipv4(_) => {}
-        Host::Ipv6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                normalized.set_ip_host(std::net::IpAddr::V4(v4)).ok()?;
+        Host::Ipv6(ipv6) => {
+            if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+                normalized.set_ip_host(std::net::IpAddr::V4(ipv4)).ok()?;
             }
         }
-        // UDP is a non-special URL scheme; IPv4 literals are Domain hosts.
+        // UDP 属于非特殊 URL 协议，IPv4 字面量会被解析为 Domain 主机名。
         Host::Domain(host) => {
             host.parse::<Ipv4Addr>().ok()?;
         }

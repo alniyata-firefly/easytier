@@ -88,13 +88,11 @@ async function applyModeSettings(requestedMode: Mode) {
       severity: 'error', summary: t('error'),
       detail: t(hasConfigServer ? 'config-server.connection_failed' : 'mode.apply_failed'), life: 10000,
     })
-    // A backend error can contain the full management URL. Never log it or the
-    // mode objects, which include the device management token.
+    // 后端报错可能包含完整管理地址，严禁打印错误体或含设备管理令牌的 mode 对象。
     console.error('Failed to apply client settings')
     if (currentMode.value.mode === 'service' && error instanceof ServiceConfigurationError
       && (error.restoredStatus === 'Stopped' || error.restoredStatus === 'NotInstalled')) {
-      // A previously stopped or absent service must stay that way after rollback.
-      // initWithMode here would start it or recreate a service the user removed.
+      // 回滚后需保持原先已停止或未安装的服务状态，避免调用 initWithMode 误启动或重建服务。
       manualDisconnect.value = true
       clientRunning.value = false
     } else {
@@ -182,7 +180,7 @@ async function initWithMode(mode: Mode) {
       manualDisconnect.value = true
       await setServiceStatus(false)
       serviceStatus = await getServiceStatus()
-      for (let i = 0; i < 10; i++) { // macOS takes a while to stop the service
+      for (let i = 0; i < 10; i++) { // macOS 停止系统服务需要一定等待时间。
         if (serviceStatus === "Stopped") {
           break;
         }
@@ -425,7 +423,7 @@ onMounted(async () => {
     try {
       clientRunning.value = await isClientRunning()
       if (clientRunning.value) {
-        // Recover warnings even if a lifecycle event was missed during UI attachment.
+        // 即使界面挂载期间漏掉生命周期事件，也通过轮询补齐管理端告警。
         const status = await getManagementStatus().catch(() => undefined)
         if (status) reportManagementWarning(status.last_outcome)
       }
@@ -473,7 +471,6 @@ const log_menu_items_popup: Ref<MenuItem[]> = ref([
     label: () => t('logging_open_dir'),
     icon: 'pi pi-folder-open',
     command: async () => {
-      // console.log('open log dir', await getLogDirPath())
       await open(await getLogDirPath())
     },
     visible: () => type() !== 'android',
@@ -526,7 +523,7 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     key: 'logging_menu',
     label: () => t('logging'),
     icon: 'pi pi-file',
-    items: [], // Keep this to show it's a parent menu
+    items: [], // 保留空子项数组以作为父级菜单展示。
   },
   {
     label: () => t('about.title'),
@@ -589,8 +586,7 @@ async function saveConfigServer() {
     configServerDialogVisible.value = false
     return;
   }
-  // Background reconnects can refresh editingMode while the confirmation is
-  // open. Apply the exact draft the user submitted, rather than that mutable ref.
+  // 确认弹窗打开期间后台重连可能刷新 editingMode，此处锁定用户提交时的草稿快照。
   const requestedMode: Mode = JSON.parse(JSON.stringify(editingMode.value))
   if (editingMode.value.mode === 'service') {
     const confirmed = await new Promise<boolean>((resolve) => {
@@ -734,10 +730,4 @@ body {
 .p-select-overlay {
   max-width: calc(100% - 2rem);
 }
-
-/*
-
-.p-tabview-panel {
-  height: 100%;
-} */
 </style>

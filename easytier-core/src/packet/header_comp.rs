@@ -1,9 +1,8 @@
-//! Lightweight RFC 5795 U-mode inspired L3/L4 header compression for EasyTier tunnels.
+//! 受 RFC 5795 U-mode 启发的轻量级隧道 L3/L4 头部压缩实现。
 //!
-//! Compresses unfragmented IPv4/IPv6 + UDP (full L3+L4) and IPv4/IPv6 + TCP (L3 only,
-//! preserving TCP options/flags/seq/ack verbatim) after capability negotiation
-//! (`header-comp-v1`). Sends redundant Initialization/Refresh (IR) packets with
-//! per-CID generation tags so packet loss and reordering never corrupt headers.
+//! 在协商支持 `header-comp-v1` 后，对未分片 IPv4/IPv6 + UDP 报文执行完整 L3+L4 头部压缩，
+//! 对 IPv4/IPv6 + TCP 报文仅压缩 L3 头部以原样保留 TCP 选项/标志/序号/确认号。
+//! 通过冗余发送带每 CID 代次标记（epoch）的初始化/刷新（IR）包，确保丢包与乱序下不会破坏头部还原。
 
 use std::sync::LazyLock;
 
@@ -70,9 +69,9 @@ impl HeaderTemplate {
 
     pub(crate) fn dynamic_len(self) -> usize {
         match self {
-            Self::Ipv4Udp { .. } => 4, // ip_id (2) + udp_checksum (2)
-            Self::Ipv6Udp { .. } => 2, // udp_checksum (2)
-            Self::Ipv4Tcp { .. } => 2, // ip_id (2)
+            Self::Ipv4Udp { .. } => 4, // IP 标识（2 字节）+ UDP 校验和（2 字节）
+            Self::Ipv6Udp { .. } => 2, // UDP 校验和（2 字节）
+            Self::Ipv4Tcp { .. } => 2, // IP 标识（2 字节）
             Self::Ipv6Tcp { .. } => 0,
         }
     }
@@ -126,7 +125,7 @@ impl HeaderTemplate {
         ((h ^ (h >> 32)) as usize % CONTEXT_SLOTS) as u8
     }
 
-    /// Parse an unfragmented IPv4/IPv6 UDP/TCP packet into (template, dynamic_bytes, inner_payload).
+    /// 解析未分片的 IPv4/IPv6 UDP/TCP 报文，返回 `(头部模板, 动态字段, 动态字段长度, 内层载荷)`。
     pub(crate) fn extract(pkt: &[u8]) -> Option<(Self, [u8; 4], usize, &[u8])> {
         let first = *pkt.first()?;
         match first >> 4 {
@@ -139,7 +138,7 @@ impl HeaderTemplate {
                     return None;
                 }
                 let flags_frag_u16 = u16::from_be_bytes([pkt[6], pkt[7]]);
-                // Skip fragmented packets (MF bit or non-zero fragment offset).
+                // 跳过分片报文（MF 标志位或非零分片偏移）。
                 if (flags_frag_u16 & 0x3fff) != 0 {
                     return None;
                 }
@@ -158,7 +157,7 @@ impl HeaderTemplate {
                         }
                         dyn_bytes[2] = pkt[26];
                         dyn_bytes[3] = pkt[27];
-                        let tpl = Self::Ipv4Udp {
+                        let template = Self::Ipv4Udp {
                             ver_ihl: pkt[0],
                             dscp_ecn: pkt[1],
                             flags_frag: [pkt[6], pkt[7]],
@@ -168,13 +167,13 @@ impl HeaderTemplate {
                             src_port: [pkt[20], pkt[21]],
                             dst_port: [pkt[22], pkt[23]],
                         };
-                        Some((tpl, dyn_bytes, 4, &pkt[28..]))
+                        Some((template, dyn_bytes, 4, &pkt[28..]))
                     }
                     6 => {
                         if pkt.len() < 40 {
                             return None;
                         }
-                        let tpl = Self::Ipv4Tcp {
+                        let template = Self::Ipv4Tcp {
                             ver_ihl: pkt[0],
                             dscp_ecn: pkt[1],
                             flags_frag: [pkt[6], pkt[7]],
@@ -182,7 +181,7 @@ impl HeaderTemplate {
                             src_ip: [pkt[12], pkt[13], pkt[14], pkt[15]],
                             dst_ip: [pkt[16], pkt[17], pkt[18], pkt[19]],
                         };
-                        Some((tpl, dyn_bytes, 2, &pkt[20..]))
+                        Some((template, dyn_bytes, 2, &pkt[20..]))
                     }
                     _ => None,
                 }
@@ -212,7 +211,7 @@ impl HeaderTemplate {
                         let mut dyn_bytes = [0u8; 4];
                         dyn_bytes[0] = pkt[46];
                         dyn_bytes[1] = pkt[47];
-                        let tpl = Self::Ipv6Udp {
+                        let template = Self::Ipv6Udp {
                             ver_tc_fl,
                             hop_limit,
                             src_ip,
@@ -220,19 +219,19 @@ impl HeaderTemplate {
                             src_port: [pkt[40], pkt[41]],
                             dst_port: [pkt[42], pkt[43]],
                         };
-                        Some((tpl, dyn_bytes, 2, &pkt[48..]))
+                        Some((template, dyn_bytes, 2, &pkt[48..]))
                     }
                     6 => {
                         if pkt.len() < 60 {
                             return None;
                         }
-                        let tpl = Self::Ipv6Tcp {
+                        let template = Self::Ipv6Tcp {
                             ver_tc_fl,
                             hop_limit,
                             src_ip,
                             dst_ip,
                         };
-                        Some((tpl, [0u8; 4], 0, &pkt[40..]))
+                        Some((template, [0u8; 4], 0, &pkt[40..]))
                     }
                     _ => None,
                 }
@@ -359,21 +358,11 @@ fn ipv4_header_checksum(hdr: &[u8; 20]) -> u16 {
     !(sum as u16)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct TxSlot {
     template: Option<HeaderTemplate>,
     epoch: u8,
     sent: u32,
-}
-
-impl Default for TxSlot {
-    fn default() -> Self {
-        Self {
-            template: None,
-            epoch: 0,
-            sent: 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -439,13 +428,13 @@ impl HeaderCompTables {
         dst_peer_id: PeerId,
         pkt: &'a [u8],
     ) -> Option<HeaderCompDecision<'a>> {
-        let (tpl, dyn_bytes, dyn_len, inner) = HeaderTemplate::extract(pkt)?;
-        let cid = tpl.slot_index();
+        let (template, dyn_bytes, dyn_len, inner) = HeaderTemplate::extract(pkt)?;
+        let cid = template.slot_index();
         let entry = self.tx.entry((from_peer_id, dst_peer_id)).or_default();
         let mut table = entry.lock();
         let slot = &mut table.slots[cid as usize];
-        if slot.template != Some(tpl) {
-            slot.template = Some(tpl);
+        if slot.template != Some(template) {
+            slot.template = Some(template);
             slot.epoch = slot.epoch.wrapping_add(1);
             slot.sent = 0;
         }
@@ -478,13 +467,13 @@ impl HeaderCompTables {
         if usize::from(cid) >= CONTEXT_SLOTS {
             return false;
         }
-        let Some((tpl, _, _, _)) = HeaderTemplate::extract(full_pkt) else {
+        let Some((template, _, _, _)) = HeaderTemplate::extract(full_pkt) else {
             return false;
         };
         let entry = self.rx.entry((from_peer_id, to_peer_id)).or_default();
         let mut table = entry.lock();
         table.slots[cid as usize] = RxSlot {
-            template: Some(tpl),
+            template: Some(template),
             epoch,
         };
         true

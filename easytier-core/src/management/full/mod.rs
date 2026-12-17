@@ -78,7 +78,7 @@ pub fn config_source_to_rpc(source: ConfigSource) -> i32 {
     }
 }
 
-/// Registers the complete process-level management surface once.
+/// 注册完整的进程级管理 RPC 服务集。
 #[cfg(feature = "management")]
 pub fn register_management_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,
@@ -99,7 +99,7 @@ pub fn register_management_rpc<F, H>(
     );
 }
 
-/// Registers the compact reverse-RPC surface required by easytier-web.
+/// 注册 easytier-web 所需的精简反向 RPC 服务集。
 #[cfg(any(not(feature = "management"), test))]
 pub(crate) fn register_web_client_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,

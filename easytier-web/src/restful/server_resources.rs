@@ -1,4 +1,4 @@
-//! Resources of the Web process and its server, independent of managed Cores.
+//! Web 进程及其宿主机的资源监控接口，独立于受管 EasyTier 内核实例。
 
 use std::{
     convert::Infallible,
@@ -63,10 +63,8 @@ fn timed_response(snapshot: ServerResourcesResponse) -> TimedServerResourcesResp
 }
 
 pub(super) async fn is_admin(db: &Db, user_id: UserIdInDb) -> Result<bool, HttpHandleError> {
-    // Current SeaORM migrations seed the `admins` group. The obsolete SQL
-    // fixture's `superusers` name is not the live schema. Scope this join to
-    // the authenticated user; Backend::get_group_permissions currently lacks
-    // that filter and must not authorize global host observations.
+    // 当前 SeaORM 迁移初始化的管理员组名为 `admins`（旧 SQL 夹具中的 `superusers` 已废弃）。
+    // 此处显式按已认证 user_id 关联查询；Backend::get_group_permissions 未按用户过滤，不得用于授权宿主机观测。
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users_groups ug JOIN groups g ON g.id=ug.group_id WHERE ug.user_id=? AND g.name='admins')",
     )
@@ -208,27 +206,27 @@ async fn events(
     let receiver = cache.receiver.clone();
     let stream = futures::stream::unfold(
         (receiver, true, false, auth, session, service, cache),
-        |(mut rx, first, ended, auth, session, service, cache)| async move {
+        |(mut receiver, first, ended, auth, session, service, cache)| async move {
             if ended {
                 return None;
             }
-            if !first && rx.changed().await.is_err() {
+            if !first && receiver.changed().await.is_err() {
                 return None;
             }
             if !stream_authorized(&auth, &session, &service.db).await.ok()? {
                 return Some((
                     Ok::<_, Infallible>(Event::default().event("authorization_lost").data("{}")),
-                    (rx, false, true, auth, session, service, cache),
+                    (receiver, false, true, auth, session, service, cache),
                 ));
             }
-            let snapshot = rx.borrow_and_update().clone();
+            let snapshot = receiver.borrow_and_update().clone();
             let event = Event::default()
                 .event("resources")
                 .json_data(timed_response((*snapshot).clone()))
                 .ok()?;
             Some((
                 Ok::<_, Infallible>(event),
-                (rx, false, false, auth, session, service, cache),
+                (receiver, false, false, auth, session, service, cache),
             ))
         },
     );

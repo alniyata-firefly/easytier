@@ -40,9 +40,11 @@ use crate::{
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+const DUAL_STACK_STAGGER_DELAY: Duration = Duration::from_millis(250);
+const MAX_DUAL_STACK_CANDIDATES: usize = 6;
+const MAX_CONCURRENT_DUAL_STACK_DIALS: usize = 4;
 
-/// Render transport endpoints without credentials or URL payloads. The real
-/// URL continues to be used for discovery, dialing and connector persistence.
+/// 输出隐藏凭据与路径参数的传输端点 URL；实际发现、拨号与连接器持久化仍使用原始 URL。
 pub fn redacted_endpoint_url(url: &Url) -> Url {
     let mut endpoint = url.clone();
     let _ = endpoint.set_username("");
@@ -60,8 +62,7 @@ pub fn redacted_endpoint_url(url: &Url) -> Url {
 fn redacted_endpoint_error(error: &anyhow::Error, endpoint: &Url) -> String {
     let mut message =
         format!("{error:#}").replace(endpoint.as_str(), redacted_endpoint_url(endpoint).as_str());
-    // Lower transport layers may report only a path or a query value. Scrub
-    // endpoint-owned credential components before exporting their diagnostics.
+    // 底层传输错误可能仅暴露路径或查询参数值，导出诊断信息前先清理端点中的敏感凭据片段。
     let mut sensitive = vec![endpoint.username().to_owned(), endpoint.path().to_owned()];
     sensitive.extend(endpoint.password().map(str::to_owned));
     sensitive.extend(endpoint.query().map(str::to_owned));
@@ -101,7 +102,7 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "txt" | "srv")
 }
 
-/// Checks supported connector and discovery schemes without resolving the URL.
+/// 校验连接器与发现协议是否受支持（不执行 URL 解析）。
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
         Ok(())
@@ -194,11 +195,48 @@ pub(crate) trait ManualEndpointResolver: Send + Sync + 'static {
     async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url>;
 }
 
-/// Connects one endpoint without owning peer-manager retry or admission policy.
+/// 按首选地址族交替排列双栈候选地址，并去重与截断数量。
+fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::new();
+    let mut v4_addrs = Vec::new();
+    let mut v6_addrs = Vec::new();
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        if addr.is_ipv6() {
+            v6_addrs.push(addr);
+        } else {
+            v4_addrs.push(addr);
+        }
+    }
+    let (mut primary, mut secondary) = if prefer_ipv6 {
+        (v6_addrs, v4_addrs)
+    } else {
+        (v4_addrs, v6_addrs)
+    };
+    primary.reverse();
+    secondary.reverse();
+    let mut ordered =
+        Vec::with_capacity((primary.len() + secondary.len()).min(MAX_DUAL_STACK_CANDIDATES));
+    while ordered.len() < MAX_DUAL_STACK_CANDIDATES
+        && (!primary.is_empty() || !secondary.is_empty())
+    {
+        if let Some(addr) = primary.pop() {
+            ordered.push(addr);
+        }
+        if ordered.len() < MAX_DUAL_STACK_CANDIDATES
+            && let Some(addr) = secondary.pop()
+        {
+            ordered.push(addr);
+        }
+    }
+    ordered
+}
+
+/// 单次连接指定端点，不持有节点管理器的重试或准入策略。
 ///
-/// This is intended for application protocols such as standalone RPC and the
-/// configuration client. The host creates transports, while core resolves the
-/// endpoint chain and upgrades the resulting socket or session into a tunnel.
+/// 适用于独立 RPC、配置客户端等应用协议：宿主负责创建传输，核心层负责端点解析链与隧道升级。
 pub struct ManualTunnelConnector<H>
 where
     H: ManualConnectorHost,
@@ -276,42 +314,6 @@ where
             );
         }
 
-const DUAL_STACK_STAGGER_DELAY: Duration = Duration::from_millis(250);
-const MAX_DUAL_STACK_CANDIDATES: usize = 6;
-const MAX_CONCURRENT_DUAL_STACK_DIALS: usize = 4;
-
-fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr> {
-    let mut seen = std::collections::HashSet::new();
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for addr in addrs {
-        if !seen.insert(addr) {
-            continue;
-        }
-        if addr.is_ipv6() {
-            v6.push(addr);
-        } else {
-            v4.push(addr);
-        }
-    }
-    let (mut primary, mut secondary) = if prefer_ipv6 { (v6, v4) } else { (v4, v6) };
-    primary.reverse();
-    secondary.reverse();
-    let mut ordered = Vec::with_capacity((primary.len() + secondary.len()).min(MAX_DUAL_STACK_CANDIDATES));
-    while ordered.len() < MAX_DUAL_STACK_CANDIDATES && (!primary.is_empty() || !secondary.is_empty())
-    {
-        if let Some(addr) = primary.pop() {
-            ordered.push(addr);
-        }
-        if ordered.len() < MAX_DUAL_STACK_CANDIDATES
-            && let Some(addr) = secondary.pop()
-        {
-            ordered.push(addr);
-        }
-    }
-    ordered
-}
-
         let transport = ManualTransport::from_url(&endpoint.url)?;
         let tunnel = if transport == ManualTransport::ByteStream {
             let connected =
@@ -346,11 +348,10 @@ fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec
                     .await?
             } else {
                 let mut next_idx = 0usize;
-                let mut in_flight: tokio::task::JoinSet<anyhow::Result<Box<dyn Tunnel>>> =
-                    tokio::task::JoinSet::new();
+                let mut in_flight: JoinSet<anyhow::Result<Box<dyn Tunnel>>> = JoinSet::new();
                 let mut last_error: Option<anyhow::Error> = None;
 
-                let spawn_candidate = |in_flight: &mut tokio::task::JoinSet<anyhow::Result<Box<dyn Tunnel>>>,
+                let spawn_candidate = |in_flight: &mut JoinSet<anyhow::Result<Box<dyn Tunnel>>>,
                                        addr: SocketAddr| {
                     let host = self.host.clone();
                     let protocol = self.protocol.clone();
@@ -388,7 +389,9 @@ fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec
                                         }
                                     }
                                     Some(Err(join_err)) => {
-                                        last_error = Some(anyhow::anyhow!("dual-stack dial task failed: {join_err}"));
+                                        last_error = Some(anyhow::anyhow!(
+                                            "dual-stack dial task failed: {join_err}"
+                                        ));
                                     }
                                     None => {
                                         if next_idx < candidates.len() {
@@ -422,9 +425,8 @@ fn order_dual_stack_candidates(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec
                             }
                         }
                     } else {
-                        break Err(last_error.unwrap_or_else(|| {
-                            TunnelError::NoDnsRecordFound(ip_version).into()
-                        }));
+                        break Err(last_error
+                            .unwrap_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into()));
                     }
                 };
 
@@ -483,7 +485,7 @@ pub struct ManualConnectorOptions {
     pub endpoint_discovery_timeout: Duration,
     pub bind_device: bool,
     pub allow_interface_bind: bool,
-    /// Prefer an IPv6 attempt, with bounded IPv4 fallback for dual-stack URLs.
+    /// 双栈 URL 优先尝试 IPv6，并在限定窗口后回退到 IPv4。
     #[serde(default)]
     pub prefer_ipv6: bool,
     pub tcp_bind: TcpBindOptions,
@@ -556,7 +558,7 @@ struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
-    // The same lock guards the retry schedule and transitions between the sets.
+    // 同一把锁保护重试退避表以及各连接器集合之间的状态迁移。
     state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
 }
 
@@ -1006,9 +1008,8 @@ where
         }
     };
 
-    // Literal, discovery-only and external transports keep their existing path.
-    // A DNS family may contain several addresses; a failed random AAAA must not
-    // prevent a second healthy AAAA from being tried.
+    // 字面量地址、发现协议与外部传输沿用原有路径。
+    // 同一地址族可能解析出多个记录，避免随机选到失效 AAAA 后跳过其他可用 AAAA。
     if data.options.prefer_ipv6
         && matches!(normalized_url.host(), Some(url::Host::Domain(_)))
         && !data.host.supports_external_tunnel(normalized_url.scheme())
@@ -1143,9 +1144,8 @@ where
     result
 }
 
-/// All candidates in one family share the same resolve/connect/handshake
-/// deadline. The first admitted connection wins; dropping JoinSet cancels the
-/// other candidates rather than letting them outlive the reconnect attempt.
+/// 同地址族的所有候选地址共享同一解析/连接/握手截止时间。
+/// 首个成功准入的连接胜出，丢弃 JoinSet 会立即取消其余候选任务。
 async fn race_resolved_candidates<T, F, Fut>(
     candidates: Vec<SocketAddr>,
     started_at: Instant,
@@ -1178,9 +1178,8 @@ where
     .await
 }
 
-/// Delay polling IPv4 while IPv6 has a short head start. A failed preferred
-/// attempt starts the fallback immediately; neither family waits for the
-/// other's full connect timeout after the head-start window expires.
+/// 为 IPv6 预留短暂先行窗口后再拉起 IPv4 回退；优先族失败时会立即触发回退，
+/// 先行窗口到期后两族不再互相等待完整连接超时。
 async fn connect_ipv6_with_fallback<T>(
     ipv6: impl std::future::Future<Output = anyhow::Result<T>>,
     ipv4: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -1211,8 +1210,7 @@ async fn connect_ipv6_with_fallback<T>(
             Err(_) => ipv4.await,
         },
         result = &mut ipv4 => match result {
-            // IPv4 has already been admitted and can carry traffic. Keep the
-            // bounded IPv6 attempt alive so a slower healthy v6 path can win.
+            // IPv4 已准入并可承载流量，继续等待剩余窗口内的 IPv6 尝试，以便较慢但健康的 v6 路径优先胜出。
             Ok(value) => Ok(ipv6.await.unwrap_or(value)),
             Err(_) => ipv6.await,
         },

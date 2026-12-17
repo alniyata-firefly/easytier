@@ -1,4 +1,4 @@
-//! Process-level management over the canonical Instance collection.
+//! 面向进程内实例集合的统一管理模块。
 
 #[cfg(all(feature = "management", any(test, target_os = "wasi")))]
 mod forwarded_rpc;
@@ -55,7 +55,8 @@ pub use selector::{
 #[cfg(feature = "management")]
 pub use server::ManagementServer;
 pub use server::ReadOnlyManagementServer;
-/// Registers the read-only status surface used by compact native nodes.
+
+/// 注册精简原生节点使用的只读状态管理 RPC 服务。
 pub fn register_read_only_management_rpc<F, H>(
     manager: Arc<InstanceManager<F>>,
     registry: &ServiceRegistry,

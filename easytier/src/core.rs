@@ -5,14 +5,13 @@ use crate::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
             LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardRule, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
-            load_config_from_file, load_toml_config_from_path,
-            load_toml_config_from_str_with_source, parse_mapped_listener_urls,
+            parse_mapped_listener_urls,
         },
         constants::EASYTIER_VERSION,
         log,
         process_config::load_process_config_file,
     },
-    instance::factory::{NativeInstanceManager, native_cli_instance_manager},
+    instance::factory::native_cli_instance_manager,
     instance::host_resources::{HostResourcesConfig, HostResourcesOptions},
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
     rpc_service::ApiRpcServer,
@@ -32,7 +31,6 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 use std::{
     collections::HashSet,
-    fmt::Write as _,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
@@ -78,7 +76,6 @@ fn dump_profile(_cur_allocated: usize) {
         const PROF_DUMP: &[u8] = b"prof.dump\0";
         static mut PROF_DUMP_FILE_NAME: [u8; 128] = [0; 128];
         let file_name_str = get_dump_profile_path(_cur_allocated, "out");
-        // copy file name to PROF_DUMP
         let file_name = file_name_str.as_bytes();
         let len = file_name.len();
         if len > 127 {
@@ -86,7 +83,7 @@ fn dump_profile(_cur_allocated: usize) {
         }
         unsafe {
             PROF_DUMP_FILE_NAME[..len].copy_from_slice(file_name);
-            // set the last byte to 0
+            // 追加 C 字符串终止符。
             PROF_DUMP_FILE_NAME[len] = 0;
 
             let name = PROF_DUMP.name();
@@ -189,7 +186,7 @@ struct Cli {
 
 #[derive(Parser, Debug, Default, PartialEq, Eq)]
 struct NetworkOptions {
-    /// Filled in from the flag arguments the schema implies.
+    /// 由 schema 动态生成的命令行标志参数填充。
     #[arg(skip)]
     flags: FlagsPatch,
 
@@ -556,7 +553,7 @@ impl Cli {
                 }
             });
         if self.shared_runtime {
-            // Process runtime options must not make instance configs read-only.
+            // 进程级运行时参数不得导致实例配置被标记为只读。
             self.network_options.flags.multi_thread = None;
             self.network_options.flags.multi_thread_count = None;
         }
@@ -753,7 +750,7 @@ impl NetworkOptions {
             .unwrap_or_else(|| old_ns.network_name.clone());
 
         if self.credential.is_some() {
-            // Credential mode: no network_secret, authenticate via credential keypair
+            // 凭据模式：不设置 network_secret，改由凭据密钥对鉴权。
             cfg.set_network_identity(NetworkIdentity::new_credential(network_name));
         } else if let Some(network_secret) = &self.network_secret {
             cfg.set_network_identity(NetworkIdentity::new(network_name, network_secret.clone()));
@@ -953,7 +950,7 @@ impl NetworkOptions {
         }
 
         if let Some(ref credential_secret) = self.credential {
-            // --credential implies --secure-mode and sets the credential private key
+            // --credential 隐含开启 --secure-mode，并写入凭据私钥。
             let c = SecureModeConfig {
                 enabled: true,
                 local_private_key: Some(credential_secret.clone()),
@@ -962,8 +959,7 @@ impl NetworkOptions {
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         } else if let Some(secure_mode) = self.secure_mode {
             if secure_mode {
-                // CLI key options replace the file's [secure_mode] keypair as a unit;
-                // without them the keys already loaded from the config file win.
+                // 命令行密钥选项作为整体覆盖配置文件中的 [secure_mode] 密钥对；未指定时沿用配置文件密钥。
                 let cli_private_key = self.local_private_key.clone().filter(|k| !k.is_empty());
                 let cli_public_key = self.local_public_key.clone().filter(|k| !k.is_empty());
                 let (local_private_key, local_public_key) =
@@ -1135,8 +1131,7 @@ fn win_service_event_loop(
         )
         .await
     });
-    // Cleanup has either finished or exhausted its deadline. Bound the runtime
-    // teardown too; do not leave SCM waiting for detached blocking work forever.
+    // 清理已完成或超时，同样限制运行时关闭耗时，避免 SCM 无限等待脱离的阻塞任务。
     rt.shutdown_timeout(Duration::from_secs(2));
     if let Err(error) = &result {
         log::error!(%error, "Windows service stopped with an error");
@@ -1253,8 +1248,7 @@ fn cli_command() -> clap::Command {
                 .num_args(0..=1)
                 .default_missing_value("true")
                 .value_parser(negated.clone()),
-            // The command line names the algorithm instead of spelling the field.
-            // The values are the schema's own, which the patch reads.
+            // 命令行以算法名命名参数而非字段原名，取值与 schema 定义一致并直接供补丁解析。
             "data_compress_algo" => {
                 arg(name, "compression").value_parser(parsed::<CompressionAlgoPb>)
             }
@@ -1267,15 +1261,14 @@ fn cli_command() -> clap::Command {
             _ => {
                 let arg = arg(name, name);
                 match field.r#type() {
-                    // A boolean flag can be given bare, and bare means enabled.
+                    // 布尔参数可不带值传入，缺省值表示启用。
                     Type::Bool => arg
                         .num_args(0..=1)
                         .default_missing_value("true")
                         .value_parser(boolish.clone()),
                     Type::Uint32 => arg.value_parser(parsed::<u32>),
                     Type::Uint64 => arg.value_parser(parsed::<u64>),
-                    // An enum flag takes the name the schema spells, and the patch's
-                    // own serde rejects anything the enum does not declare.
+                    // 枚举参数采用 schema 声明的名称，非法值由补丁反序列化阶段拒绝。
                     Type::String | Type::Enum => arg.value_parser(parsed::<String>),
                     other => panic!("{name}: no command line for {other:?}"),
                 }
@@ -1288,7 +1281,7 @@ fn parse_cli() -> Cli {
     let matches = cli_command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     cli.network_options.flags = flags_from(&matches).unwrap_or_else(|error| error.exit());
-    // for --stun-servers="", we want vec![], but clap will give vec![""], hack for that
+    // --stun-servers="" 时 clap 会产生 vec![""]，过滤空白项以表示显式清空列表。
     if let Some(stun_servers) = &mut cli.network_options.stun_servers {
         stun_servers.retain(|s| !s.trim().is_empty());
     }
@@ -1348,8 +1341,7 @@ async fn run_main_with_shutdown(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
-    // Resource sampling is process-wide and must be fixed before an RPC or
-    // network instance can lazily initialize the shared collector.
+    // 资源采样配置作用于整个进程，须在 RPC 或网络实例惰性初始化共享采集器前固定。
     let mut startup = load_startup_configs(&cli).await?;
     let resource_config = cli.host_resources_options.resolve(startup.host_resources)?;
     let cli_config = prepare_network_options(&cli, &mut startup)?;
@@ -1466,8 +1458,7 @@ async fn run_main_with_shutdown(
         },
         async {
             let _mutation = manager.mutation_lock().lock_owned().await;
-            // Stop only instances owned by this manager. This runtime operation
-            // neither deletes TOML files nor sends removals to another process.
+            // 仅停止当前管理器持有的运行时实例，不删除 TOML 文件也不向外部进程发移除通知。
             manager.retain_network_instances(&[]).await?;
             Ok(())
         },
@@ -1496,7 +1487,7 @@ fn memory_monitor(_force_dump: Arc<AtomicBool>) {
 
             log::debug!("heap size: {} bytes", new_heap_size);
 
-            // dump every 75MB
+            // 堆增长超过 10MB 或收到强制触发信号时导出内存采样。
             if (last_peak_size > 0
                 && new_heap_size > last_peak_size
                 && new_heap_size - last_peak_size > 10 * 1024 * 1024)
@@ -1509,7 +1500,7 @@ fn memory_monitor(_force_dump: Arc<AtomicBool>) {
                 dump_profile(new_heap_size);
                 last_peak_size = new_heap_size;
                 if _force_dump.load(std::sync::atomic::Ordering::Relaxed) {
-                    // also dump whole jemalloc stats
+                    // 同步导出完整 jemalloc 统计信息。
                     use jemalloc_ctl::stats_print::stats_print;
                     let tmp_file = get_dump_profile_path(new_heap_size, "stats");
                     let mut file = std::fs::File::create(tmp_file).unwrap();
@@ -1544,7 +1535,8 @@ pub async fn main() -> ExitCode {
         }
         Err(e) => {
             let should_panic = if let windows_service::Error::Winapi(ref io_error) = e {
-                io_error.raw_os_error() != Some(0x427) // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+                // 非 Windows 服务上下文启动会返回 ERROR_FAILED_SERVICE_CONTROLLER_CONNECT，回退为前台运行。
+                io_error.raw_os_error() != Some(0x427)
             } else {
                 true
             };
@@ -1556,7 +1548,7 @@ pub async fn main() -> ExitCode {
     };
 
     set_prof_active(true);
-    // register a signal handler to set force dump when signal usr1 is received
+    // 注册 SIGUSR1 信号处理，触发强制内存采样导出。
     let force_dump = Arc::new(AtomicBool::new(false));
     #[cfg(all(feature = "jemalloc-prof", not(target_os = "windows")))]
     {
@@ -1578,20 +1570,18 @@ pub async fn main() -> ExitCode {
         if let Some(shell) = shell.to_shell() {
             crate::print_completions(shell, &mut cmd, "easytier-core");
         } else {
-            // Handle Nushell
             crate::print_nushell_completions(&mut cmd, "easytier-core");
         }
         return ExitCode::SUCCESS;
     }
 
-    // Verify configurations
     if cli.check_config {
         if let Err(error) = log::init_console() {
             eprintln!("Failed to initialize logging: {error}");
             return ExitCode::FAILURE;
         }
         if let Err(error) = validate_config(&cli).await {
-            // Logging is initialized in run_main, which a dry run never calls.
+            // --check-config 不会调用 run_main，需直接向 stderr 输出校验错误。
             eprintln!("Config validation failed: {error:#}");
             return ExitCode::FAILURE;
         } else {
@@ -1715,8 +1705,7 @@ fn prepare_network_options(
         cli.network_options.network_name.is_some()
     };
     for (config, control, source) in &mut startup.instances {
-        // Legacy eligible file rules remain intact. A multi-instance bundle
-        // cannot receive one ambiguous CLI override across all of its members.
+        // 保留旧版单实例文件叠加规则；多实例配置文件不接受针对全部成员的模糊 CLI 覆盖。
         if startup.single_instance_files.contains(&config.get_id())
             && cli.network_options.can_merge(
                 config,

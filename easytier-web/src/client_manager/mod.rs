@@ -203,7 +203,7 @@ impl ClientManager {
     }
 
     async fn prune_sessions(sessions: &DashMap<url::Url, Arc<Session>>) {
-        // Release the map guards before reading session state or stopping RPC tasks.
+        // 释放 DashMap 锁后再读取会话状态或停止 RPC 任务，避免持锁跨 await。
         let snapshot = sessions
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
@@ -212,7 +212,7 @@ impl ClientManager {
             if session.is_running() && !session.is_superseded().await {
                 continue;
             }
-            // A reconnect may have reused the URL since the snapshot was taken.
+            // 抓取快照期间可能已有重连复用了相同 URL，仅在指针一致时移除。
             sessions.remove_if(&client_url, |_, current| Arc::ptr_eq(current, &session));
             session.stop().await;
         }
@@ -250,14 +250,13 @@ impl ClientManager {
         let static_private_key = self
             .static_keypair
             .as_ref()
-            .map(|kp| *kp.private_key());
+            .map(|keypair| *keypair.private_key());
         self.tasks.spawn(async move {
             let _listener_lifetime = listener_lifetime;
             let _listener_count_guard = listener_count_guard;
             let mut handshakes = JoinSet::new();
             loop {
-                // Some listeners include a WebSocket upgrade in accept(). Keep
-                // that future alive while processing completed handshakes.
+                // 部分监听器（如 WebSocket）的 accept() 包含协议升级，处理已完成握手期间须保持该 Future 存活。
                 let accepting = easytier_core::socket::retry::accept_with_rebind(&mut listener);
                 tokio::pin!(accepting);
                 loop {
@@ -342,11 +341,11 @@ impl ClientManager {
         user_id: UserIdInDb,
         machine_id: &uuid::Uuid,
     ) -> Option<Arc<Session>> {
-        let c_url = self
+        let client_url = self
             .storage
             .get_client_url_by_machine_id(user_id, machine_id)?;
         self.client_sessions
-            .get(&c_url)
+            .get(&client_url)
             .and_then(|item| item.is_running().then(|| item.value().clone()))
     }
 
@@ -368,8 +367,7 @@ impl ClientManager {
         true
     }
 
-    /// Retire every connection authenticated by an older credential generation,
-    /// including connections superseded in the machine lookup index.
+    /// 回收所有由旧凭据代际认证的连接，包括已被新连接覆盖出设备索引的会话。
     pub(crate) async fn disconnect_sessions_by_device_token(
         &self,
         owner: UserIdInDb,
@@ -453,8 +451,7 @@ impl ClientManager {
         Ok(())
     }
 
-    /// Deletion already invalidates tokens inside its DB transaction. Retire
-    /// only those immutable revoked records; fresh enrollment remains allowed.
+    /// 删除操作已在数据库事务内吊销令牌，此处仅回收这些已吊销记录对应的会话，不影响后续重新注册。
     pub(crate) async fn retire_revoked_device_sessions(
         &self,
         user_id: UserIdInDb,
@@ -484,7 +481,10 @@ impl ClientManager {
             .db()
             .delete_revoked_device_access_tokens(user_id, machine_id, &disconnected_ids)
             .await?;
-        if self.get_session_by_machine_id(user_id, &machine_id).is_none() {
+        if self
+            .get_session_by_machine_id(user_id, &machine_id)
+            .is_none()
+        {
             self.storage
                 .remove_managed_runtime_state(user_id, machine_id);
         }
@@ -609,7 +609,10 @@ impl ClientManager {
     }
 
     pub fn clear_managed_runtime_state(&self, user_id: UserIdInDb, machine_id: uuid::Uuid) {
-        if self.get_session_by_machine_id(user_id, &machine_id).is_none() {
+        if self
+            .get_session_by_machine_id(user_id, &machine_id)
+            .is_none()
+        {
             self.storage
                 .remove_managed_runtime_state(user_id, machine_id);
         }
@@ -632,13 +635,13 @@ impl ClientManager {
     }
 
     pub async fn get_heartbeat_requests(&self, client_url: &url::Url) -> Option<HeartbeatRequest> {
-        let s = self.client_sessions.get(client_url)?.clone();
-        s.data().read().await.req()
+        let session = self.client_sessions.get(client_url)?.clone();
+        session.data().read().await.req()
     }
 
     pub async fn get_machine_location(&self, client_url: &url::Url) -> Option<Location> {
-        let s = self.client_sessions.get(client_url)?.clone();
-        s.data().read().await.location().cloned()
+        let session = self.client_sessions.get(client_url)?.clone();
+        session.data().read().await.location().cloned()
     }
 
     fn db(&self) -> &Db {
@@ -657,7 +660,7 @@ impl ClientManager {
             return None;
         };
 
-        // Skip lookup for private/special IPs
+        // 私网或特殊保留 IP 跳过 GeoIP 查询。
         let is_private = match ip {
             std::net::IpAddr::V4(ipv4) => {
                 ipv4.is_private() || ipv4.is_loopback() || ipv4.is_unspecified()
@@ -755,8 +758,8 @@ impl
         &self,
         (user_id, machine_id): (UserIdInDb, uuid::Uuid),
     ) -> Option<Box<dyn WebClientService<Controller = BaseController> + Send>> {
-        let s = self.get_session_by_machine_id(user_id, &machine_id)?;
-        Some(s.scoped_rpc_client())
+        let session = self.get_session_by_machine_id(user_id, &machine_id)?;
+        Some(session.scoped_rpc_client())
     }
 
     fn get_config_rpc_client(

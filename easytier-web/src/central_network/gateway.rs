@@ -1,7 +1,6 @@
-//! Applies Gateway-mode central-network intents to native runtimes.
+//! 将网关模式的中心化网络意图应用到原生运行时实例。
 //!
-//! Runtime ownership follows the immutable central-network ID. Mesh names are
-//! only a secondary lookup used by the shared config-server listener.
+//! 运行时归属以不可变的中心化网络 ID 为准；网络名仅作为共享配置监听器的二级路由索引。
 
 pub mod listener;
 pub mod shared_udp;
@@ -180,9 +179,8 @@ impl GatewayRuntime for NativeGatewayRuntime {
         &self,
         credentials: &[ManagedCredentialConfig],
     ) -> anyhow::Result<()> {
-        // The Core patch validates/reserves the complete set, commits its shared
-        // TOML snapshot, installs it, then notifies existing authenticated peers.
-        // This Gateway is reconstructed from durable central intent on restart.
+        // 内核补丁会校验并预留完整凭据集、提交共享 TOML 快照并通知已认证对端；
+        // 网关重启后会从持久化的中心化网络意图重建状态。
         easytier_core::management::apply_config_patch(
             &self.0,
             easytier::proto::api::config::InstanceConfigPatch {
@@ -240,9 +238,8 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
         ));
         config.set_dhcp(false);
         config.set_listeners(vec![]);
-        // The listener is owned by Web and shared across central networks.
-        // Advertise its public endpoint without binding a second socket, so
-        // peers can discover and upgrade an existing IPv4 connection via IPv6.
+        // 监听器由 Web 持有并在各中心化网络间共享；此处仅通告其公网端点而不重复绑定套接字，
+        // 便于对端发现并通过 IPv6 升级既有 IPv4 连接。
         config.set_mapped_listeners(
             spec.mapped_peer_url
                 .as_deref()
@@ -252,8 +249,7 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
 
         let mut flags = config.get_flags();
         flags.no_tun = true;
-        // The Gateway accepts through the Web's shared config listener and
-        // owns no public socket to map. Never acquire host UPnP leases here.
+        // 网关通过 Web 的共享配置监听器接入且不独占公网套接字，禁止在此申请宿主机 UPnP 映射。
         flags.disable_upnp = true;
         flags.disable_relay_data = !spec.relay_data;
         flags.bind_device = false;
@@ -402,11 +398,12 @@ impl NetworkInstanceManager {
                         state.last_errors.remove(&key);
                     }
                     Err(error) => {
-                        // Never stop an otherwise healthy mesh because a
-                        // credential patch failed. The desired intent is kept
-                        // and reconciliation retries it.
-                        tracing::error!(user_id = key.user_id, network_id = %key.network_id,
-                            "failed to hot-update Gateway credentials: {error:#}");
+                        // 凭据热更新失败时绝不停止健康运行中的组网；保留期望意图等待后续调谐重试。
+                        tracing::error!(
+                            user_id = key.user_id,
+                            network_id = %key.network_id,
+                            "failed to hot-update Gateway credentials: {error:#}"
+                        );
                         self.record_error(key, "Gateway credential update failed; retry pending")
                             .await;
                     }
@@ -427,14 +424,16 @@ impl NetworkInstanceManager {
                 .await;
             return;
         }
-        // This runtime has no listeners or TUN of its own. Build and start the
-        // candidate before switching the shared listener's immutable ownership
-        // index; failed replacements leave the old network usable.
+        // 该运行时不持有独立监听器或 TUN，先构建并启动候选实例再切换共享监听索引，
+        // 确保替换失败时旧网络继续可用。
         let candidate = match self.factory.build(&spec) {
             Ok(candidate) => candidate,
             Err(error) => {
-                tracing::error!(user_id = key.user_id, network_id = %key.network_id,
-                    "failed to build Gateway runtime: {error:#}");
+                tracing::error!(
+                    user_id = key.user_id,
+                    network_id = %key.network_id,
+                    "failed to build Gateway runtime: {error:#}"
+                );
                 self.record_error(
                     key,
                     "Gateway runtime validation/build failed; previous runtime retained",
@@ -445,8 +444,11 @@ impl NetworkInstanceManager {
         };
         if let Err(error) = candidate.start().await {
             candidate.stop().await;
-            tracing::error!(user_id = key.user_id, network_id = %key.network_id,
-                "failed to start Gateway runtime: {error:#}");
+            tracing::error!(
+                user_id = key.user_id,
+                network_id = %key.network_id,
+                "failed to start Gateway runtime: {error:#}"
+            );
             self.record_error(
                 key,
                 "Gateway runtime startup failed; previous runtime retained",
@@ -506,8 +508,7 @@ impl NetworkInstanceManager {
             .and_then(|published| published.runtime.peer_manager())
             .map(|manager| manager.my_peer_id());
         let peer_url = self.config.peer_url.parse::<url::Url>().ok().map(|url| {
-            // Runtime diagnostics never need a credential-bearing path or
-            // userinfo. The effective connector URL remains unchanged.
+            // 运行时诊断不应暴露含凭据的路径或用户信息，实际连接器 URL 保持不变。
             easytier_core::connectivity::manual::redacted_endpoint_url(&url).to_string()
         });
         let last_error = state.last_errors.get(&key).cloned();
@@ -573,8 +574,7 @@ impl NetworkInstanceManager {
         };
         if let Some(retired) = retired {
             retired.retiring.cancel();
-            // Drain cancelled handshakes before stopping the runtime so none
-            // can publish a connection after shutdown.
+            // 停止运行时前先等待已取消的握手排空，避免停机后仍有新连接被发布。
             let _admissions = retired.admissions.write().await;
             retired.runtime.stop().await;
         }
@@ -599,8 +599,7 @@ impl NetworkInstanceManager {
         }
     }
 
-    /// Snapshot a Gateway runtime only when both the tenant and immutable
-    /// central-network ID match the published owner.
+    /// 仅当租户与不可变的中心化网络 ID 均匹配当前已发布归属时，才抓取网关运行时快照。
     pub(crate) async fn observe_network(
         &self,
         user_id: i32,

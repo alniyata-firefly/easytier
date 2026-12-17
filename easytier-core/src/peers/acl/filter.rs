@@ -38,9 +38,8 @@ impl ParsedIpPacket<'_> {
             _ => return true,
         };
         if self.is_non_initial_fragment {
-            // Tails have no ICMP header. They may use an existing response record,
-            // but must not create one. A reverse request still needs an allowed
-            // first fragment before the destination can reassemble it.
+            // 非首片分片不含 ICMP 头部：可复用已有放行记录，但不得新建记录；
+            // 反向请求仍需首片先通过规则后对端才能重组。
             return is_in;
         }
         self.transport_payload.len() >= 8
@@ -69,36 +68,33 @@ struct OutboundAllowRecord {
 }
 
 impl OutboundAllowRecord {
-    fn new_from_inbound_packet(p: &PacketInfo) -> Self {
+    fn new_from_inbound_packet(packet: &PacketInfo) -> Self {
         Self {
-            src_ip: p.src_ip,
-            dst_ip: p.dst_ip,
-            src_port: p.src_port,
-            dst_port: p.dst_port,
-            protocol: p.protocol,
+            src_ip: packet.src_ip,
+            dst_ip: packet.dst_ip,
+            src_port: packet.src_port,
+            dst_port: packet.dst_port,
+            protocol: packet.protocol,
         }
     }
 
-    fn new_from_outbound_packet(p: &PacketInfo) -> Self {
+    fn new_from_outbound_packet(packet: &PacketInfo) -> Self {
         Self {
-            src_ip: p.dst_ip,
-            dst_ip: p.src_ip,
-            src_port: p.dst_port,
-            dst_port: p.src_port,
-            protocol: p.protocol,
+            src_ip: packet.dst_ip,
+            dst_ip: packet.src_ip,
+            src_port: packet.dst_port,
+            dst_port: packet.src_port,
+            protocol: packet.protocol,
         }
     }
 }
 
-/// ACL filter that can be inserted into the packet processing pipeline
-/// Optimized with lock-free hot reloading via atomic processor replacement
+/// 挂载于数据包处理管线的 ACL 过滤器，通过 ArcSwap 原子替换处理器实现无锁热更新。
 pub struct AclFilter {
-    // Use ArcSwap for lock-free atomic replacement during hot reload
     acl_processor: ArcSwap<AclProcessor>,
     acl_enabled: Arc<AtomicBool>,
 
-    // Track allowed outbound packets and automatically allow their corresponding inbound response
-    // packets, even if they would normally be dropped by ACL rules
+    // 记录已放行的出站数据包，自动放行对应的入站回包，即使入站规则默认丢弃。
     outbound_allow_records: Arc<DashMap<OutboundAllowRecord, Instant>>,
     #[allow(dead_code)]
     clean_task: Mutex<Option<AbortOnDropHandle<()>>>,
@@ -140,9 +136,7 @@ impl AclFilter {
         self.acl_enabled.load(Ordering::Relaxed)
     }
 
-    /// Hot reload ACL rules by creating a new processor instance
-    /// Preserves connection tracking and rate limiting state across reloads
-    /// Now lock-free and doesn't require &mut self!
+    /// 无锁热更新 ACL 规则，重建处理器时保留既有连接跟踪、限速器与统计状态。
     pub fn reload_rules(&self, acl_config: Option<&Acl>) {
         self.outbound_allow_records.clear();
 
@@ -153,11 +147,9 @@ impl AclFilter {
             return;
         };
 
-        // Get current processor to extract shared state
         let current_processor = self.acl_processor.load();
         let (conn_track, rate_limiters, stats) = current_processor.get_shared_state();
 
-        // Create new processor with preserved state
         let new_processor = AclProcessor::new_with_shared_state(
             acl_config.clone(),
             Some(conn_track),
@@ -165,14 +157,12 @@ impl AclFilter {
             Some(stats),
         );
 
-        // Atomic replacement - this is completely lock-free!
         self.acl_processor.store(Arc::new(new_processor));
         self.acl_enabled.store(true, Ordering::Relaxed);
 
         tracing::info!("ACL rules hot reloaded with preserved state (lock-free)");
     }
 
-    /// Get current processor for processing packets
     pub fn get_processor(&self) -> Arc<AclProcessor> {
         self.acl_processor.load_full()
     }
@@ -190,7 +180,6 @@ impl AclFilter {
         }
     }
 
-    /// Extract packet information for ACL processing
     fn extract_packet_info(
         &self,
         packet: &ZCPacket,
@@ -201,7 +190,7 @@ impl AclFilter {
 
         let parsed = parse_ip_packet(payload)?;
         let (src_port, dst_port) = if parsed.is_non_initial_fragment {
-            // Non-initial fragments do not contain transport-layer port headers.
+            // 非首片 IP 分片不包含传输层端口头。
             (None, None)
         } else {
             parse_transport_ports(parsed.protocol, parsed.transport_payload)?
@@ -232,7 +221,6 @@ impl AclFilter {
         ))
     }
 
-    /// Process ACL result and log if needed
     pub fn handle_acl_result(
         &self,
         result: &AclResult,
@@ -259,7 +247,6 @@ impl AclFilter {
             );
         }
 
-        // Update global statistics in the ACL processor
         match result.action {
             Action::Allow => {
                 processor.increment_stat(AclStatKey::PacketsAllowed);
@@ -287,7 +274,6 @@ impl AclFilter {
             }
         }
 
-        // Track total packets processed per chain
         processor.increment_stat(AclStatKey::from_chain_and_action(
             chain_type,
             AclStatType::Total,
@@ -315,7 +301,6 @@ impl AclFilter {
         }
     }
 
-    /// Common ACL processing logic
     pub fn process_packet_with_acl(
         &self,
         packet: &ZCPacket,
@@ -332,51 +317,46 @@ impl AclFilter {
             return true;
         }
 
-        // Extract packet information
-        let (packet_info, can_use_allow_record) =
-            match self.extract_packet_info(packet, is_in, route) {
-                Some(info) => info,
-                None => {
-                    tracing::warn!(
-                        "Failed to extract packet info from {:?} packet, header: {:?}",
-                        if is_in { "inbound" } else { "outbound" },
-                        packet.peer_manager_header()
-                    );
-                    let processor = self.get_processor();
-                    let allowed = if !is_in {
-                        processor.default_action(ChainType::Outbound) != Action::Drop
-                    } else if let Some(parsed) = parse_ip_packet(packet.payload()) {
-                        let is_local_dst = parsed.dst_ip == my_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)
-                            || matches!(parsed.dst_ip, IpAddr::V6(dst) if is_local_ipv6(dst));
-                        let chain = if is_local_dst {
-                            ChainType::Inbound
-                        } else {
-                            ChainType::Forward
-                        };
-                        processor.default_action(chain) != Action::Drop
+        let (packet_info, can_use_allow_record) = match self
+            .extract_packet_info(packet, is_in, route)
+        {
+            Some(info) => info,
+            None => {
+                tracing::warn!(
+                    "Failed to extract packet info from {:?} packet, header: {:?}",
+                    if is_in { "inbound" } else { "outbound" },
+                    packet.peer_manager_header()
+                );
+                let processor = self.get_processor();
+                let allowed = if !is_in {
+                    processor.default_action(ChainType::Outbound) != Action::Drop
+                } else if let Some(parsed) = parse_ip_packet(packet.payload()) {
+                    let is_local_dst = parsed.dst_ip == my_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)
+                        || matches!(parsed.dst_ip, IpAddr::V6(dst) if is_local_ipv6(dst));
+                    let chain = if is_local_dst {
+                        ChainType::Inbound
                     } else {
-                        processor.default_action(ChainType::Inbound) != Action::Drop
-                            && processor.default_action(ChainType::Forward) != Action::Drop
+                        ChainType::Forward
                     };
-                    if !allowed {
-                        processor.increment_stat(AclStatKey::PacketsDropped);
-                        processor.increment_stat(AclStatKey::PacketsTotal);
-                    }
-                    return allowed;
+                    processor.default_action(chain) != Action::Drop
+                } else {
+                    processor.default_action(ChainType::Inbound) != Action::Drop
+                        && processor.default_action(ChainType::Forward) != Action::Drop
+                };
+                if !allowed {
+                    processor.increment_stat(AclStatKey::PacketsDropped);
+                    processor.increment_stat(AclStatKey::PacketsTotal);
                 }
-            };
+                return allowed;
+            }
+        };
 
         let chain_type = Self::classify_chain_type(is_in, &packet_info, my_ipv4, is_local_ipv6);
-
-        // Get current processor atomically
         let processor = self.get_processor();
-
-        // Process through ACL rules
         let acl_result = processor.process_packet(&packet_info, chain_type);
 
         self.handle_acl_result(&acl_result, &packet_info, chain_type, &processor);
 
-        // Check if packet should be allowed
         match acl_result.action {
             Action::Allow | Action::Noop => {
                 if matches!(chain_type, ChainType::Outbound) && can_use_allow_record {

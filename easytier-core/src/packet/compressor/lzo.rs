@@ -25,7 +25,7 @@ pub(super) fn compress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::R
 
 #[cfg(feature = "lzo")]
 pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    // Match the maximum output size allowed by the Zstd path.
+    // 与 Zstd 解压路径保持一致的最大输出长度上限。
     let max_size = data.len().saturating_mul(32).max(64 * 1024);
     lzokay_native::decompress_all_bounded(data, max_size).with_context(|| {
         format!(

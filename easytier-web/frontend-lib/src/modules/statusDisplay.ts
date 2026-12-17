@@ -30,8 +30,7 @@ export function peerConns(info: PeerRoutePair) {
 
 export type TrafficCounters = Map<string, { tx: number, rx: number }>
 
-// Keep counters per connection: peers come and go, so a delta of the summed
-// counters jumps by whole lifetime totals and is not a rate.
+// 按单条连接记录累计字节：节点上下线会导致总和跳变，无法直接用总和差值计算速率。
 export function trafficCounters(infos: PeerRoutePair[]): TrafficCounters {
   const counters: TrafficCounters = new Map()
   for (const info of infos) {
@@ -45,8 +44,7 @@ export function trafficCounters(infos: PeerRoutePair[]): TrafficCounters {
   return counters
 }
 
-// Bytes per second; connections missing from either sample and counters that
-// went backwards (the node restarted) add nothing.
+// 计算每秒字节数：仅在两次采样均存在的连接上做差，计数器回退（如节点重启）时按 0 计。
 export function trafficRate(prev: TrafficCounters, cur: TrafficCounters, seconds: number) {
   let tx = 0
   let rx = 0

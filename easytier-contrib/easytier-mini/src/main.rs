@@ -6,9 +6,7 @@ use easytier::{
     common::config::{ConfigFileControl, load_toml_config_from_path},
     instance::factory::native_compact_instance_manager_with_runtime,
     rpc_service::ReadOnlyApiRpcServer,
-    web_client::{
-        WebClientHooks, parse_config_server_endpoints, run_web_client_with_options,
-    },
+    web_client::{WebClientHooks, parse_config_server_endpoints, run_web_client_with_options},
 };
 
 enum Command {
@@ -263,9 +261,7 @@ mod tests {
 
     #[test]
     fn accepts_tcp_udp_config_server() {
-        assert!(
-            validate_config_servers(&["udp://127.0.0.1:22020/token".to_owned()], None).is_ok()
-        );
+        assert!(validate_config_servers(&["udp://127.0.0.1:22020/token".to_owned()], None).is_ok());
         assert!(
             validate_config_servers(
                 &[

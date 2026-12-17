@@ -144,8 +144,8 @@ impl MpscTunnelSender {
     }
 }
 
-/// Only connection writers expand batches. Internal RPC rings keep one entry
-/// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
+/// 仅连接写协程会展开 RPC 批次，内部 RPC 环形队列按单个 RPC 记作一条；
+/// 普通分片（含预加密中继流量）严格保持 FIFO 顺序。
 pub(crate) struct MpscTunnelReceiver {
     receiver: Receiver<QueuedPacket>,
     heartbeat: Option<Receiver<QueuedPacket>>,
@@ -333,8 +333,7 @@ impl<T: Tunnel> MpscTunnel<T> {
             return sink.flush().await;
         }
 
-        // Bound each flush/timeout round; a large RPC must not own one
-        // seven-second send future. Check for Ping/Pong between every fragment.
+        // 限制单轮刷写包数，防止大 RPC 独占 7 秒超时窗口，并在每个分片间隙优先响应 Ping/Pong。
         let limit = if connection { 8 } else { usize::MAX };
         for _ in 1..limit {
             let Some(item) = rx.try_recv() else {

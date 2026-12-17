@@ -25,9 +25,8 @@ where
         request: PatchConfigRequest,
     ) -> rpc_types::error::Result<PatchConfigResponse> {
         let rpc = self.clone();
-        // A native atomic file write may outlive its caller's cancellation.
-        // Keep the whole resolve/persist/commit transaction alive with the
-        // manager lock, so overwrite cannot install a new Arc in that gap.
+        // 原生原子写文件可能晚于调用方取消才完成；通过独立任务持有管理器变更锁走完
+        // 解析/持久化/提交全流程，避免间隙内被覆盖替换实例。
         tokio::spawn(async move {
             let _mutation = match rpc.resolver.mutation_lock() {
                 Some(lock) => Some(lock.lock_owned().await),
@@ -40,7 +39,7 @@ where
                 ).into());
             }
             if let Some(patch) = request.patch {
-                // Lock order: manager mutation, then Instance operation.
+                // 加锁顺序：先持管理器变更锁，再持实例操作锁。
                 apply_config_patch(&instance, patch, rpc.config_patch_persistence.as_deref())
                     .await?;
             }

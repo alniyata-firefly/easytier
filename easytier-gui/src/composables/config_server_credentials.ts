@@ -1,5 +1,4 @@
-// Keep the Core wire format unchanged: the final URL path segment is the
-// management token. GUI editors expose the endpoint and token separately.
+// 保持 Core 线协议格式不变：URL 末尾路径段为管理令牌，GUI 编辑器分别展示服务端地址与令牌。
 export interface ConfigServerCredentialDraft {
   address: string
   token: string
@@ -10,19 +9,25 @@ const supportedProtocols = new Set(['udp:', 'tcp:', 'ws:', 'wss:', 'quic:'])
 const websocketProtocols = new Set(['ws:', 'wss:'])
 
 function invalid(code: string): never {
-  // Never include the supplied URL or token in an exception or log message.
+  // 异常与日志消息严禁包含用户输入的 URL 或令牌。
   throw new Error(`config-server.${code}`)
 }
 
-function endpoint(value: string, allowNativeDefaultPort = false): URL {
+function parseEndpoint(value: string, allowNativeDefaultPort = false): URL {
   let url: URL
-  try { url = new URL(value) }
-  catch { return invalid('invalid_address') }
+  try {
+    url = new URL(value)
+  } catch {
+    return invalid('invalid_address')
+  }
   if (!supportedProtocols.has(url.protocol)) invalid('unsupported_protocol')
   if (!url.hostname || url.port === '0') invalid('invalid_address')
   if (!websocketProtocols.has(url.protocol) && !url.port) {
-    if (allowNativeDefaultPort) url.port = '11010'
-    else invalid('invalid_address')
+    if (allowNativeDefaultPort) {
+      url.port = '11010'
+    } else {
+      invalid('invalid_address')
+    }
   }
   if (url.username || url.password) invalid('credentials_in_address')
   if (url.hash) invalid('invalid_address')
@@ -46,17 +51,20 @@ export function splitConfigServerUrl(value?: string): ConfigServerCredentialDraf
   let sharedToken: string | undefined
   for (const item of entries) {
     let url: URL
-    try { url = endpoint(item, true) }
-    catch {
-      // Bare legacy account names must never select the official server. Keep
-      // invalid/credential-bearing input out of the visible endpoint field.
+    try {
+      url = parseEndpoint(item, true)
+    } catch {
+      // 旧版裸账号名不可回退到官方服务器，同时避免将无效或含凭据的输入暴露到地址输入框。
       return { address: '', token: '', legacy: true }
     }
     const pathname = url.pathname
     const lastSlash = pathname.lastIndexOf('/')
     let token: string
-    try { token = decodeURIComponent(pathname.slice(lastSlash + 1)) }
-    catch { return { address: '', token: '', legacy: true } }
+    try {
+      token = decodeURIComponent(pathname.slice(lastSlash + 1))
+    } catch {
+      return { address: '', token: '', legacy: true }
+    }
     if (!token) return { address: '', token: '', legacy: true }
     if (sharedToken !== undefined && sharedToken !== token) {
       return { address: '', token: '', legacy: true }
@@ -64,9 +72,8 @@ export function splitConfigServerUrl(value?: string): ConfigServerCredentialDraf
     sharedToken = token
     if (websocketProtocols.has(url.protocol)) {
       url.pathname = token ? pathname.slice(0, lastSlash) : pathname
-    }
-    else {
-      // Native TCP/UDP/QUIC endpoints do not use a routing path in Core.
+    } else {
+      // Core 中原生 TCP/UDP/QUIC 端点不使用路由路径。
       url.pathname = ''
     }
     if (!addresses.includes(url.href)) addresses.push(url.href)
@@ -80,17 +87,26 @@ export function buildConfigServerUrl(address: string, token: string): string | u
   if (!entries.length && !credential) return undefined
   if (!entries.length) invalid('address_required')
   if (!credential) invalid('token_required')
-  if (credential === '.' || credential === '..'
-    || /\s|[\u0000-\u001f\u007f]/u.test(credential) || credential.length > 1024)
+  if (
+    credential === '.' ||
+    credential === '..' ||
+    /\s|[\u0000-\u001f\u007f]/u.test(credential) ||
+    credential.length > 1024
+  ) {
     invalid('invalid_token')
+  }
   let encoded: string
-  try { encoded = encodeURIComponent(credential) }
-  catch { return invalid('invalid_token') }
+  try {
+    encoded = encodeURIComponent(credential)
+  } catch {
+    return invalid('invalid_token')
+  }
   const normalized: string[] = []
   for (const server of entries) {
-    const url = endpoint(server)
-    if (!websocketProtocols.has(url.protocol) && url.pathname && url.pathname !== '/')
+    const url = parseEndpoint(server)
+    if (!websocketProtocols.has(url.protocol) && url.pathname && url.pathname !== '/') {
       invalid('credentials_in_address')
+    }
     url.pathname = `${url.pathname.replace(/\/+$/, '')}/${encoded}`
     if (!normalized.includes(url.href)) normalized.push(url.href)
   }

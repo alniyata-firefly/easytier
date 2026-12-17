@@ -47,11 +47,22 @@ Install the listed tools before running these commands. The root and GUI manifes
 
 Default Web and GUI builds use React. Retained upstream Vue tools are optional source, not part of the default interface. Do not use a recursive workspace build to prepare a React-only change. Archived files in `.github/upstream-workflows/` are not active CI.
 
+## Coding standards
+
+All added or modified source code in this repository follows unified clean-code constraints:
+
+- **Indentation and formatting**: Follow the repository [`.editorconfig`](.editorconfig) and [`rustfmt.toml`](rustfmt.toml) (4 spaces for Rust, Kotlin, and Python; 2 spaces for TypeScript, TSX, CSS, Vue, and YAML; UTF-8 with LF line endings). Do not collapse multi-statement JSX, TypeScript, or CSS blocks onto minified single lines.
+- **Semantic naming**: Use clear, intent-revealing names with explicit units where applicable (such as `_ms`, `_us`, `_bytes`, `packet_count`). Avoid cryptic single-letter abbreviations and magic numbers while preserving public APIs, Protobuf/JSON wire fields, CLI flags, and CSS class contracts.
+- **Concise Chinese comments and no Emoji**: Write comments in added or modified business logic in concise Simplified Chinese, documenting protocol invariants, concurrency/security assumptions, or non-obvious algorithms without narrating obvious code. Emoji are forbidden in UI and source files; use proper icon components instead.
+- **Zero warnings and release hygiene**: Keep Rust production builds warning-free and strictly gate test-only helpers behind `#[cfg(test)]`. Pre-release branches must not contain unit tests, integration tests, benchmarks, or temporary validation harnesses.
+
 ## Focused validation
 
 Run checks relevant to the change from the repository root:
 
 ```bash
+cargo fmt --all -- --check
+python3 ci/check_code_style.py
 pnpm --dir easytier-web/frontend typecheck
 pnpm --dir easytier-web/frontend test
 pnpm --dir easytier-gui typecheck

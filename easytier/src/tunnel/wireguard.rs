@@ -46,8 +46,7 @@ use tokio::{
 use crate::utils::buf::FixedBufPool;
 use std::sync::LazyLock;
 
-/// Maximum size of a single WireGuard UDP packet (payload + headers + auth tag).
-/// Standard Ethernet MTU is 1500; 2048 safely accommodates any WireGuard datagram.
+/// 单个 WireGuard UDP 数据包上限（含载荷、包头与认证标签），2048 字节可覆盖标准 1500 MTU 封装。
 pub const WG_MAX_PACKET_SIZE: usize = 2048;
 
 static WG_BUF_POOL: LazyLock<FixedBufPool<WG_MAX_PACKET_SIZE>> =
@@ -210,9 +209,7 @@ impl WgPeerData {
             TunnResult::Err(e) => {
                 tracing::error!("Failed to encapsulate IP packet: {:?}", e);
             }
-            TunnResult::Done => {
-                // Ignored
-            }
+            TunnResult::Done => {}
             other => {
                 tracing::error!(
                     "Unexpected WireGuard state during encapsulation: {:?}",
@@ -223,8 +220,7 @@ impl WgPeerData {
         Ok(())
     }
 
-    /// WireGuard consumption task. Receives encrypted packets from the WireGuard endpoint,
-    /// decapsulates them, and dispatches newly received IP packets.
+    /// 解封装来自 WireGuard 端点的加密报文并将明文 IP 包转发至下游。
     #[tracing::instrument(skip(sink))]
     pub async fn handle_one_packet_from_peer<S: ZCPacketSink + Unpin>(
         &self,
@@ -306,7 +302,7 @@ impl WgPeerData {
 
     #[tracing::instrument]
     #[async_recursion]
-    async fn handle_routine_tun_result<'a: 'async_recursion>(&self, result: TunnResult<'a>) -> () {
+    async fn handle_routine_tun_result<'a: 'async_recursion>(&self, result: TunnResult<'a>) {
         match result {
             TunnResult::WriteToNetwork(packet) => {
                 tracing::debug!(
@@ -343,7 +339,6 @@ impl WgPeerData {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             TunnResult::Done => {
-                // Sleep for a bit
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             other => {
@@ -353,7 +348,7 @@ impl WgPeerData {
         };
     }
 
-    /// WireGuard Routine task. Handles Handshake, keep-alive, etc.
+    /// WireGuard 定时维护任务，负责驱动握手与保活定时器。
     pub async fn routine_task(self) {
         loop {
             let mut send_buf = WG_BUF_POOL.acquire();
@@ -610,7 +605,7 @@ impl WgTunnelListener {
             };
 
             tracing::info!("New peer: {}", addr);
-            // Accepted sessions already keep their UDP layer alive until close.
+            // 服务端接收的会话本身在关闭前会保活底层 UDP 状态。
             let mut wg = WgPeer::new(Box::new(()), session, config.clone(), addr);
             let (stream, sink) = wg.start_and_get_tunnel().split();
             wg.spawn_session_recv_task(None);
@@ -710,7 +705,7 @@ pub(crate) async fn upgrade_connected(
 
     let mut wg_peer = WgPeer::new(session_guard, session.clone(), config.clone(), addr);
 
-    // do handshake here so we will return after receive first packet
+    // 主动发送握手初始化并等待首个应答包后再返回隧道。
     let handshake = wg_peer.create_handshake_init().await;
     session.send(&handshake).await?;
     let mut buf = [0u8; WG_MAX_PACKET_SIZE];

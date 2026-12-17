@@ -70,21 +70,19 @@ pub trait InstanceMutationHooks: Send + Sync + 'static {
 #[async_trait::async_trait]
 impl InstanceMutationHooks for () {}
 
-/// Host Adapter for configuration-file effects used by process management.
+/// 供进程管理使用的配置文件存储宿主适配接口。
 #[async_trait::async_trait]
 pub trait ConfigFileStorage: Send + Sync + 'static {
     async fn inspect(&self, path: &Path) -> ConfigFileControl;
 
     async fn read(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>>;
 
-    /// Atomically replaces the file and restricts newly created files to the
-    /// current user when the Host supports file permissions.
+    /// 原子替换目标文件；若宿主支持文件权限，新建文件应限制为仅当前用户可访问。
     async fn write(&self, path: &Path, contents: &[u8]) -> anyhow::Result<()>;
 
     async fn remove(&self, path: &Path) -> anyhow::Result<()>;
 
-    /// Reads only the selected Instance when a Host stores several Instances
-    /// in one file. Existing single-file Hosts retain their original contract.
+    /// 宿主在单文件中存放多实例时仅读取指定实例；单实例文件宿主保持原有契约。
     async fn read_instance(
         &self,
         path: &Path,
@@ -93,7 +91,7 @@ pub trait ConfigFileStorage: Send + Sync + 'static {
         self.read(path).await
     }
 
-    /// Persists one Instance without replacing siblings in a shared file.
+    /// 持久化单个实例，不覆盖共享文件中的其他实例。
     async fn write_instance(
         &self,
         path: &Path,
@@ -103,7 +101,7 @@ pub trait ConfigFileStorage: Send + Sync + 'static {
         self.write(path, contents).await
     }
 
-    /// Removes one Instance without deleting a shared process configuration.
+    /// 移除单个实例，不删除共享进程配置文件。
     async fn remove_instance(&self, path: &Path, _instance_id: uuid::Uuid) -> anyhow::Result<()> {
         self.remove(path).await
     }
@@ -134,14 +132,14 @@ impl ConfigFileStorage for UnsupportedConfigFileStorage {
     }
 }
 
-/// Result of one process-level removal transaction.
+/// 单次进程级实例移除事务的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceMutationResult {
     pub remaining_instance_ids: Vec<uuid::Uuid>,
     pub removed_instance_ids: Vec<uuid::Uuid>,
 }
 
-/// Transport-independent process-level Instance management.
+/// 与传输层解耦的进程级实例管理器。
 pub struct ProcessManagement<F>
 where
     F: InstanceFactory,
@@ -321,8 +319,7 @@ where
                 "persisted instance UUID mismatch"
             );
         } else {
-            // Legacy single-instance files may omit the UUID. Only a retained
-            // or active registered control proves which Instance it belongs to.
+            // 旧版单实例配置文件可能省略 UUID，仅当存在已注册或保留的控制项时才可确认归属。
             anyhow::ensure!(
                 self.instances.config_control(instance_id).is_some()
                     || self
@@ -360,8 +357,7 @@ where
         self.parse_persisted_config(instance_id, &contents)
     }
 
-    /// Saves the desired configuration on this Host, without touching its
-    /// running Instance. In-memory Hosts must not acknowledge durable saves.
+    /// 在宿主上保存目标配置而不影响运行中实例；纯内存宿主不得确认持久化保存。
     pub async fn save_network_instance_config(
         &self,
         config: TomlConfig,
@@ -438,8 +434,7 @@ where
         self.read_persisted_config(instance_id, &control).await
     }
 
-    /// Stop only. Keeping control separately allows a later remote client to
-    /// read and start a stopped single-file Instance without a GUI-side cache.
+    /// 仅停止实例并保留控制信息，使远程客户端无需 GUI 缓存即可读取并重新启动已停止的单文件实例。
     pub async fn stop_network_instance(&self, instance_id: uuid::Uuid) -> anyhow::Result<()> {
         let _mutation = self.mutation_lock.lock().await;
         if self.instances.instance(instance_id).is_none()
@@ -523,9 +518,7 @@ where
                 .as_ref()
                 .map(|config| config.get_network_config_source());
             if !explicit_instance_name && let Some(existing_config) = existing_config.as_ref() {
-                // Legacy DTOs generate a name from the shared network label.
-                // Preserve this UUID's independent name unless the request
-                // actually supplied the new instance_name field.
+                // 旧版 DTO 会以网络名作为回退实例名；除非请求显式提供 instance_name，否则保留该 UUID 原有实例名。
                 config.set_inst_name(existing_config.get_inst_name());
             }
             config.set_network_config_source(requested_source.or(existing_source));
@@ -657,7 +650,7 @@ where
         self.retain_network_instances_locked(retained).await
     }
 
-    /// Resolves retained names and mutates the collection in one transaction.
+    /// 在同一事务中按名称解析保留列表并更新实例集合。
     pub async fn retain_owned_network_instances_by_name(
         &self,
         retained_names: Vec<String>,
@@ -738,8 +731,7 @@ where
                 self.is_remote_removable(instance_id, &control).await,
                 "instance {instance_id} is read-only or cannot be deleted"
             );
-            // Preserve enough control to retry a failed file removal even
-            // after the runtime has already stopped.
+            // 保留控制信息，确保即使运行时已停止，配置文件删除失败后仍可重试。
             self.instances
                 .retain_config_control(instance_id, control.clone());
             removed.push(instance_id);
@@ -782,7 +774,7 @@ where
         })
     }
 
-    /// Starts one caller-owned Instance while preserving its static control.
+    /// 启动由调用方持有的实例并保留其静态文件控制属性。
     pub async fn run_owned_network_instance(
         &self,
         config: TomlConfig,
@@ -805,7 +797,7 @@ where
         Ok(instance_id)
     }
 
-    /// Removes caller-owned Instances without applying remote config-file policy.
+    /// 移除调用方持有的实例，不应用远程配置文件权限策略。
     pub async fn delete_owned_network_instances(
         &self,
         requested: Vec<uuid::Uuid>,
@@ -814,7 +806,7 @@ where
             .await
     }
 
-    /// Selects caller-owned Instances and removes them under one lock.
+    /// 在同一把锁内筛选并移除调用方持有的实例。
     pub async fn delete_owned_network_instances_selected_by(
         &self,
         select: impl FnOnce() -> Vec<uuid::Uuid>,
@@ -824,7 +816,7 @@ where
         self.delete_owned_network_instances_locked(requested).await
     }
 
-    /// Resolves requested names and removes them in one transaction.
+    /// 在同一事务中按名称解析并移除指定实例。
     pub async fn delete_owned_network_instances_by_name(
         &self,
         requested_names: Vec<String>,
@@ -886,7 +878,7 @@ enum ConfigFileCleanup {
     },
 }
 
-/// Protobuf projection over transport-independent process management.
+/// 基于进程级实例管理器的 Protobuf RPC 适配层。
 pub struct ProcessManagementRpc<F>
 where
     F: InstanceFactory,
@@ -949,8 +941,7 @@ where
         let input = request
             .config
             .ok_or_else(|| anyhow::anyhow!("config is required"))?;
-        // Inspect the DTO before generation: gen_config also fills the old
-        // network-label fallback, which is not an explicit rename request.
+        // 生成配置前先检查 DTO：gen_config 会回退填充网络名，这不代表显式重命名请求。
         let explicit_instance_name = input.instance_name.is_some();
         let config = input.gen_config()?;
         let requested_id = request.inst_id.map(Into::into);
@@ -1225,9 +1216,8 @@ where
         _: BaseController,
         request: GetNetworkInterfacesRequest,
     ) -> rpc_types::error::Result<GetNetworkInterfacesResponse> {
-        // The caller selects an Instance, never an arbitrary Host namespace.
-        // New and stopped central members may not have a runtime yet, so they
-        // use the managed process's default namespace.
+        // 调用方只能按实例选择，不能直接指定任意宿主命名空间；
+        // 尚未启动或已停止的托管成员无运行时，回退到进程默认命名空间。
         let namespace = request
             .inst_id
             .and_then(|id| self.management.instances.config(id.into()))

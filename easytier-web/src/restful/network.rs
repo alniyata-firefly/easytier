@@ -58,24 +58,24 @@ async fn ensure_direct_mutation_allowed(
     Ok(())
 }
 
-fn convert_rpc_error(e: RpcError) -> (StatusCode, Json<Error>) {
-    let status_code = match &e {
+fn convert_rpc_error(error: RpcError) -> (StatusCode, Json<Error>) {
+    let status_code = match &error {
         RpcError::ExecutionError(_) => StatusCode::BAD_REQUEST,
         RpcError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
     };
     let error = Error {
-        message: format!("{:?}", e),
+        message: format!("{:?}", error),
         code: None,
         current_config_revision: None,
     };
     (status_code, Json(error))
 }
 
-fn convert_error(e: RemoteClientError<DbErr>) -> (StatusCode, Json<Error>) {
-    match e {
-        RemoteClientError::PersistentError(e) => convert_db_error(e),
-        RemoteClientError::RpcError(e) => convert_rpc_error(e),
+fn convert_error(error: RemoteClientError<DbErr>) -> (StatusCode, Json<Error>) {
+    match error {
+        RemoteClientError::PersistentError(error) => convert_db_error(error),
+        RemoteClientError::RpcError(error) => convert_rpc_error(error),
         RemoteClientError::ClientNotFound => (
             StatusCode::NOT_FOUND,
             other_error("Client not found").into(),
@@ -96,9 +96,8 @@ async fn direct_edit_source(
     machine_id: uuid::Uuid,
     instance_id: uuid::Uuid,
 ) -> Result<RuntimeConfigSource, HttpHandleError> {
-    // Opening a local instance in Web does not transfer its ownership to Web.
-    // The existing RPC also falls back to persisted metadata for offline edits.
-    // Only a genuinely new instance receives the normal Web-owned source.
+    // 在 Web 端打开本地实例不会将其所有权转移给 Web；
+    // 既有查询在离线编辑时会回退读取持久化元数据，仅全新实例归属 Web 来源。
     match client_mgr
         .handle_get_network_config_with_source((user_id, machine_id), instance_id)
         .await
@@ -114,8 +113,7 @@ async fn ensure_management_access(
     user_id: UserIdInDb,
     machine_id: uuid::Uuid,
 ) -> Result<(), HttpHandleError> {
-    // Offline desired-config editing remains available. A live session must
-    // still hold valid management credentials before any RPC is dispatched.
+    // 离线状态下仍允许编辑期望配置；在线会话派发 RPC 前须确认管理凭据依然有效。
     if let Some(session) = client_mgr.get_session_by_machine_id(user_id, &machine_id)
         && !session.management_access_valid().await
     {
@@ -133,8 +131,7 @@ async fn ensure_client_config_supported(
     machine_id: uuid::Uuid,
     config: &NetworkConfig,
 ) -> Result<(), HttpHandleError> {
-    // Offline desired state can be prepared for a future upgrade. A live
-    // legacy Core must reject options it would otherwise silently discard.
+    // 离线期望状态可提前为后续升级准备；在线旧版内核须拒绝其会静默丢弃的配置项。
     if let Some(session) = client_mgr.get_session_by_machine_id(user_id, &machine_id) {
         session
             .ensure_config_supported(config)
@@ -317,24 +314,11 @@ impl NetworkApi {
         Path(machine_id): Path<uuid::Uuid>,
         Json(payload): Json<ValidateConfigJsonReq>,
     ) -> Result<Json<ValidateConfigResponse>, HttpHandleError> {
-        ensure_management_access(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-        )
-        .await?;
-        ensure_client_config_supported(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-            &payload.config,
-        )
-        .await?;
+        let user_id = super::authed_user_id(&auth_session).await?;
+        ensure_management_access(&client_mgr, user_id, machine_id).await?;
+        ensure_client_config_supported(&client_mgr, user_id, machine_id, &payload.config).await?;
         Ok(client_mgr
-            .handle_validate_config(
-                (super::authed_user_id(&auth_session).await?, machine_id),
-                payload.config,
-            )
+            .handle_validate_config((user_id, machine_id), payload.config)
             .await
             .map_err(convert_error)?
             .into())
@@ -393,17 +377,10 @@ impl NetworkApi {
         State(client_mgr): AppState,
         Path((machine_id, inst_id)): Path<(uuid::Uuid, uuid::Uuid)>,
     ) -> Result<Json<CollectNetworkInfoResponse>, HttpHandleError> {
-        ensure_management_access(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-        )
-        .await?;
+        let user_id = super::authed_user_id(&auth_session).await?;
+        ensure_management_access(&client_mgr, user_id, machine_id).await?;
         Ok(client_mgr
-            .handle_collect_network_info(
-                (super::authed_user_id(&auth_session).await?, machine_id),
-                Some(vec![inst_id]),
-            )
+            .handle_collect_network_info((user_id, machine_id), Some(vec![inst_id]))
             .await
             .map_err(convert_error)?
             .into())
@@ -415,9 +392,8 @@ impl NetworkApi {
         Path(machine_id): Path<uuid::Uuid>,
         body: axum::body::Bytes,
     ) -> Result<Json<CollectNetworkInfoResponse>, HttpHandleError> {
-        // Browser GET requests cannot carry a JSON body. An empty request
-        // observes all instances; retain the legacy JSON selector for callers
-        // that do supply it, and reject malformed selectors explicitly.
+        // 浏览器 GET 请求不携带 JSON 请求体，空请求体表示观测全部实例；
+        // 保留旧版 JSON 选择器兼容，同时显式拒绝格式非法的请求体。
         let payload = if body.is_empty() {
             CollectNetworkInfoJsonReq { inst_ids: None }
         } else {
@@ -428,17 +404,10 @@ impl NetworkApi {
                 )
             })?
         };
-        ensure_management_access(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-        )
-        .await?;
+        let user_id = super::authed_user_id(&auth_session).await?;
+        ensure_management_access(&client_mgr, user_id, machine_id).await?;
         Ok(client_mgr
-            .handle_collect_network_info(
-                (super::authed_user_id(&auth_session).await?, machine_id),
-                payload.inst_ids,
-            )
+            .handle_collect_network_info((user_id, machine_id), payload.inst_ids)
             .await
             .map_err(convert_error)?
             .into())
@@ -449,17 +418,10 @@ impl NetworkApi {
         State(client_mgr): AppState,
         Path(machine_id): Path<uuid::Uuid>,
     ) -> Result<Json<ListNetworkInstanceIdsJsonResp>, HttpHandleError> {
-        ensure_management_access(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-        )
-        .await?;
+        let user_id = super::authed_user_id(&auth_session).await?;
+        ensure_management_access(&client_mgr, user_id, machine_id).await?;
         Ok(client_mgr
-            .handle_list_network_instance_ids((
-                super::authed_user_id(&auth_session).await?,
-                machine_id,
-            ))
+            .handle_list_network_instance_ids((user_id, machine_id))
             .await
             .map_err(convert_error)?
             .into())
@@ -667,10 +629,11 @@ impl NetworkApi {
             });
         }
 
-        machines.sort_by(|a, b| {
-            b.online
-                .cmp(&a.online)
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
+        machines.sort_by(|left, right| {
+            right
+                .online
+                .cmp(&left.online)
+                .then_with(|| right.last_seen.cmp(&left.last_seen))
         });
 
         Ok(Json(ListMachineJsonResp { machines }))
@@ -684,7 +647,7 @@ impl NetworkApi {
         Json(payload): Json<UpdateNetworkStateJsonReq>,
     ) -> Result<(), HttpHandleError> {
         let Some(inst_id) = inst_id else {
-            // not implement disable all
+            // 暂未实现批量禁用全部实例。
             return Err((
                 StatusCode::NOT_IMPLEMENTED,
                 other_error("Not implemented".to_string()).into(),
@@ -722,18 +685,11 @@ impl NetworkApi {
         Path(machine_id): Path<uuid::Uuid>,
         Json(payload): Json<GetNetworkMetasJsonReq>,
     ) -> Result<Json<GetNetworkMetasResponse>, HttpHandleError> {
-        ensure_management_access(
-            &client_mgr,
-            super::authed_user_id(&auth_session).await?,
-            machine_id,
-        )
-        .await?;
+        let user_id = super::authed_user_id(&auth_session).await?;
+        ensure_management_access(&client_mgr, user_id, machine_id).await?;
         Ok(Json(
             client_mgr
-                .handle_get_network_metas(
-                    (super::authed_user_id(&auth_session).await?, machine_id),
-                    payload.instance_ids,
-                )
+                .handle_get_network_metas((user_id, machine_id), payload.instance_ids)
                 .await
                 .map_err(convert_error)?,
         ))
@@ -822,7 +778,7 @@ impl NetworkApi {
         result.map_err(convert_error)
     }
 
-    // --- Token-authenticated machine-scoped handlers (no AuthSession) ---
+    // 以下为内部令牌鉴权的设备级管理接口（不依赖浏览器会话）。
 
     async fn handle_run_network_instance_internal(
         State(client_mgr): AppState,

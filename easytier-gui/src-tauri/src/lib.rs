@@ -1,4 +1,4 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+// Windows Release 模式下禁止弹出额外控制台窗口，切勿删除。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(target_os = "android")]
@@ -16,16 +16,14 @@ use anyhow::Context;
 use easytier::common::config::ConfigSource;
 #[cfg(target_os = "android")]
 use easytier::instance::factory::{NativeCoreInstance, subscribe_native_instance_event};
-use easytier::proto::api::config::{
-    ConfigPatchAction, ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch,
-};
+use easytier::proto::api::config::{ConfigPatchAction, VpnPortalClientPatch};
 use easytier::proto::api::instance::{
     GetVpnPortalInfoRequest, InstanceIdentifier, VpnPortalInfo, VpnPortalRpc,
     VpnPortalRpcClientFactory, instance_identifier,
 };
 use easytier::proto::api::manage::{
     CollectNetworkInfoResponse, GetNetworkInterfacesResponse, ValidateConfigResponse,
-    VpnPortalClientConfig, WebClientService, WebClientServiceClientFactory,
+    VpnPortalClientConfig,
 };
 use easytier::proto::rpc_types::controller::BaseController;
 use easytier::web_client::{self, WebClient};
@@ -42,8 +40,7 @@ use easytier::{
 };
 use easytier_core::management::application_client::{ManagementStatus, OperationOutcome};
 use easytier_core::management::remote_client::{
-    GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, ListNetworkProps, RemoteClientError,
-    RemoteClientManager, Storage,
+    GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientError, RemoteClientManager,
 };
 use easytier_core::process_runtime::CoreProcessRuntime;
 use easytier_core::{
@@ -103,9 +100,7 @@ async fn stop_current_android_networks() -> Result<(), String> {
             ANDROID_TUN_LEASES.cancel_matching(lease.instance_id, &lease.request_id);
             detach_android_tun_locked(&lease).await?;
         }
-        // Closing the OS interface alone leaves peer sessions and forwarding
-        // alive. Stop every local data-plane instance, retaining GUI configs
-        // and the independent management connection.
+        // 仅关闭系统网卡仍会残留节点会话与转发任务；此处停止全部本地数据面实例，保留 GUI 配置与独立管理连接。
         manager
             .retain_network_instances(&[])
             .await
@@ -510,8 +505,7 @@ async fn ensure_native_tun_stop_listener(app: &AppHandle) -> Result<(), String> 
                     };
                     let pause_for_revocation =
                         system_revoked && LOCAL_CLIENT_LIFECYCLE.pause_for_native_stop();
-                    // Cancel synchronously, then leave Android's main thread free.
-                    // Cleanup works even when the WebView receives no JS events.
+                    // 同步取消租约后立即释放 Android 主线程；即使 WebView 未收到 JS 事件也能完成清理。
                     tauri::async_runtime::spawn(async move {
                         let result = if pause_for_revocation {
                             LOCAL_CLIENT_LIFECYCLE
@@ -557,8 +551,7 @@ async fn detach_android_tun_locked(
     if !ANDROID_TUN_LEASES.is_current(lease) {
         return Ok(());
     }
-    // UUID reuse does not grant ownership of a replacement Core's NIC. Keep a
-    // weak identity for exactly the instance which received this attachment.
+    // 复用相同 UUID 并不代表拥有替换后的 Core 网卡，仅对接收本次绑定的具体实例执行清理。
     let mut members = lease.bound_members::<NativeCoreInstance>();
     if members.is_empty() {
         members.extend(lease.bound_instance::<NativeCoreInstance>());
@@ -578,8 +571,7 @@ async fn detach_android_tun_locked(
 
 #[cfg(target_os = "android")]
 async fn cleanup_android_tun(lease: Arc<android_tun_lease::AndroidTunLease>) -> Result<(), String> {
-    // A caller can stop waiting while a different mutation is still finishing.
-    // Keep cleanup alive: dropping a JoinHandle does not cancel its task.
+    // 调用方可能在其他变更尚未结束时超时返回；丢弃 JoinHandle 不会取消后台清理任务。
     let cleanup = tauri::async_runtime::spawn(async move {
         let manager = INSTANCE_MANAGER.read().await.clone();
         if let Some(manager) = manager {
@@ -659,7 +651,7 @@ async fn set_tun_fd(
         use std::os::fd::FromRawFd;
         use tauri_plugin_vpnservice::VpnserviceExt;
 
-        // A replacement must release its predecessor before changing identity.
+        // 替换绑定前必须先释放旧租约，再切换当前归属身份。
         if let Some(previous) = ANDROID_TUN_LEASES.current() {
             ANDROID_TUN_LEASES.cancel_matching(previous.instance_id, &previous.request_id);
             detach_android_tun_locked(&previous).await?;
@@ -674,12 +666,12 @@ async fn set_tun_fd(
             return Err("TUN instance identity is already bound".to_owned());
         }
         let result: Result<(), String> = async {
-            // fcntl safely handles a descriptor closed concurrently by Android.
+            // 即使 Android 并发关闭了原始 fd，fcntl 也能安全返回错误。
             let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 1) };
             if duplicate < 0 {
                 return Err("TUN descriptor is no longer available".to_owned());
             }
-            // The successful duplication creates an exclusively owned fd.
+            // 复制成功后即获得独占所有权的新文件描述符。
             let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) };
             let handle = app.clone();
             let snapshot = tokio::time::timeout(
@@ -715,11 +707,25 @@ async fn set_tun_fd(
                     async {
                         use std::os::fd::AsRawFd;
                         let ids = { get_client_manager!()?.get_enabled_instances_with_tun_ids().collect::<Vec<_>>() };
-                        // Bind exact instances before sending any member operation,
-                        // so cancellation cleans all completed and pending members.
-                        for id in &ids { if let Some(member) = instance_manager.instance(*id) { lease.bind_member(&member); } }
-                        let attached = easytier::instance::factory::attach_mobile_tun_fd(instance_manager.as_ref(), owned_fd.as_raw_fd(), Some(&ids)).await.map_err(|error| error.to_string())?;
-                        if !attached.instance_ids.contains(&target) { return Err("requested network conflicts with the shared TUN configuration".to_owned()); }
+                        // 在发起成员挂载操作前先绑定全部目标实例，确保取消时可清理已完成与进行中的成员。
+                        for id in &ids {
+                            if let Some(member) = instance_manager.instance(*id) {
+                                lease.bind_member(&member);
+                            }
+                        }
+                        let attached = easytier::instance::factory::attach_mobile_tun_fd(
+                            instance_manager.as_ref(),
+                            owned_fd.as_raw_fd(),
+                            Some(&ids),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        if !attached.instance_ids.contains(&target) {
+                            return Err(
+                                "requested network conflicts with the shared TUN configuration"
+                                    .to_owned(),
+                            );
+                        }
                         Ok::<(), String>(())
                     },
                 ) => result
@@ -826,7 +832,7 @@ async fn update_network_config_state(
         .map_err(|e: uuid::Error| e.to_string())?;
     let client_manager = get_client_manager!()?;
     let _mutation = GUI_CONFIG_MUTATION.lock().await;
-    let (cfg, source) = client_manager
+    let (_cfg, source) = client_manager
         .handle_get_network_config_with_source(manager::GuiHost(app.clone()), instance_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1070,7 +1076,7 @@ fn normalize_normal_mode_rpc_portal(portal: &str) -> Result<(url::Url, url::Url)
         .map_err(|e| format!("invalid rpc portal: {:#}", e))?;
     let bind_url = portal_url.clone();
     let mut connect_url = portal_url.clone();
-    // if bind addr is 0.0.0.0, should convert to 127.0.0.1
+    // 监听地址为 0.0.0.0 时，本地连接地址转换为 127.0.0.1。
     if connect_url.host_str() == Some("0.0.0.0") {
         connect_url.set_host(Some("127.0.0.1")).unwrap();
     }
@@ -1542,7 +1548,6 @@ mod manager {
 #[cfg(not(target_os = "android"))]
 mod service {
     use anyhow::Context;
-    use easytier_core::process_runtime::CoreProcessRuntime;
 
     #[derive(Clone, serde::Serialize, serde::Deserialize)]
     pub struct ServiceOptions {
@@ -1566,9 +1571,7 @@ mod service {
                 "--file-log-dir".into(),
                 self.file_log_dir.clone().into(),
                 "--daemon".into(),
-                // A Windows service can run under a different account and
-                // state directory. Use the GUI's persistent identity so the
-                // same management token stays bound across mode switches.
+                // Windows 系统服务可能运行在不同账户和状态目录下，显式传递 GUI 持久化 machine_id 以保持管理令牌绑定一致。
                 "--machine-id".into(),
                 machine_id.to_string().into(),
             ];
@@ -1593,7 +1596,7 @@ mod service {
 
     #[cfg(target_os = "macos")]
     fn service_environment() -> Option<Vec<(String, String)>> {
-        // System LaunchDaemons run as root but launchd does not provide HOME.
+        // 系统级 LaunchDaemon 以 root 运行且 launchd 不提供 HOME 环境变量。
         Some(vec![("HOME".to_string(), "/var/root".to_string())])
     }
 
@@ -1741,8 +1744,7 @@ pub fn run_gui() -> std::process::ExitCode {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        // The user-session tray already enforces a single GUI instance.
-        // Its elevated child must not compete for the same D-Bus name.
+        // 用户会话托盘进程已保证单实例，提权后的子进程不得再争抢同一 D-Bus 名称。
         if !uses_user_tray() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
                 if let Some(window) = app.webview_windows().values().next() {
@@ -1771,7 +1773,7 @@ pub fn run_gui() -> std::process::ExitCode {
                 }
             }
 
-            // for logging config
+            // 初始化文件日志配置。
             let Ok(log_dir) = get_log_dir(app.app_handle()) else {
                 return Ok(());
             };
@@ -1788,7 +1790,7 @@ pub fn run_gui() -> std::process::ExitCode {
                 return Ok(());
             };
 
-            // for tray icon, menu need to be built in js
+            // 创建托盘图标，菜单项由前端动态构建。
             #[cfg(not(target_os = "android"))]
             if !uses_user_tray() {
                 let _tray_menu = TrayIconBuilder::with_id("main")

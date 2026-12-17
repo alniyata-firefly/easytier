@@ -92,8 +92,7 @@ async fn write_one(
     fec: &PeerConnFec,
     tx: &mut Tx,
 ) -> Result<(), TunnelError> {
-    // Preserve one send future across cache-maintenance wakeups. Retrying a
-    // partially accepted Sink::send would duplicate the packet.
+    // 在缓存清理唤醒之间复用同一次发送 Future，避免重发已被 Sink 部分接收的报文。
     let send = timeout(Duration::from_secs(7), sink.send(packet));
     tokio::pin!(send);
     loop {
@@ -105,7 +104,9 @@ async fn write_one(
                 tx.expire(now);
             },
             _ = fec.writer_wake.notified() => {
-                if fec.closed() { return Err(TunnelError::Shutdown); }
+                if fec.closed() {
+                    return Err(TunnelError::Shutdown);
+                }
             }
         }
     }
@@ -218,9 +219,8 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
             }
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(packet))) => {
-                    // Classify before any peer filter, even while handshaking.
-                    // A framed datagram may overtake the last plain handshake;
-                    // changing the parser with activation would misread it.
+                    // 即使仍在握手阶段也先于过滤链分类帧类型：FEC 数据报可能早于最后一个明文握手包到达，
+                    // 若按激活状态切换解析器会导致误读。
                     if wire::classify(&packet) == wire::FrameKind::Plain {
                         if let Some(result) = this.filter.after_received(Ok(packet)) {
                             return Poll::Ready(Some(result));

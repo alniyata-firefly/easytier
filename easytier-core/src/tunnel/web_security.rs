@@ -389,9 +389,7 @@ pub async fn upgrade_client_tunnel_nk(
     let root_key_len = state
         .read_message(msg2_cipher, &mut root_key_buf)
         .map_err(|e| {
-            TunnelError::InvalidPacket(format!(
-                "noise nk server authentication failed: {e}"
-            ))
+            TunnelError::InvalidPacket(format!("noise nk server authentication failed: {e}"))
         })?;
     if root_key_len != root_key_buf.len() {
         return Err(TunnelError::InvalidPacket(format!(
@@ -419,9 +417,7 @@ pub async fn accept_or_upgrade_server_tunnel_with_key(
     server_private_key: Option<&[u8; 32]>,
 ) -> Result<(Box<dyn Tunnel>, bool), TunnelError> {
     let info = tunnel.info();
-    let (stream, sink) = tunnel.split();
-    let mut stream = stream;
-    let mut sink = sink;
+    let (mut stream, mut sink) = tunnel.split();
 
     let first_packet = match timeout(WEB_SECURE_ACCEPT_TIMEOUT, stream.next()).await {
         Ok(Some(Ok(packet))) => packet,
@@ -442,9 +438,9 @@ pub async fn accept_or_upgrade_server_tunnel_with_key(
             )
         })?;
         let web_cipher_algorithm = web_secure_cipher_algorithm()?;
-        let params: NoiseParams = NOISE_NK_PATTERN
-            .parse()
-            .map_err(|e| TunnelError::InternalError(format!("parse noise nk params failed: {e}")))?;
+        let params: NoiseParams = NOISE_NK_PATTERN.parse().map_err(|e| {
+            TunnelError::InternalError(format!("parse noise nk params failed: {e}"))
+        })?;
         let mut state = Builder::new(params)
             .prologue(NOISE_NK_PROLOGUE)
             .map_err(|e| TunnelError::InternalError(format!("set nk prologue failed: {e}")))?

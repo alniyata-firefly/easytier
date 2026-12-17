@@ -1,4 +1,4 @@
-// sea-orm-cli generate entity -u sqlite:./et.db -o easytier-web/src/db/entity/ --with-serde both --with-copy-enums
+// 实体生成命令：sea-orm-cli generate entity -u sqlite:./et.db -o easytier-web/src/db/entity/ --with-serde both --with-copy-enums
 mod central_intent;
 mod device_access_tokens;
 mod device_rebind_requests;
@@ -34,11 +34,11 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
     types::chrono,
 };
-use std::str::FromStr as _;
-use std::time::Duration;
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+use std::str::FromStr as _;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::migrator;
@@ -252,7 +252,7 @@ pub struct Db {
     db_path: String,
     db: SqlitePool,
     orm_db: DatabaseConnection,
-    /// Serializes credential mutation against application of validated sessions.
+    /// 串行化凭据变更与已校验会话的应用，防止竞态。
     pub(crate) device_auth_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -282,8 +282,8 @@ impl Db {
         }
         restrict_database_file_permissions(db_path)?;
 
-        let mut options = SqliteConnectOptions::from_str(db_path)?
-            .busy_timeout(Duration::from_secs(5));
+        let mut options =
+            SqliteConnectOptions::from_str(db_path)?.busy_timeout(Duration::from_secs(5));
         if db_path != ":memory:" {
             options = options
                 .journal_mode(SqliteJournalMode::Wal)
@@ -312,7 +312,10 @@ impl Db {
     ) -> anyhow::Result<easytier_core::tunnel::web_security::WebServerStaticKeypair> {
         use easytier_core::tunnel::web_security::{WebServerStaticKeypair, parse_key_32};
 
-        if let Some(raw) = override_private_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw) = override_private_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let key = parse_key_32(raw)?;
             return WebServerStaticKeypair::from_private_key(key);
         }
@@ -354,18 +357,17 @@ impl Db {
         &self,
         user_name: T,
     ) -> Result<Option<UserIdInDb>, DbErr> {
-        use entity::users as u;
+        use entity::users;
 
-        let user = u::Entity::find()
-            .filter(u::Column::Username.eq(user_name.to_string()))
+        let user = users::Entity::find()
+            .filter(users::Column::Username.eq(user_name.to_string()))
             .one(self.orm_db())
             .await?;
 
-        Ok(user.map(|u| u.id))
+        Ok(user.map(|user| user.id))
     }
 
-    /// `password_hash` must be pre-hashed by the caller.
-    /// Creates user + joins "users" group in one transaction. Returns the created user model.
+    /// `password_hash` 须由调用方预先哈希；在同一事务中创建用户并加入 "users" 分组。
     pub async fn create_user_and_join_users_group(
         &self,
         username: &str,
@@ -393,12 +395,14 @@ impl Db {
             .await?
             .ok_or_else(|| DbErr::Custom("Users group not found".to_string()))?;
 
-        let ug_active = users_groups::ActiveModel {
+        let user_group_active = users_groups::ActiveModel {
             user_id: Set(new_user.id),
             group_id: Set(users_group.id),
             ..Default::default()
         };
-        users_groups::Entity::insert(ug_active).exec(&txn).await?;
+        users_groups::Entity::insert(user_group_active)
+            .exec(&txn)
+            .await?;
 
         txn.commit().await?;
 
@@ -410,12 +414,12 @@ impl Db {
         let hashed_password =
             tokio::task::spawn_blocking(move || password_auth::generate_hash(&random_password))
                 .await
-                .map_err(|e| DbErr::Custom(format!("Failed to hash password: {}", e)))?;
+                .map_err(|error| DbErr::Custom(format!("Failed to hash password: {}", error)))?;
         self.create_user_and_join_users_group(username, hashed_password)
             .await
     }
 
-    // TODO: currently we don't have a token system, so we just use the user name as token
+    // 兼容模式：未启用独立设备令牌时直接以用户名作为令牌。
     pub async fn get_user_id_by_token<T: ToString>(
         &self,
         token: T,
@@ -427,11 +431,11 @@ impl Db {
         &self,
         (user_id, device_id): (UserIdInDb, Uuid),
     ) -> Result<Option<String>, DbErr> {
-        use entity::managed_config_revisions as mcr;
+        use entity::managed_config_revisions;
 
-        let revision = mcr::Entity::find()
-            .filter(mcr::Column::UserId.eq(user_id))
-            .filter(mcr::Column::DeviceId.eq(device_id.to_string()))
+        let revision = managed_config_revisions::Entity::find()
+            .filter(managed_config_revisions::Column::UserId.eq(user_id))
+            .filter(managed_config_revisions::Column::DeviceId.eq(device_id.to_string()))
             .one(self.orm_db())
             .await?;
 
@@ -443,13 +447,19 @@ impl Db {
         (user_id, device_id): (UserIdInDb, Uuid),
         config_revision: &str,
     ) -> Result<(), DbErr> {
-        use entity::managed_config_revisions as mcr;
+        use entity::managed_config_revisions;
 
         let now = chrono::Local::now().fixed_offset();
-        let on_conflict = OnConflict::columns([mcr::Column::UserId, mcr::Column::DeviceId])
-            .update_columns([mcr::Column::ConfigRevision, mcr::Column::UpdateTime])
-            .to_owned();
-        let insert_m = mcr::ActiveModel {
+        let on_conflict = OnConflict::columns([
+            managed_config_revisions::Column::UserId,
+            managed_config_revisions::Column::DeviceId,
+        ])
+        .update_columns([
+            managed_config_revisions::Column::ConfigRevision,
+            managed_config_revisions::Column::UpdateTime,
+        ])
+        .to_owned();
+        let active_model = managed_config_revisions::ActiveModel {
             user_id: Set(user_id),
             device_id: Set(device_id.to_string()),
             config_revision: Set(config_revision.to_string()),
@@ -458,7 +468,7 @@ impl Db {
             ..Default::default()
         };
 
-        mcr::Entity::insert(insert_m)
+        managed_config_revisions::Entity::insert(active_model)
             .on_conflict(on_conflict)
             .try_insert()
             .exec(self.orm_db())
@@ -711,8 +721,8 @@ impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for
         network_config: NetworkConfig,
         source: ConfigSource,
     ) -> Result<(), DbErr> {
-        let network_config =
-            serde_json::to_string(&network_config).map_err(|e| DbErr::Json(e.to_string()))?;
+        let network_config = serde_json::to_string(&network_config)
+            .map_err(|error| DbErr::Json(error.to_string()))?;
         let mut transaction = self
             .db
             .begin_with("BEGIN IMMEDIATE")
@@ -815,20 +825,21 @@ impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for
         (user_id, device_id): (UserIdInDb, Uuid),
         props: ListNetworkProps,
     ) -> Result<Vec<user_running_network_configs::Model>, DbErr> {
-        use entity::user_running_network_configs as urnc;
-
-        let configs = urnc::Entity::find().filter(urnc::Column::UserId.eq(user_id));
+        let configs = user_running_network_configs::Entity::find()
+            .filter(user_running_network_configs::Column::UserId.eq(user_id));
         let configs = if matches!(
             props,
             ListNetworkProps::EnabledOnly | ListNetworkProps::DisabledOnly
         ) {
-            configs
-                .filter(urnc::Column::Disabled.eq(matches!(props, ListNetworkProps::DisabledOnly)))
+            configs.filter(
+                user_running_network_configs::Column::Disabled
+                    .eq(matches!(props, ListNetworkProps::DisabledOnly)),
+            )
         } else {
             configs
         };
         let configs = if !device_id.is_nil() {
-            configs.filter(urnc::Column::DeviceId.eq(device_id.to_string()))
+            configs.filter(user_running_network_configs::Column::DeviceId.eq(device_id.to_string()))
         } else {
             configs
         };
@@ -843,12 +854,10 @@ impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for
         (user_id, device_id): (UserIdInDb, Uuid),
         network_inst_id: &str,
     ) -> Result<Option<user_running_network_configs::Model>, DbErr> {
-        use entity::user_running_network_configs as urnc;
-
-        let config = urnc::Entity::find()
-            .filter(urnc::Column::UserId.eq(user_id))
-            .filter(urnc::Column::DeviceId.eq(device_id.to_string()))
-            .filter(urnc::Column::NetworkInstanceId.eq(network_inst_id))
+        let config = user_running_network_configs::Entity::find()
+            .filter(user_running_network_configs::Column::UserId.eq(user_id))
+            .filter(user_running_network_configs::Column::DeviceId.eq(device_id.to_string()))
+            .filter(user_running_network_configs::Column::NetworkInstanceId.eq(network_inst_id))
             .one(self.orm_db())
             .await?;
 

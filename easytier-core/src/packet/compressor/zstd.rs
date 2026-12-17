@@ -13,7 +13,7 @@ pub(super) const AVAILABLE: bool = true;
 #[cfg(not(feature = "zstd"))]
 pub(super) const AVAILABLE: bool = false;
 
-// IEEE WAN low-latency Zstd fast level (level 1, 100% RFC 8878 wire-compatible).
+// 低延迟 Zstd 快速压缩级别（level 1，与 RFC 8878 线缆格式完全兼容）。
 #[cfg(feature = "zstd")]
 const ZSTD_FAST_LEVEL: i32 = 1;
 
@@ -59,8 +59,7 @@ pub(super) fn decompress(
         let ctx = match slot.as_mut() {
             Some(ctx) => ctx,
             None => slot.insert(
-                bulk::Decompressor::new()
-                    .context("Failed to initialize Zstd decompressor")?,
+                bulk::Decompressor::new().context("Failed to initialize Zstd decompressor")?,
             ),
         };
         if let Some(exact) = expected_len.filter(|&n| n > 0 && n <= 64 * 1024) {

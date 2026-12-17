@@ -57,7 +57,7 @@ impl PmtudConfig {
         }
     }
 
-    /// Outer IP + UDP header + PeerManagerHeader + AEAD/Session overhead (excluding FEC).
+    /// 外层 IP + UDP 头 + PeerManagerHeader + AEAD/会话开销（不含 FEC）。
     pub(super) fn base_wire_overhead(self) -> u16 {
         let ip_udp: u16 = if self.is_ipv6 { 48 } else { 28 };
         let peer_hdr: u16 = 16;
@@ -69,12 +69,12 @@ impl PmtudConfig {
         if self.fec_enabled { 16 } else { 0 }
     }
 
-    /// Payload length for a Ping probe targeting `outer_mtu` bytes on the wire.
+    /// 构造目标线缆长度为 `outer_mtu` 字节的 DPLPMTUD Ping 探测载荷长度。
     pub(super) fn ping_payload_len(self, outer_mtu: u16) -> usize {
         usize::from(outer_mtu.saturating_sub(self.base_wire_overhead())).max(4)
     }
 
-    /// Usable inner data payload MTU accounting for outer IP/UDP, crypto, and FEC headers.
+    /// 扣除底层 IP/UDP、加密与 FEC 头部开销后的可用内层数据 MTU。
     pub(super) fn effective_data_mtu(self, outer_mtu: u16) -> u16 {
         outer_mtu
             .saturating_sub(self.base_wire_overhead())
@@ -114,7 +114,7 @@ impl PathMtuProber {
             if now.duration_since(done_at) < PMTU_REPROBE_INTERVAL {
                 return None;
             }
-            // Periodic re-probe to detect path MTU changes or blackholes.
+            // 到达复探周期后重启阶梯探测，及时感知路径 MTU 变化或黑洞。
             self.search_complete_at = None;
             self.attempts_at_step = 0;
             self.confirmed_failures = 0;
@@ -146,10 +146,11 @@ impl PathMtuProber {
         }
         self.attempts_at_step = 0;
         if probed_outer <= self.confirmed_outer_mtu {
-            // Even our confirmed baseline MTU failed while small liveness pings succeeded:
-            // blackhole detected -> step down to safe fallback MTU.
+            // 小包保活正常但已确认的基线 MTU 探测失败，判定存在路径黑洞并回退到安全 MTU。
             self.confirmed_failures += 1;
-            if self.confirmed_failures >= PMTU_BLACKHOLE_THRESHOLD || probed_outer == PMTU_PROBE_LADDER[0] {
+            if self.confirmed_failures >= PMTU_BLACKHOLE_THRESHOLD
+                || probed_outer == PMTU_PROBE_LADDER[0]
+            {
                 self.confirmed_outer_mtu = PMTU_SAFE_FALLBACK;
                 self.published_data_mtu.store(
                     self.config.effective_data_mtu(self.confirmed_outer_mtu),
@@ -159,7 +160,7 @@ impl PathMtuProber {
                 return;
             }
         }
-        // Hit path MTU ceiling: stop probing larger sizes until reprobe interval.
+        // 已触及路径 MTU 上限，停止继续向上探测直至下次复探周期。
         self.search_complete_at = Some(now);
     }
 
@@ -276,7 +277,7 @@ impl PingIntervalController {
         if self.loss_counter.load(Ordering::Relaxed) > 0 {
             self.backoff_idx = 0;
         } else if self.tx_increase() && !self.rx_increase() {
-            // if tx increase but rx not increase, we should do pingpong more frequently
+            // 仅发送增长而接收无增长时缩短探测间隔，尽快确认链路存活状态。
             self.backoff_idx = 0;
         }
 
@@ -289,7 +290,7 @@ impl PingIntervalController {
 
         self.backoff_idx = std::cmp::min(self.backoff_idx + 1, self.max_backoff_idx);
 
-        // use this makes two peers not pingpong at the same time
+        // 随机回退一级退避步长，错开两端同步发起 Ping 的相位。
         if self.backoff_idx > self.max_backoff_idx - 2 && thread_rng().gen_bool(0.2) {
             self.backoff_idx -= 1;
         }
@@ -401,9 +402,7 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        if payload.len() == payload_len
-                            && payload[0..4] == seq.to_le_bytes()
-                        {
+                        if payload.len() == payload_len && payload[0..4] == seq.to_le_bytes() {
                             return true;
                         }
                     }
@@ -422,7 +421,7 @@ impl PeerConnPinger {
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
-        // should add seq here. so latency can be calculated more accurately
+        // 携带递增序号以严格匹配对应 Pong，避免乱序或滞后回包干扰 RTT 测量。
         let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
@@ -480,9 +479,9 @@ impl PeerConnPinger {
     pub async fn pingpong(&mut self) {
         let my_node_id = self.my_peer_id;
 
-        // one with 1% precision
+        // 窗口大小为 100，提供 1% 精度的丢包率统计。
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // disconnect the connection if lost 5 pingpong consecutively
+        // 连续 5 次 Ping 超时后主动断开连接。
         let loss_counter = Arc::new(AtomicU32::new(0));
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
@@ -530,15 +529,16 @@ impl PeerConnPinger {
             req_seq = req_seq.wrapping_add(1);
 
             if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
+                // 存活回显仅证明连接可达，不能反映排队延迟；仅由匹配的 Pong 更新 RTT 样本。
                 if let PingResponse::Pong(lat) = response {
                     let rtt_us = *lat as u32;
                     self.latency_stats.record_latency(rtt_us);
                     let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_max_queue_delay_us(max_delay_us);
-                    if let Some(target_outer_mtu) =
-                        self.pmtud.as_mut().and_then(|p| p.next_probe(Instant::now()))
+                    if let Some(target_outer_mtu) = self
+                        .pmtud
+                        .as_mut()
+                        .and_then(|p| p.next_probe(Instant::now()))
                     {
                         let payload_len = self
                             .pmtud
@@ -871,6 +871,9 @@ mod tests {
         prober.record_failure(1280, later);
         assert_eq!(prober.next_probe(later), Some(1280));
         prober.record_failure(1280, later);
-        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(PMTU_SAFE_FALLBACK));
+        assert_eq!(
+            prober.effective_data_mtu(),
+            cfg.effective_data_mtu(PMTU_SAFE_FALLBACK)
+        );
     }
 }

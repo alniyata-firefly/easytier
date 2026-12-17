@@ -104,10 +104,10 @@ function oneTunnelProto(tunnel?: TunnelInfo): string {
   if (local_addr?.url) {
     try {
       const urlObj = new URL(local_addr.url, 'http://dummy');
-      // IPv6 addresses in URLs are enclosed in brackets and contain ':'
+      // URL 中的 IPv6 地址带方括号且包含冒号。
       isIPv6 = /^\[.*:.*\]$/.test(urlObj.hostname);
     } catch (e) {
-      // fallback to original check if URL parsing fails
+      // URL 解析失败时回退到方括号检测。
       isIPv6 = local_addr.url.indexOf('[') >= 0;
     }
   }
@@ -142,13 +142,11 @@ const myNodeInfoChips = computed(() => {
   if (!my_node_info)
     return chips
 
-  // peer id
   chips.push({
     label: `Peer ID: ${my_node_info.peer_id}`,
     icon: '',
   } as Chip)
 
-  // TUN Device Name
   const dev_name = props.curNetworkInst.detail?.dev_name
   if (dev_name) {
     chips.push({
@@ -157,13 +155,11 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  // virtual ipv4
   chips.push({
     label: `Virtual IPv4: ${ipv4InetToString(my_node_info.virtual_ipv4)}`,
     icon: '',
   } as Chip)
 
-  // local ipv4s
   const local_ipv4s = my_node_info.ips?.interface_ipv4s
   for (const [idx, ip] of local_ipv4s?.entries() ?? []) {
     chips.push({
@@ -172,7 +168,6 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  // local ipv6s
   const local_ipv6s = my_node_info.ips?.interface_ipv6s
   for (const [idx, ip] of local_ipv6s?.entries() ?? []) {
     chips.push({
@@ -181,7 +176,6 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  // public ip
   const public_ip = my_node_info.ips?.public_ipv4
   if (public_ip) {
     chips.push({
@@ -198,7 +192,6 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  // listeners:
   const listeners = my_node_info.listeners
   for (const [idx, listener] of listeners?.entries() ?? []) {
     chips.push({

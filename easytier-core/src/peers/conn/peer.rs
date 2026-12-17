@@ -38,14 +38,9 @@ type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
 const PATH_SWITCH_MIN_HYSTERESIS_US: u64 = 5_000;
 
-/// Composite path cost in microseconds factoring in RTT, EWMA jitter (2x weight),
-/// and linear + quadratic packet loss penalty. Reduces to pure `latency_us` when
-/// `jitter_us == 0 && loss_rate_pct == 0`.
-pub(crate) fn effective_path_cost_us(
-    latency_us: u64,
-    jitter_us: u64,
-    loss_rate_pct: u32,
-) -> u64 {
+/// 综合路径代价（微秒），同时考虑 RTT、EWMA 抖动（2 倍权重）以及线性+二次丢包惩罚。
+/// 当 `jitter_us == 0 && loss_rate_pct == 0` 时退化为纯 `latency_us`。
+pub(crate) fn effective_path_cost_us(latency_us: u64, jitter_us: u64, loss_rate_pct: u32) -> u64 {
     let loss = u64::from(loss_rate_pct.min(100));
     let loss_penalty_us = loss
         .saturating_mul(5_000)
@@ -71,7 +66,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
         if latency > 0 {
             0
         } else if conn.is_hole_punched() {
-            // Prefer regular connections until hole punching has a measured RTT.
+            // 打洞连接在测得 RTT 前优先选择常规连接。
             2
         } else {
             1
@@ -239,8 +234,7 @@ impl Peer {
                         let _update_guard = default_conn_update_lock_copy.lock();
                         if let Some(current) = default_conn_copy.load_full() {
                             let current_key = conn_selection_key(&current);
-                            let hysteresis =
-                                (current_key.1 / 6).max(PATH_SWITCH_MIN_HYSTERESIS_US);
+                            let hysteresis = (current_key.1 / 6).max(PATH_SWITCH_MIN_HYSTERESIS_US);
                             let should_switch = current.is_closed()
                                 || conns_copy.iter().any(|entry| {
                                     let cand = entry.value();
@@ -365,8 +359,7 @@ impl Peer {
                     .as_ref()
                     .is_none_or(|next| preferred_key(&current).0 <= preferred_key(next).0)
             {
-                // Keep a healthy connection within the same family. A smaller
-                // ping fluctuation or another v6 connection must not move flows.
+                // 保持同地址族内的健康连接，避免因轻微 RTT 波动或另一条 IPv6 连接引起流迁移。
                 return Some(current);
             }
             self.default_conn.store(selected.clone());
@@ -378,8 +371,7 @@ impl Peer {
             return Some(conn);
         }
 
-        // Unmeasured paths are usable for startup/recovery, but cannot outrank a
-        // measured path merely because their RTT is still zero.
+        // 尚未测得 RTT 的路径可用于启动与恢复，但不能因为延迟初始为 0 而优先于已测量路径。
         let selected = self
             .conns
             .iter()
@@ -417,8 +409,7 @@ impl Peer {
                 bucket, "no usable flow connection");
             return None;
         };
-        // A collision joins the bucket's active binding rather than evicting an
-        // existing flow. This bounds memory without migrating flows under load.
+        // 哈希碰撞时复用该桶现有活跃绑定而非淘汰已有流，兼顾内存有界与负载下不迁移流。
         flows.bind(bucket, conn.get_conn_id(), Instant::now());
         drop(flows);
         tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
@@ -433,7 +424,7 @@ impl Peer {
         }
     }
 
-    /// Returns the unsent packet only when no usable connection can be selected.
+    /// 仅当没有可选的可用连接时返回未发送的原始报文。
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
@@ -482,7 +473,7 @@ impl Peer {
     pub async fn list_peer_conns(&self) -> Vec<PeerConnInfo> {
         let mut conns = vec![];
         for conn in self.conns.iter() {
-            // do not lock here, otherwise it will cause dashmap deadlock
+            // 先复制 Arc 再在迭代外读取连接信息，避免 DashMap 分片锁死锁。
             conns.push(conn.clone());
         }
 
@@ -555,7 +546,6 @@ impl Peer {
     }
 }
 
-// pritn on drop
 impl Drop for Peer {
     fn drop(&mut self) {
         self.conns.retain(|_, conn| {

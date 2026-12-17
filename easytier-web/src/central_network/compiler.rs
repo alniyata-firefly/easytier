@@ -76,10 +76,9 @@ pub enum CompileError {
     UnknownAclGroup(String),
 }
 
-/// Compile a complete network intent without consulting external state.
+/// 在不依赖外部状态的前提下编译完整的中心化网络意图。
 ///
-/// Input order is deliberately normalized. Callers can therefore compare the
-/// result directly when deciding whether materialized desired state changed.
+/// 输入顺序会被规范化，调用方可直接比较编译结果以判断期望状态是否变化。
 pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, CompileError> {
     validate_network(intent)?;
 
@@ -176,8 +175,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
 
 fn ensure_p2p_listener(config: &mut NetworkConfig) {
     if config.listener_urls.iter().all(String::is_empty) && config.disable_p2p != Some(true) {
-        // Each instance gets its own OS-assigned port. Core adds an IPv6 shadow
-        // when enabled and advertises both listeners' actual bound ports.
+        // 为每个实例分配操作系统随机端口；启用 IPv6 时内核会补充 IPv6 伴随监听并通告实际绑定端口。
         config.listener_urls = vec!["udp://0.0.0.0:0".to_owned()];
     }
 }
@@ -465,8 +463,7 @@ fn assign_addresses(
         result.insert(member.id, Some(address));
     }
 
-    // Explicit addresses take precedence over previous automatic allocations.
-    // Reserve every reusable allocation before assigning any new address.
+    // 手动指定地址优先于历史自动分配；在分配新地址前先保留所有仍有效的既有分配。
     if let Some(subnet) = subnet {
         for member in members {
             if result.contains_key(&member.id) {
@@ -546,9 +543,9 @@ fn validate_acl(
         .iter()
         .flat_map(|credential| credential.grant.acl_groups.iter().map(String::as_str))
         .collect();
-    for id in policy.member_defaults.keys() {
-        if !member_ids.contains(id) {
-            return Err(CompileError::UnknownAclMember(*id));
+    for member_id in policy.member_defaults.keys() {
+        if !member_ids.contains(member_id) {
+            return Err(CompileError::UnknownAclMember(*member_id));
         }
     }
     let mut rule_ids = HashSet::new();
@@ -659,9 +656,8 @@ fn compile_acl(
     let Some(policy) = policy else {
         return members.iter().map(|member| (member.id, None)).collect();
     };
-    // Permanent members already hold the network admin secret and trust one
-    // another. Shared group proofs express policy, not isolation from admins.
-    // Untrusted devices must use credential identities instead.
+    // 永久成员已持有网络管理员密钥并彼此信任，共享分组证明仅用于表达策略而非隔离管理员；
+    // 非受信任设备必须使用临时凭据身份。
     let permanent_groups: Vec<_> = members
         .iter()
         .filter(|member| member.credential_id.is_none())

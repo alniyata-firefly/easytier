@@ -156,18 +156,17 @@ impl PeerRpcManagerTransport for RpcTransport {
             .peers
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
-        // NOTE: if route info is not exchanged, this will return None. treat it as public server.
+        // 若尚未交换路由信息则默认按公共服务器处理；但直连节点必然不是公共服务器。
         let is_dst_peer_public_server = peers
             .get_route_peer_info(dst_peer_id)
             .await
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
-            // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
-        // send to self and this packet will be forwarded in peer_recv loop
+        // 投递至本端接收循环，由 peer_recv 统一执行转发路由。
         peers.send_msg_directly(msg, self.my_peer_id).await?;
         Ok(())
     }
@@ -209,10 +208,8 @@ pub struct PortablePeerManagerConfig {
     pub snapshot: PeerRuntimeSnapshot,
     pub route_algo: RouteAlgoType,
     pub exit_nodes: Vec<IpAddr>,
-    /// Defaults inherited by peer contexts created for foreign networks.
-    ///
-    /// This is explicit because those contexts participate in the same
-    /// handshake as the parent but do not inherit all parent policy flags.
+    /// 跨网络上下文继承的默认标志位。
+    /// 跨网络上下文复用父节点握手流程，但不直接继承父节点的全部策略标志，因此显式声明。
     pub foreign_context_default_flags: Flags,
 }
 
@@ -395,14 +392,11 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
 
-    // For credential nodes, network_secret_digest is either None or all-zeros
-    // (all-zeros when received over the wire via handshake).
-    // In this case, only compare network_name.
+    // 凭据节点的 network_secret_digest 为 None 或握手线缆传入的全零，此时仅比对 network_name。
     let my_digest_empty = network_secret_digest_is_empty(local_identity);
     let peer_digest_empty = network_secret_digest_is_empty(&peer_identity);
 
     let identity_ok = if my_digest_empty || peer_digest_empty {
-        // Credential node: only check network_name
         local_identity.network_name == peer_identity.network_name
     } else {
         local_identity == &peer_identity
@@ -699,13 +693,11 @@ async fn init_packet_process_pipeline(
     nic_channel: HostPacketSender,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 ) {
-    // for tun/tap ip/eth packet.
     append_peer_pipeline(
         peer_packet_process_pipeline,
         permanent_peer_pipeline_entry(Box::new(NicPacketProcessor { nic_channel })),
     );
 
-    // for peer rpc packet
     append_peer_pipeline(
         peer_packet_process_pipeline,
         permanent_peer_pipeline_entry(Box::new(PeerRpcPacketProcessor {
@@ -724,7 +716,6 @@ async fn add_route<T>(
 ) where
     T: Route + PeerPacketFilter + Send + Sync + 'static,
 {
-    // for route
     append_peer_pipeline(
         peer_packet_process_pipeline,
         permanent_peer_pipeline_entry(Box::new(route.clone())),
@@ -798,8 +789,7 @@ fn check_resolved_remote_addr_not_from_virtual_network(
         return Ok(());
     };
 
-    // If no-tun is enabled, the src ip of packet in virtual network is converted to loopback.
-    // TCP/QUIC/KCP proxy listeners already filter those connections.
+    // 启用 no-tun 时虚拟网络流量的源 IP 会映射为回环地址；TCP/QUIC/KCP 代理监听器已自行过滤此类连接。
     if ip.is_loopback() || !context.is_ip_in_same_network(&ip) {
         return Ok(());
     }
@@ -885,8 +875,7 @@ impl PeerManagerCore {
             anyhow::bail!("portable peer manager construction requires an entered Tokio runtime");
         }
 
-        // Peer IDs identify one live process incarnation. They are never
-        // configuration: every new PeerManager gets a fresh runtime identity.
+        // PeerId 仅标识单个运行中的进程实例而非持久化配置，每次新建 PeerManager 均重新生成。
         let my_peer_id = random_peer_id();
         runtime.core.node.peer_id = Some(my_peer_id);
         let instance_id = runtime
@@ -1310,7 +1299,7 @@ impl PeerManagerCore {
         self.get_route().list_foreign_network_info().await
     }
 
-    /// Whether the foreign network peer map can route back to `peer_id`.
+    /// 查询跨网络节点映射表是否具备回程路由至 `peer_id` 的网关。
     #[doc(hidden)]
     pub async fn foreign_network_has_gateway(
         &self,
@@ -1339,7 +1328,7 @@ impl PeerManagerCore {
         self.acl_filter.get_stats()
     }
 
-    /// Bytes charged by the foreign network forward limiter, if configured.
+    /// 返回跨网络转发限速器已计费字节数（若已配置）。
     #[doc(hidden)]
     pub fn foreign_forward_metered_bytes(&self, network_name: &str) -> Option<u64> {
         self.context
@@ -1347,7 +1336,7 @@ impl PeerManagerCore {
             .map(|limiter| limiter.metered_bytes())
     }
 
-    /// Bytes charged by the instance-wide receive limiter, if configured.
+    /// 返回实例级接收限速器已计费字节数（若已配置）。
     #[doc(hidden)]
     pub fn instance_recv_metered_bytes(&self) -> Option<u64> {
         self.context
@@ -1382,8 +1371,7 @@ impl PeerManagerCore {
         let next_acl = reload_acl.then(|| config.services.acl.clone());
         let next_built_acl = next_acl.as_ref().map(AclRuleConfig::build).transpose()?;
 
-        // Commit prepared host resources only after all fallible validation,
-        // with no cancellation point before publishing their configuration.
+        // 仅在全部可能失败的校验通过后再提交宿主资源，且在发布配置前不引入异步取消点。
         let committed = before_publish();
         self.set_avoid_relay_data_preference(config.peer.avoid_relay_data_preference);
         let published = self
@@ -1400,9 +1388,7 @@ impl PeerManagerCore {
         Ok((published, committed))
     }
 
-    /// Keeps this manager's ACL rules and group assignments aligned with a
-    /// network policy source. The subscription is owned by this manager and is
-    /// stopped with its other runtime tasks.
+    /// 订阅并同步网络策略源中的 ACL 规则与分组声明，订阅任务随当前管理器生命周期一同停止。
     pub(crate) async fn follow_network_policy(
         self: &Arc<Self>,
         source: CoreRuntimeConfigStore,
@@ -1527,6 +1513,8 @@ impl PeerManagerCore {
     pub fn get_peer_session_store(&self) -> Arc<PeerSessionStore> {
         self.peer_session_store.clone()
     }
+
+    #[cfg(feature = "proxy-packet")]
     pub(crate) fn get_nic_channel(&self) -> HostPacketSender {
         self.nic_channel.clone()
     }
@@ -1653,7 +1641,7 @@ impl PeerManagerCore {
     }
 
     pub async fn add_packet_process_pipeline(&self, pipeline: BoxPeerPacketFilter) {
-        // newest pipeline will be executed first
+        // 后注册的过滤管道优先执行。
         append_peer_pipeline(
             &self.peer_packet_process_pipeline,
             permanent_peer_pipeline_entry(pipeline),
@@ -1661,7 +1649,7 @@ impl PeerManagerCore {
     }
 
     pub async fn add_nic_packet_process_pipeline(&self, pipeline: BoxNicPacketFilter) {
-        // newest pipeline will be executed first
+        // 后注册的过滤管道优先执行。
         append_nic_pipeline(
             &self.nic_packet_process_pipeline,
             permanent_nic_pipeline_entry(pipeline),
@@ -1787,8 +1775,7 @@ impl PeerManagerCore {
         *self.exit_nodes.write().await = exit_nodes;
     }
 
-    /// Shares the network's current exit nodes, including later updates, while
-    /// keeping this peer's route lookup and packet identity independent.
+    /// 共享网络的出口节点列表（含后续热更新），同时保持本节点路由查询与报文身份独立。
     pub(super) fn inherit_exit_nodes(&mut self, network: &Self) {
         self.exit_nodes = network.exit_nodes.clone();
         self.outbound_packet_router.exit_nodes = self.exit_nodes.clone();
@@ -2198,8 +2185,8 @@ impl PeerConnectionAdmission {
     }
 }
 
-// Keep lazy-p2p demand alive across the 5s task rescan interval and a full on-demand
-// connect attempt, without retaining extra per-task state in the hot path.
+// 跨 5 秒周期任务扫描间隔与一次完整按需直连建链过程保留 lazy-p2p 流量需求标记，
+// 避免在热路径中维护额外的逐任务状态。
 pub(crate) const RECENT_HAVE_TRAFFIC_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) fn should_mark_recent_traffic_for_fanout(total_dst_peers: usize) -> bool {
@@ -2566,7 +2553,7 @@ impl PeerOutboundPacketRouter {
     }
 
     async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
-        // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
+        // 对本地网卡出站报文执行 ACL 校验，被拒绝则直接丢弃。
         if !self.acl_filter.process_packet_with_acl(
             &data,
             false,
@@ -2798,7 +2785,7 @@ impl PeerOutboundPacketRouter {
         {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local() {
-            // NOTE: never route link local address to exit node.
+            // 绝不将链路本地地址路由至出口节点。
             for exit_node in self.exit_nodes.read().await.iter() {
                 let IpAddr::V6(exit_node) = exit_node else {
                     continue;
@@ -2925,8 +2912,7 @@ impl PeerOutboundPacketRouter {
                 && *peer_id == self.my_peer_id
                 && !self.context.is_ip_local_virtual_ip(&ip_addr)
             {
-                // Keep the loop-prevention flags for proxy-induced self-delivery where
-                // the destination is not this node's own EasyTier-managed IP.
+                // 代理触发的自投递若目标非本节点虚拟 IP，需保留防环路标记避免再次写回 TUN 或重复代理。
                 hdr.set_not_send_to_tun(true);
                 hdr.set_no_proxy(true);
             }
@@ -2959,8 +2945,7 @@ impl PeerOutboundPacketRouter {
                 .iter()
                 .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
             {
-                // Keep congestion distinguishable from fatal send failures,
-                // including when a fanout packet encounters multiple full queues.
+                // 保持队列拥塞错误与致命发送失败可区分（含广播扇出命中多个满队列的场景）。
                 Err(TunnelError::BufferFull.into())
             } else {
                 Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
@@ -3148,7 +3133,7 @@ impl PeerPacketRouter {
                 return;
             }
 
-            // Step 10b: credential nodes don't forward handshake packets
+            // 凭据节点不转发握手报文。
             if self.is_credential_node
                 && (packet_type == PacketType::HandShake as u8
                     || packet_type == PacketType::NoiseHandshakeMsg1 as u8
@@ -3304,7 +3289,7 @@ impl PeerPacketRouter {
 
 async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
     let mut first = Some((packet, pipelines.len()));
-    // The ordinary single-packet path does not allocate this queue.
+    // 普通单包路径无需分配待处理队列。
     let mut pending = Vec::new();
     'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
         for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
@@ -3315,7 +3300,7 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) 
                 PeerPacketFilterResult::Consumed => continue 'packets,
                 PeerPacketFilterResult::Pass(next) => packet = next,
                 PeerPacketFilterResult::PassBatch(packets) => {
-                    // Resume each packet after the filter that produced it.
+                    // 从产出该批次的过滤器之后继续依次处理每个报文。
                     pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));
                     continue 'packets;
                 }
@@ -3411,9 +3396,9 @@ pub(crate) async fn try_handle_foreign_network_packet(
             .add(packet_count);
     };
 
-    // NOTICE: the to peer id is modified by the src from foreign network my peer id to the origin my peer id
+    // 注意：源端已将 to_peer_id 由跨网络侧 my_peer_id 改写为宿主网络侧原始 my_peer_id。
     if to_peer_id == my_peer_id {
-        // packet sent from other peer to me, extract the inner packet and forward it
+        // 发往本节点的跨网络封装包：解出内层包并交给跨网络管理器转发。
         add_counter(
             MetricName::TrafficBytesForeignForwardRx,
             MetricName::TrafficPacketsForeignForwardRx,
@@ -3435,7 +3420,7 @@ pub(crate) async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
-        // to_peer_id is my peer id for the foreign network, need to convert to the origin my_peer_id of dst
+        // 本节点跨网络管理器生成的转发包：将目标的跨网络侧 peer_id 映射为宿主网络原始 peer_id。
         let Some(to_peer_id) = peer_map
             .get_origin_my_peer_id(&foreign_network_name, to_peer_id)
             .await
@@ -3453,7 +3438,6 @@ pub(crate) async fn try_handle_foreign_network_packet(
             MetricName::TrafficPacketsForeignForwardTx,
         );
 
-        // modify the to_peer id from foreign network my peer id to the origin my peer id
         packet.for_each_packet_mut(|packet| {
             packet
                 .mut_peer_manager_header()
@@ -3462,7 +3446,6 @@ pub(crate) async fn try_handle_foreign_network_packet(
                 .set(to_peer_id);
         });
 
-        // packet is generated from foreign network mgr and should be forward to other peer
         if let Err(e) = peer_map
             .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
             .await
@@ -3475,7 +3458,7 @@ pub(crate) async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else {
-        // target is not me, forward it. try get origin peer id
+        // 目标非本节点，回退给外层普通转发路径继续路由。
         add_counter(
             MetricName::TrafficBytesForeignForwardForwarded,
             MetricName::TrafficPacketsForeignForwardForwarded,
@@ -3621,7 +3604,7 @@ pub(crate) async fn send_msg_internal(
                 Err(Error::RouteError(None))
             }
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            // check foreign network again. so in happy path we can avoid extra check
+            // 路由查询未命中后再次复查跨网络客户端，避免正常路径额外开销。
             foreign_network_client.send_msg(msg, dst_peer_id).await
         } else {
             tracing::debug!(?dst_peer_id, "no gateway for peer");
