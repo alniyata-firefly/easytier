@@ -228,6 +228,7 @@ impl PortablePeerManagerConfig {
             mtu: traffic.mtu.map(u32::from).unwrap_or_default(),
             instance_recv_bps_limit: traffic.instance_recv_bps_limit.unwrap_or_default(),
             foreign_relay_bps_limit: traffic.foreign_relay_bps_limit.unwrap_or_default(),
+            enable_mss_clamp: true,
             ..Default::default()
         };
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
@@ -444,13 +445,54 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
     }
 }
 
+async fn resolve_peer_path_mtu(
+    my_peer_id: PeerId,
+    peers: &PeerMap,
+    context: &dyn PeerContext,
+    peer_id: PeerId,
+) -> Option<u16> {
+    if peer_id == 0 || peer_id == my_peer_id {
+        return None;
+    }
+    let flags = context.flags();
+    if !flags.enable_mss_clamp {
+        return None;
+    }
+    let local_best = context.local_effective_mtu();
+    let peer_reported = peers.get_peer_reported_effective_mtu(peer_id).await;
+    Some(crate::packet::mtu::effective_path_mtu(
+        local_best,
+        peer_reported,
+    ))
+}
+
+#[derive(Clone)]
+struct PeerPathMtuResolver {
+    my_peer_id: PeerId,
+    peers: Arc<PeerMap>,
+    context: ArcPeerContext,
+}
+
+impl PeerPathMtuResolver {
+    async fn resolve_for_peer(&self, peer_id: PeerId) -> Option<u16> {
+        resolve_peer_path_mtu(
+            self.my_peer_id,
+            self.peers.as_ref(),
+            self.context.as_ref(),
+            peer_id,
+        )
+        .await
+    }
+}
+
 struct NicPacketProcessor {
     nic_channel: HostPacketSender,
+    path_mtu_resolver: Option<PeerPathMtuResolver>,
 }
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for NicPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+    async fn try_process_packet_from_peer(&self, mut packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
             if hdr.is_encrypted() || hdr.is_compressed() {
@@ -462,6 +504,13 @@ impl PeerPacketFilter for NicPacketProcessor {
                     "dropping packet before nic because it is not fully decoded"
                 );
                 return PeerPacketFilterResult::Consumed;
+            }
+            // 对远端入站的 TCP SYN/SYN-ACK 同步执行 MSS 钳制，兼容尚未升级的旧节点。
+            let from_peer_id = hdr.from_peer_id.get();
+            if let Some(resolver) = self.path_mtu_resolver.as_ref()
+                && let Some(path_mtu) = resolver.resolve_for_peer(from_peer_id).await
+            {
+                crate::packet::mtu::clamp_tcp_mss(packet.mut_payload(), path_mtu);
             }
             tracing::trace!(?packet, "send packet to nic channel");
             if let Err(error) = self
@@ -691,11 +740,15 @@ fn append_nic_pipeline(pipeline: &NicPacketPipeline, entry: NicPipelineEntry) {
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
+    path_mtu_resolver: PeerPathMtuResolver,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 ) {
     append_peer_pipeline(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor { nic_channel })),
+        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor {
+            nic_channel,
+            path_mtu_resolver: Some(path_mtu_resolver),
+        })),
     );
 
     append_peer_pipeline(
@@ -1100,6 +1153,7 @@ impl PeerManagerCore {
             foreign_network_client.clone(),
             relay_peer_map.clone(),
             nic_packet_process_pipeline.clone(),
+            nic_channel.clone(),
             encryptor.clone(),
             data_compress_algo,
             exit_nodes.clone(),
@@ -1874,9 +1928,15 @@ impl PeerManagerCore {
             self.add_route(route).await;
         }
 
+        let path_mtu_resolver = PeerPathMtuResolver {
+            my_peer_id: self.my_peer_id,
+            peers: self.peers.clone(),
+            context: self.context.clone(),
+        };
         init_packet_process_pipeline(
             &self.peer_packet_process_pipeline,
             self.nic_channel.clone(),
+            path_mtu_resolver,
             self.peer_rpc_tspt.packet_sender(),
         )
         .await;
@@ -2473,6 +2533,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     foreign_network_client: Arc<ForeignNetworkClient>,
     relay_peer_map: Arc<RelayPeerMap>,
     nic_packet_process_pipeline: NicPacketPipeline,
+    nic_channel: HostPacketSender,
     encryptor: Arc<dyn Encryptor>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
@@ -2493,6 +2554,7 @@ impl PeerOutboundPacketRouter {
         foreign_network_client: Arc<ForeignNetworkClient>,
         relay_peer_map: Arc<RelayPeerMap>,
         nic_packet_process_pipeline: NicPacketPipeline,
+        nic_channel: HostPacketSender,
         encryptor: Arc<dyn Encryptor>,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
@@ -2515,6 +2577,7 @@ impl PeerOutboundPacketRouter {
             foreign_network_client,
             relay_peer_map,
             nic_packet_process_pipeline,
+            nic_channel,
             encryptor,
             data_compress_algo,
             exit_nodes,
@@ -2857,6 +2920,41 @@ impl PeerOutboundPacketRouter {
         if dst_peers.is_empty() {
             tracing::info!("no peer id for ip: {}", ip_addr);
             return Ok(());
+        }
+
+        // 单播流向远端节点前执行路径 MTU 适配：对 TCP SYN/SYN-ACK 钳制 MSS，
+        // 对超过路径 MTU 的 IPv4(DF=1) 或 IPv6 报文主动向本地 TUN 回发 ICMP Too Big。
+        if dst_peers.len() == 1
+            && let Some(path_mtu) = resolve_peer_path_mtu(
+                self.my_peer_id,
+                self.peers.as_ref(),
+                self.context.as_ref(),
+                dst_peers[0],
+            )
+            .await
+        {
+            crate::packet::mtu::clamp_tcp_mss(msg.mut_payload(), path_mtu);
+
+            if let Some(icmp_too_big) =
+                crate::packet::mtu::build_icmp_too_big(msg.payload(), path_mtu)
+            {
+                tracing::debug!(
+                    dst_peer_id = dst_peers[0],
+                    packet_len = msg.payload_len(),
+                    path_mtu,
+                    "sending ICMP Packet Too Big for oversized outbound packet"
+                );
+                if let Err(error) = self
+                    .nic_channel
+                    .try_send(HostPacket::copy_from_payload(&icmp_too_big))
+                {
+                    tracing::trace!(
+                        ?error,
+                        "dropping synthesized ICMP Packet Too Big because nic channel is full"
+                    );
+                }
+                return Ok(());
+            }
         }
 
         self.counters
@@ -3781,7 +3879,10 @@ mod tests {
             .send(HostPacket::copy_from_payload(b"queued"))
             .await
             .unwrap();
-        let processor = NicPacketProcessor { nic_channel };
+        let processor = NicPacketProcessor {
+            nic_channel,
+            path_mtu_resolver: None,
+        };
         let mut packet = ZCPacket::new_with_payload(b"next");
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
 
@@ -5024,5 +5125,393 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+
+    fn build_test_syn_packet(src: IpAddr, dst: IpAddr, mss: u16, tcp_flags: u8) -> Vec<u8> {
+        let mss_bytes = mss.to_be_bytes();
+        let tcp_options = [2u8, 4, mss_bytes[0], mss_bytes[1]];
+        match (src, dst) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let total_len = 20 + 24;
+                let mut pkt = vec![0u8; total_len];
+                pkt[0] = 0x45;
+                pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+                pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+                pkt[8] = 64;
+                pkt[9] = 6;
+                pkt[12..16].copy_from_slice(&src.octets());
+                pkt[16..20].copy_from_slice(&dst.octets());
+                pkt[32] = 6 << 4;
+                pkt[33] = tcp_flags;
+                pkt[40..44].copy_from_slice(&tcp_options);
+                pkt
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let mut pkt = vec![0u8; 40 + 24];
+                pkt[0] = 0x60;
+                pkt[4..6].copy_from_slice(&24u16.to_be_bytes());
+                pkt[6] = 6;
+                pkt[7] = 64;
+                pkt[8..24].copy_from_slice(&src.octets());
+                pkt[24..40].copy_from_slice(&dst.octets());
+                pkt[52] = 6 << 4;
+                pkt[53] = tcp_flags;
+                pkt[60..64].copy_from_slice(&tcp_options);
+                pkt
+            }
+            _ => panic!("mismatched IP address families"),
+        }
+    }
+
+    fn build_test_oversized_packet(src: IpAddr, dst: IpAddr, total_len: usize) -> Vec<u8> {
+        match (src, dst) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let mut pkt = vec![0x5au8; total_len];
+                pkt[0] = 0x45;
+                pkt[1] = 0;
+                pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+                pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+                pkt[8] = 64;
+                pkt[9] = 17;
+                pkt[12..16].copy_from_slice(&src.octets());
+                pkt[16..20].copy_from_slice(&dst.octets());
+                pkt
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let mut pkt = vec![0xa5u8; total_len];
+                pkt[0] = 0x60;
+                pkt[1..4].fill(0);
+                pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+                pkt[6] = 17;
+                pkt[7] = 64;
+                pkt[8..24].copy_from_slice(&src.octets());
+                pkt[24..40].copy_from_slice(&dst.octets());
+                pkt
+            }
+            _ => panic!("mismatched IP address families"),
+        }
+    }
+
+    async fn check_mtu_adaptation_end_to_end(
+        lan_src: IpAddr,
+        local_tun: IpAddr,
+        remote_tun: IpAddr,
+        expected_mss: u16,
+    ) {
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for addr in [local_tun, remote_tun] {
+            let mut runtime = portable_runtime_config("mtu-adaptation");
+            if addr.is_ipv4() {
+                runtime.core.routes.ipv4 = Some(IpPrefix::new(addr, 24).unwrap());
+            } else {
+                runtime.core.routes.ipv6 = Some(IpPrefix::new(addr, 64).unwrap());
+            }
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.mtu = 1380;
+            config.snapshot.flags.enable_encryption = true;
+            config.snapshot.flags.enable_udp_fec = true;
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_res, server_res) = tokio::join!(
+            peers[0].add_client_tunnel(client),
+            peers[1].add_tunnel_as_server(server),
+        );
+        client_res.unwrap();
+        server_res.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if peers[0].get_msg_dst_peer(&remote_tun).await
+                    == (vec![peers[1].my_peer_id()], false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("route to remote peer must be ready");
+
+        // 1. 出站 TCP SYN 经由隧道发往远端时，MSS 应被自动钳制。
+        let syn = build_test_syn_packet(lan_src, remote_tun, 1460, 0x02);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&syn), remote_tun, false)
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("remote peer did not receive SYN")
+            .unwrap();
+        let mss_offset = if lan_src.is_ipv4() { 42 } else { 62 };
+        assert_eq!(
+            u16::from_be_bytes([
+                delivered.payload()[mss_offset],
+                delivered.payload()[mss_offset + 1]
+            ]),
+            expected_mss
+        );
+
+        // 2. 出站超长报文（1500B）不应发往远端，应立即向本地 TUN 回发 ICMP Too Big（MTU = 1336）。
+        let oversized = build_test_oversized_packet(lan_src, remote_tun, 1500);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&oversized), remote_tun, false)
+            .await
+            .unwrap();
+        let icmp_reply = tokio::time::timeout(Duration::from_secs(5), receivers[0].recv())
+            .await
+            .expect("sender TUN did not receive ICMP Too Big")
+            .unwrap();
+        if lan_src.is_ipv4() {
+            assert_eq!(icmp_reply.payload()[20], 3);
+            assert_eq!(icmp_reply.payload()[21], 4);
+            assert_eq!(
+                u16::from_be_bytes([icmp_reply.payload()[26], icmp_reply.payload()[27]]),
+                1336
+            );
+        } else {
+            assert_eq!(icmp_reply.payload()[40], 2);
+            assert_eq!(icmp_reply.payload()[41], 0);
+            assert_eq!(
+                u32::from_be_bytes([
+                    icmp_reply.payload()[44],
+                    icmp_reply.payload()[45],
+                    icmp_reply.payload()[46],
+                    icmp_reply.payload()[47],
+                ]),
+                1336
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receivers[1].recv())
+                .await
+                .is_err(),
+            "oversized packet must not be forwarded to remote peer"
+        );
+
+        // 3. 入站 TCP SYN-ACK 即使远端未钳制，经 NicPacketProcessor 下发至本地 TUN 前也应被钳制。
+        let (inbound_tx, mut inbound_rx) = host_packet_channel();
+        let processor = NicPacketProcessor {
+            nic_channel: inbound_tx,
+            path_mtu_resolver: Some(PeerPathMtuResolver {
+                my_peer_id: peers[0].my_peer_id(),
+                peers: peers[0].peers.clone(),
+                context: peers[0].context.clone(),
+            }),
+        };
+        let mut syn_ack =
+            ZCPacket::new_with_payload(&build_test_syn_packet(remote_tun, lan_src, 1460, 0x12));
+        syn_ack.fill_peer_manager_hdr(
+            peers[1].my_peer_id(),
+            peers[0].my_peer_id(),
+            PacketType::Data as u8,
+        );
+        assert!(matches!(
+            processor.try_process_packet_from_peer(syn_ack).await,
+            PeerPacketFilterResult::Consumed
+        ));
+        let inbound_delivered = inbound_rx.recv().await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes([
+                inbound_delivered.payload()[mss_offset],
+                inbound_delivered.payload()[mss_offset + 1]
+            ]),
+            expected_mss
+        );
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mtu_adaptation_ipv4_clamps_mss_and_replies_icmp_frag_needed() {
+        check_mtu_adaptation_end_to_end(
+            "192.168.50.10".parse().unwrap(),
+            "10.83.0.1".parse().unwrap(),
+            "10.83.0.2".parse().unwrap(),
+            1296,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mtu_adaptation_ipv6_clamps_mss_and_replies_icmpv6_packet_too_big() {
+        check_mtu_adaptation_end_to_end(
+            "fd00:50::10".parse().unwrap(),
+            "fd00:83::1".parse().unwrap(),
+            "fd00:83::2".parse().unwrap(),
+            1276,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mtu_adaptation_can_be_disabled_via_flag() {
+        let local_tun: IpAddr = "10.84.0.1".parse().unwrap();
+        let remote_tun: IpAddr = "10.84.0.2".parse().unwrap();
+        let lan_src: IpAddr = "192.168.54.10".parse().unwrap();
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for addr in [local_tun, remote_tun] {
+            let mut runtime = portable_runtime_config("mtu-adaptation-disabled");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(addr, 24).unwrap());
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.mtu = 1380;
+            config.snapshot.flags.enable_encryption = true;
+            config.snapshot.flags.enable_udp_fec = true;
+            config.snapshot.flags.enable_mss_clamp = false;
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_res, server_res) = tokio::join!(
+            peers[0].add_client_tunnel(client),
+            peers[1].add_tunnel_as_server(server),
+        );
+        client_res.unwrap();
+        server_res.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if peers[0].get_msg_dst_peer(&remote_tun).await
+                    == (vec![peers[1].my_peer_id()], false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("route to remote peer must be ready");
+
+        // 关闭开关时，SYN MSS 与超长包均保持透传，不触发钳制或主动回发 ICMP。
+        let syn = build_test_syn_packet(lan_src, remote_tun, 1460, 0x02);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&syn), remote_tun, false)
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("remote peer did not receive SYN")
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([delivered.payload()[42], delivered.payload()[43]]),
+            1460
+        );
+
+        let oversized = build_test_oversized_packet(lan_src, remote_tun, 1500);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&oversized), remote_tun, false)
+            .await
+            .unwrap();
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("oversized packet should pass through when mss clamp is disabled")
+            .unwrap();
+        assert_eq!(forwarded.payload().len(), 1500);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receivers[0].recv())
+                .await
+                .is_err(),
+            "no ICMP Too Big should be synthesized when disabled"
+        );
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mtu_adaptation_applies_smaller_peer_reported_mtu_from_ospf() {
+        let local_tun: IpAddr = "10.85.0.1".parse().unwrap();
+        let remote_tun: IpAddr = "10.85.0.2".parse().unwrap();
+        let lan_src: IpAddr = "192.168.55.10".parse().unwrap();
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for (addr, mtu) in [(local_tun, 1380u32), (remote_tun, 1280u32)] {
+            let mut runtime = portable_runtime_config("mtu-ospf-report");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(addr, 24).unwrap());
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.mtu = mtu;
+            config.snapshot.flags.enable_encryption = true;
+            config.snapshot.flags.enable_udp_fec = true;
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_res, server_res) = tokio::join!(
+            peers[0].add_client_tunnel(client),
+            peers[1].add_tunnel_as_server(server),
+        );
+        client_res.unwrap();
+        server_res.unwrap();
+
+        // 等待 OSPF 路由同步把对端较小的有效 MTU（1280 - 28 - 16 = 1236）广播至本端。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if peers[0]
+                    .peers
+                    .get_peer_reported_effective_mtu(peers[1].my_peer_id())
+                    .await
+                    == Some(1236)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("OSPF must propagate peer effective_mtu");
+
+        // 本端为 1336，对端上报 1236，应按较小值 1236 将 SYN MSS 钳制为 1196。
+        let syn = build_test_syn_packet(lan_src, remote_tun, 1460, 0x02);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&syn), remote_tun, false)
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("remote peer did not receive SYN")
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([delivered.payload()[42], delivered.payload()[43]]),
+            1196
+        );
+
+        // 1300B 虽低于本端 1336，但超过对端上报的 1236，应回发 ICMP Frag Needed(mtu = 1236)。
+        let oversized = build_test_oversized_packet(lan_src, remote_tun, 1300);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&oversized), remote_tun, false)
+            .await
+            .unwrap();
+        let icmp = tokio::time::timeout(Duration::from_secs(5), receivers[0].recv())
+            .await
+            .expect("sender TUN did not receive ICMP Frag Needed for peer MTU")
+            .unwrap();
+        assert_eq!(icmp.payload()[20], 3);
+        assert_eq!(icmp.payload()[21], 4);
+        assert_eq!(
+            u16::from_be_bytes([icmp.payload()[26], icmp.payload()[27]]),
+            1236
+        );
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
     }
 }

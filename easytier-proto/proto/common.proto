@@ -93,6 +93,7 @@ message Flags {
   bool enable_udp_fec = 46 [(easytier.flag) = { default: "false", form: true }];
   bool enable_udp_fec_kcp = 47 [(easytier.flag) = { default: "false", form: true }];
   bool enable_udp_fec_quic = 48 [(easytier.flag) = { default: "false", form: true }];
+  bool enable_mss_clamp = 49 [(easytier.flag) = { default: "true", form: true }];
 }
 
 

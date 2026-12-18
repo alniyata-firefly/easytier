@@ -19,7 +19,7 @@ SECRETS = (
 # A different key cannot update those installations, even with the same package ID.
 CERTIFICATE_SHA256 = "fc60783f1ad9abf01f27df0fa8c1d1c2e2a0b8c175bdc2e23330228283ac7961"
 APPLICATION_ID = "com.kkrainbow.easytier.adapted"
-VERSION_CODE = 2007003
+VERSION_CODE = 2007004
 
 
 def require_secrets(environment=None):

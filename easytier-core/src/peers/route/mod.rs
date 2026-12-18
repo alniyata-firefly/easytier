@@ -181,6 +181,11 @@ pub trait Route {
         None
     }
 
+    /// 返回对端节点通过 OSPF 路由同步上报的有效最佳内层 MTU（旧版节点未上报时返回 `None`）。
+    async fn get_peer_effective_mtu(&self, _peer_id: PeerId) -> Option<u16> {
+        None
+    }
+
     async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {}
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;

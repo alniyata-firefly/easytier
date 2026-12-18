@@ -360,6 +360,16 @@ impl PeerMap {
             .map(|p| p.get_default_conn_id())
     }
 
+    /// 查询对端节点通过 OSPF 路由同步上报的有效最佳内层 MTU。
+    pub(crate) async fn get_peer_reported_effective_mtu(&self, peer_id: PeerId) -> Option<u16> {
+        for route in self.routes.read().await.iter() {
+            if let Some(mtu) = route.get_peer_effective_mtu(peer_id).await {
+                return Some(mtu);
+            }
+        }
+        None
+    }
+
     pub fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
         self.get_peer_by_id(peer_id)
             .and_then(|p| p.get_peer_identity_type())

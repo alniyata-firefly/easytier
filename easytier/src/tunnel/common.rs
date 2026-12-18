@@ -79,14 +79,19 @@ fn setup_socket2_ext(
     reuse_addr: bool,
     reuse_port: bool,
 ) -> Result<(), TunnelError> {
+    let is_udp = matches!(socket2_socket.r#type()?, socket2::Type::DGRAM);
+
     #[cfg(target_os = "windows")]
     {
-        let is_udp = matches!(socket2_socket.r#type()?, socket2::Type::DGRAM);
         crate::arch::windows::setup_socket_for_win(socket2_socket, bind_addr, None, is_udp)?;
     }
 
     if bind_addr.is_ipv6() {
         socket2_socket.set_only_v6(only_v6)?;
+    }
+
+    if is_udp {
+        enable_udp_dont_fragment(socket2_socket, bind_addr, only_v6);
     }
 
     socket2_socket.set_nonblocking(true)?;
@@ -103,6 +108,143 @@ fn setup_socket2_ext(
     bind_socket_device(socket2_socket, bind_addr, bind_dev)?;
     socket2_socket.bind(&socket2::SockAddr::from(*bind_addr))?;
     Ok(())
+}
+
+/// 为 UDP 隧道套接字启用跨平台 DF（禁分片）选项，确保 DPLPMTUD 探测不会被中途分片绕过。
+///
+/// 采用尽力而为策略：部分受限内核或双栈场景下若选项不受支持，仅记录调试日志，不阻断套接字绑定。
+fn enable_udp_dont_fragment(socket: &socket2::Socket, bind_addr: &SocketAddr, only_v6: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        crate::arch::windows::enable_udp_dont_fragment(socket, bind_addr, only_v6);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        fn set_sockopt_int(
+            fd: nix::libc::c_int,
+            level: nix::libc::c_int,
+            opt: nix::libc::c_int,
+            val: nix::libc::c_int,
+        ) -> std::io::Result<()> {
+            let ret = unsafe {
+                nix::libc::setsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&val as *const nix::libc::c_int).cast(),
+                    std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+                )
+            };
+            if ret == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        let fd = socket.as_raw_fd();
+        if (bind_addr.is_ipv4() || !only_v6)
+            && let Err(error) = set_sockopt_int(
+                fd,
+                nix::libc::IPPROTO_IP,
+                nix::libc::IP_MTU_DISCOVER,
+                nix::libc::IP_PMTUDISC_PROBE,
+            )
+        {
+            tracing::debug!(
+                ?bind_addr,
+                ?error,
+                "failed to set IP_PMTUDISC_PROBE on UDP socket"
+            );
+        }
+        if bind_addr.is_ipv6() {
+            if let Err(error) = set_sockopt_int(
+                fd,
+                nix::libc::IPPROTO_IPV6,
+                nix::libc::IPV6_MTU_DISCOVER,
+                nix::libc::IPV6_PMTUDISC_PROBE,
+            ) {
+                tracing::debug!(
+                    ?bind_addr,
+                    ?error,
+                    "failed to set IPV6_PMTUDISC_PROBE on UDP socket"
+                );
+            }
+            if let Err(error) =
+                set_sockopt_int(fd, nix::libc::IPPROTO_IPV6, nix::libc::IPV6_DONTFRAG, 1)
+            {
+                tracing::debug!(
+                    ?bind_addr,
+                    ?error,
+                    "failed to set IPV6_DONTFRAG on UDP socket"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        fn set_sockopt_int(
+            fd: nix::libc::c_int,
+            level: nix::libc::c_int,
+            opt: nix::libc::c_int,
+            val: nix::libc::c_int,
+        ) -> std::io::Result<()> {
+            let ret = unsafe {
+                nix::libc::setsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&val as *const nix::libc::c_int).cast(),
+                    std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+                )
+            };
+            if ret == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        let fd = socket.as_raw_fd();
+        if (bind_addr.is_ipv4() || !only_v6)
+            && let Err(error) =
+                set_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_DONTFRAG, 1)
+        {
+            tracing::debug!(
+                ?bind_addr,
+                ?error,
+                "failed to set IP_DONTFRAG on UDP socket"
+            );
+        }
+        if bind_addr.is_ipv6()
+            && let Err(error) =
+                set_sockopt_int(fd, nix::libc::IPPROTO_IPV6, nix::libc::IPV6_DONTFRAG, 1)
+        {
+            tracing::debug!(
+                ?bind_addr,
+                ?error,
+                "failed to set IPV6_DONTFRAG on UDP socket"
+            );
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (socket, bind_addr, only_v6);
+    }
 }
 
 pub(crate) fn bind_socket_device(
@@ -358,6 +500,70 @@ pub(crate) mod tests {
             .call()
             .await
             .expect_err("custom device must not be skipped for unspecified bind addr");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn udp_bind_enables_dont_fragment_for_ipv4_and_ipv6() {
+        use std::{net::SocketAddr, os::fd::AsRawFd};
+        use tokio::net::UdpSocket;
+
+        fn read_sockopt(
+            fd: nix::libc::c_int,
+            level: nix::libc::c_int,
+            opt: nix::libc::c_int,
+        ) -> nix::libc::c_int {
+            let mut value: nix::libc::c_int = -1;
+            let mut len = std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t;
+            let ret = unsafe {
+                nix::libc::getsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&mut value as *mut nix::libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(ret, 0, "getsockopt({level}, {opt}) failed");
+            value
+        }
+
+        let v4_socket = super::bind::<UdpSocket>()
+            .addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_sockopt(
+                v4_socket.as_raw_fd(),
+                nix::libc::IPPROTO_IP,
+                nix::libc::IP_MTU_DISCOVER,
+            ),
+            nix::libc::IP_PMTUDISC_PROBE
+        );
+
+        let v6_socket = super::bind::<UdpSocket>()
+            .addr("[::1]:0".parse::<SocketAddr>().unwrap())
+            .only_v6(true)
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_sockopt(
+                v6_socket.as_raw_fd(),
+                nix::libc::IPPROTO_IPV6,
+                nix::libc::IPV6_MTU_DISCOVER,
+            ),
+            nix::libc::IPV6_PMTUDISC_PROBE
+        );
+        assert_eq!(
+            read_sockopt(
+                v6_socket.as_raw_fd(),
+                nix::libc::IPPROTO_IPV6,
+                nix::libc::IPV6_DONTFRAG,
+            ),
+            1
+        );
     }
 
     pub async fn _tunnel_echo_server(tunnel: Box<dyn Tunnel>, once: bool) {

@@ -76,6 +76,7 @@ const NETWORK_TRANSPORT_FLAGS = new Set([
   'enable_udp_fec',
   'enable_udp_fec_kcp',
   'enable_udp_fec_quic',
+  'enable_mss_clamp',
   'dhcpv6',
   'enable_kcp_proxy',
   'disable_kcp_input',
@@ -328,7 +329,9 @@ export function NodeParameters({
               key !== 'enable_udp_fec' &&
               key !== 'enable_udp_fec_kcp' &&
               key !== 'enable_udp_fec_quic',
-          ).map(key => renderCheckbox(key, key === 'bind_device' || key === 'multi_thread'))}
+          ).map(key =>
+            renderCheckbox(key, key === 'bind_device' || key === 'multi_thread' || key === 'enable_mss_clamp'),
+          )}
         </div>
         {mode === 'instance' && (
           <>

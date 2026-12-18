@@ -409,6 +409,7 @@
     "custom": "自定义",
     "enable_udp_fec": "UDP FEC",
     "enable_udp_fec_kcp": "包含 KCP 代理",
-    "enable_udp_fec_quic": "包含 QUIC 代理"
+    "enable_udp_fec_quic": "包含 QUIC 代理",
+    "enable_mss_clamp": "TCP MSS 自动钳制"
   }
 }

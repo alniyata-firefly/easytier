@@ -826,6 +826,68 @@ fn udp_session_closed_error() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "udp session closed")
 }
 
+/// 判断 UDP 发送错误是否为 DF 禁分片触发的单包超限（EMSGSIZE / WSAEMSGSIZE）。
+/// 该错误仅表示单个探测包或超长报文超出当前出口/路径 MTU，不应关闭整条 UDP 会话。
+pub fn is_udp_message_too_long(err: &io::Error) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        err.raw_os_error() == Some(10040)
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[cfg(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        ))]
+        {
+            err.raw_os_error() == Some(97)
+        }
+        #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+        {
+            err.raw_os_error() == Some(40)
+        }
+        #[cfg(not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )))]
+        {
+            err.raw_os_error() == Some(90)
+        }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum UdpSessionEnqueuePolicy {
     Lossy,
@@ -891,6 +953,17 @@ async fn forward_udp_session_to_socket<S>(
             Ok(_) => {
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));
+                }
+            }
+            Err(err) if is_udp_message_too_long(&err) => {
+                tracing::trace!(
+                    ?err,
+                    ?peer_addr,
+                    datagram_len = datagram.len(),
+                    "udp session dropped oversized datagram without closing session"
+                );
+                if let Some((completion, _)) = completion {
+                    let _ = completion.send(Err(err));
                 }
             }
             Err(err) => {
@@ -981,6 +1054,82 @@ mod tests {
         cleanup.await;
         assert!(sessions.contains_key(&key));
         assert!(!*replacement.close_rx.borrow());
+    }
+
+    struct MtuLimitedVirtualUdpSocket {
+        local_addr: SocketAddr,
+        max_datagram_len: usize,
+        sent_lens: StdMutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocket for MtuLimitedVirtualUdpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            if data.len() > self.max_datagram_len {
+                #[cfg(target_os = "windows")]
+                let code = 10040;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let code = 90;
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                let code = 40;
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            self.sent_lens.lock().unwrap().push(data.len());
+            Ok(data.len())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_session_survives_emsgsize_on_oversized_probe_datagram() {
+        let peer_addr: SocketAddr = "127.0.0.1:12002".parse().unwrap();
+        let socket = Arc::new(MtuLimitedVirtualUdpSocket {
+            local_addr: "127.0.0.1:12001".parse().unwrap(),
+            max_datagram_len: 1372,
+            sent_lens: StdMutex::new(Vec::new()),
+        });
+        let rings = create_udp_session_rings();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let close = UdpSessionClose::signal_only(rings.close_tx.clone());
+        let session = UdpSession::new(
+            socket.clone(),
+            socket.local_addr,
+            peer_addr,
+            UdpSessionKind::EasyTierMux,
+            UdpSessionCodec::EasyTierData { conn_id: 7 },
+            rings,
+            close,
+            shutdown_rx,
+        );
+
+        // 超长探测包触发 EMSGSIZE 时仅返回单包错误，不得关闭整条 UDP 会话
+        let oversized = vec![0xAB; 1400];
+        let err = session.send(&oversized).await.unwrap_err();
+        assert!(is_udp_message_too_long(&err));
+        assert!(!*session.closed.borrow());
+
+        // 后续合法尺寸的数据包仍可正常通过同一会话发送
+        let normal = vec![0xCD; 1200];
+        assert_eq!(session.send(&normal).await.unwrap(), normal.len());
+        assert_eq!(
+            *socket.sent_lens.lock().unwrap(),
+            vec![1200 + crate::packet::UDP_TUNNEL_HEADER_SIZE]
+        );
+        let _ = shutdown_tx.send(true);
     }
 
     impl UdpSessionClose {

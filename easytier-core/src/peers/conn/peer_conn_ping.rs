@@ -15,9 +15,13 @@ use tokio::{
 
 use crate::{
     config::PeerId,
-    foundation::time::{Instant, Interval, interval, timeout},
+    foundation::time::{Instant, Interval, interval, sleep, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    peers::{
+        conn::peer_conn_liveness::PeerConnLiveness,
+        context::{ArcPeerContext, LocalPmtuProbeLease},
+        error::Error,
+    },
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -34,12 +38,13 @@ const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
 
-const PMTU_PROBE_LADDER: [u16; 5] = [1280, 1360, 1400, 1452, 1480];
+const PMTU_BASE_OUTER_MTU: u16 = 1280;
+const PMTU_MAX_OUTER_MTU: u16 = 1500;
 const PMTU_SAFE_FALLBACK: u16 = 1200;
 const PMTU_MAX_ATTEMPTS_PER_STEP: u8 = 2;
 const PMTU_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const PMTU_REPROBE_INTERVAL: Duration = Duration::from_secs(600);
-const PMTU_BLACKHOLE_THRESHOLD: u8 = 2;
+const PMTU_STEP_PACING: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PmtudConfig {
@@ -57,85 +62,126 @@ impl PmtudConfig {
         }
     }
 
-    /// 外层 IP + UDP 头 + PeerManagerHeader + AEAD/会话开销（不含 FEC）。
-    pub(super) fn base_wire_overhead(self) -> u16 {
+    /// DPLPMTUD Ping 探测包实际线缆开销：外层 IP + UDP + UDPTunnelHeader(8B) + PeerManagerHeader(16B)。
+    /// Ping 控制包在 PeerConn 层直接发出，不经过端到端加密与 FEC 封装。
+    pub(super) fn ping_wire_overhead(self) -> u16 {
         let ip_udp: u16 = if self.is_ipv6 { 48 } else { 28 };
+        let udp_tunnel_hdr: u16 = 8;
         let peer_hdr: u16 = 16;
+        ip_udp + udp_tunnel_hdr + peer_hdr
+    }
+
+    /// 业务数据包实际线缆开销：外层 IP + UDP + UDPTunnelHeader(8B) + PeerManagerHeader(16B)
+    /// + AEAD 加密尾部（32B，含 28B StandardAeadTail 与 4B 安全余量）+ FEC 最大封装开销（16B）。
+    pub(super) fn data_wire_overhead(self) -> u16 {
         let crypto: u16 = if self.encrypted { 32 } else { 0 };
-        ip_udp + peer_hdr + crypto
+        let fec: u16 = if self.fec_enabled { 16 } else { 0 };
+        self.ping_wire_overhead() + crypto + fec
     }
 
-    pub(super) fn fec_overhead(self) -> u16 {
-        if self.fec_enabled { 16 } else { 0 }
-    }
-
-    /// 构造目标线缆长度为 `outer_mtu` 字节的 DPLPMTUD Ping 探测载荷长度。
+    /// 构造目标线缆 IP 报文总长为 `outer_mtu` 字节的 DPLPMTUD Ping 探测载荷长度。
     pub(super) fn ping_payload_len(self, outer_mtu: u16) -> usize {
-        usize::from(outer_mtu.saturating_sub(self.base_wire_overhead())).max(4)
+        usize::from(outer_mtu.saturating_sub(self.ping_wire_overhead())).max(4)
     }
 
-    /// 扣除底层 IP/UDP、加密与 FEC 头部开销后的可用内层数据 MTU。
+    /// 扣除底层 IP/UDP、隧道头、加密与 FEC 开销后的可用内层数据 MTU。
     pub(super) fn effective_data_mtu(self, outer_mtu: u16) -> u16 {
-        outer_mtu
-            .saturating_sub(self.base_wire_overhead())
-            .saturating_sub(self.fec_overhead())
-            .max(576)
+        outer_mtu.saturating_sub(self.data_wire_overhead()).max(576)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchPhase {
+    /// 先验证 1280 字节基线，避免在极端窄链路上白跑二分。
+    VerifyBaseline,
+    /// 在 `[low, high]` 闭区间内执行精确到 1 字节的二分查找。
+    BinarySearch { low: u16, high: u16 },
+    /// 本轮搜索已收敛，等待复探周期到期后再重新评估。
+    Complete { completed_at: Instant },
+}
+
 struct PathMtuProber {
     config: PmtudConfig,
-    confirmed_outer_mtu: u16,
-    next_idx: usize,
+    phase: SearchPhase,
     attempts_at_step: u8,
-    confirmed_failures: u8,
-    search_complete_at: Option<Instant>,
     published_data_mtu: Arc<AtomicU16>,
+    node_lease: Option<LocalPmtuProbeLease>,
 }
 
 impl PathMtuProber {
-    fn new(config: PmtudConfig, published_data_mtu: Arc<AtomicU16>) -> Self {
-        let initial_outer = PMTU_PROBE_LADDER[0];
-        published_data_mtu.store(config.effective_data_mtu(initial_outer), Ordering::Relaxed);
+    fn new(
+        config: PmtudConfig,
+        published_data_mtu: Arc<AtomicU16>,
+        node_lease: Option<LocalPmtuProbeLease>,
+    ) -> Self {
         Self {
             config,
-            confirmed_outer_mtu: initial_outer,
-            next_idx: 0,
+            phase: SearchPhase::VerifyBaseline,
             attempts_at_step: 0,
-            confirmed_failures: 0,
-            search_complete_at: None,
             published_data_mtu,
+            node_lease,
         }
+    }
+
+    fn publish_outer_mtu(&self, outer_mtu: u16) {
+        let effective = self.config.effective_data_mtu(outer_mtu);
+        self.published_data_mtu.store(effective, Ordering::Relaxed);
+        if let Some(lease) = self.node_lease.as_ref() {
+            lease.publish_effective_mtu(effective);
+        }
+        tracing::info!(
+            outer_mtu,
+            effective_data_mtu = effective,
+            is_ipv6 = self.config.is_ipv6,
+            "local egress DPLPMTUD converged"
+        );
     }
 
     fn next_probe(&mut self, now: Instant) -> Option<u16> {
-        if let Some(done_at) = self.search_complete_at {
-            if now.duration_since(done_at) < PMTU_REPROBE_INTERVAL {
-                return None;
+        match self.phase {
+            SearchPhase::VerifyBaseline => Some(PMTU_BASE_OUTER_MTU),
+            SearchPhase::BinarySearch { low, high } => {
+                if low >= high {
+                    self.phase = SearchPhase::Complete { completed_at: now };
+                    self.publish_outer_mtu(low);
+                    return None;
+                }
+                // 向上取中点，保证区间长度缩减直至 low == high 精确收敛到 1 字节。
+                Some(low + (high - low).div_ceil(2))
             }
-            // 到达复探周期后重启阶梯探测，及时感知路径 MTU 变化或黑洞。
-            self.search_complete_at = None;
-            self.attempts_at_step = 0;
-            self.confirmed_failures = 0;
-            self.next_idx = 0;
+            SearchPhase::Complete { completed_at } => {
+                if now.duration_since(completed_at) < PMTU_REPROBE_INTERVAL {
+                    return None;
+                }
+                self.phase = SearchPhase::VerifyBaseline;
+                self.attempts_at_step = 0;
+                Some(PMTU_BASE_OUTER_MTU)
+            }
         }
-        PMTU_PROBE_LADDER.get(self.next_idx).copied()
     }
 
     fn record_success(&mut self, probed_outer: u16, now: Instant) {
-        self.confirmed_failures = 0;
         self.attempts_at_step = 0;
-        if probed_outer > self.confirmed_outer_mtu {
-            self.confirmed_outer_mtu = probed_outer;
-            self.published_data_mtu.store(
-                self.config.effective_data_mtu(self.confirmed_outer_mtu),
-                Ordering::Relaxed,
-            );
-        }
-        self.next_idx += 1;
-        if self.next_idx >= PMTU_PROBE_LADDER.len() {
-            self.search_complete_at = Some(now);
+        match self.phase {
+            SearchPhase::VerifyBaseline => {
+                self.phase = SearchPhase::BinarySearch {
+                    low: probed_outer.max(PMTU_BASE_OUTER_MTU),
+                    high: PMTU_MAX_OUTER_MTU,
+                };
+            }
+            SearchPhase::BinarySearch { high, .. } => {
+                let next_low = probed_outer.min(high);
+                if next_low >= high {
+                    self.phase = SearchPhase::Complete { completed_at: now };
+                    self.publish_outer_mtu(next_low);
+                } else {
+                    self.phase = SearchPhase::BinarySearch {
+                        low: next_low,
+                        high,
+                    };
+                }
+            }
+            SearchPhase::Complete { .. } => {}
         }
     }
 
@@ -145,23 +191,26 @@ impl PathMtuProber {
             return;
         }
         self.attempts_at_step = 0;
-        if probed_outer <= self.confirmed_outer_mtu {
-            // 小包保活正常但已确认的基线 MTU 探测失败，判定存在路径黑洞并回退到安全 MTU。
-            self.confirmed_failures += 1;
-            if self.confirmed_failures >= PMTU_BLACKHOLE_THRESHOLD
-                || probed_outer == PMTU_PROBE_LADDER[0]
-            {
-                self.confirmed_outer_mtu = PMTU_SAFE_FALLBACK;
-                self.published_data_mtu.store(
-                    self.config.effective_data_mtu(self.confirmed_outer_mtu),
-                    Ordering::Relaxed,
-                );
-                self.search_complete_at = Some(now);
-                return;
+        match self.phase {
+            SearchPhase::VerifyBaseline => {
+                // 常规小包保活正常但 1280 基线连续失败，判定存在路径黑洞并回退到安全 MTU 1200。
+                self.phase = SearchPhase::Complete { completed_at: now };
+                self.publish_outer_mtu(PMTU_SAFE_FALLBACK);
             }
+            SearchPhase::BinarySearch { low, .. } => {
+                let next_high = probed_outer.saturating_sub(1).max(low);
+                if low >= next_high {
+                    self.phase = SearchPhase::Complete { completed_at: now };
+                    self.publish_outer_mtu(low);
+                } else {
+                    self.phase = SearchPhase::BinarySearch {
+                        low,
+                        high: next_high,
+                    };
+                }
+            }
+            SearchPhase::Complete { .. } => {}
         }
-        // 已触及路径 MTU 上限，停止继续向上探测直至下次复探周期。
-        self.search_complete_at = Some(now);
     }
 
     #[cfg(test)]
@@ -361,8 +410,9 @@ impl PeerConnPinger {
         mut self,
         config: PmtudConfig,
         published_data_mtu: Arc<AtomicU16>,
+        node_lease: Option<LocalPmtuProbeLease>,
     ) -> Self {
-        self.pmtud = Some(PathMtuProber::new(config, published_data_mtu));
+        self.pmtud = Some(PathMtuProber::new(config, published_data_mtu, node_lease));
         self
     }
 
@@ -535,11 +585,16 @@ impl PeerConnPinger {
                     self.latency_stats.record_latency(rtt_us);
                     let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_max_queue_delay_us(max_delay_us);
-                    if let Some(target_outer_mtu) = self
-                        .pmtud
-                        .as_mut()
-                        .and_then(|p| p.next_probe(Instant::now()))
-                    {
+                    // 仅在常规小包保活正常时连续完成本轮二分探测，避免等待多个心跳周期。
+                    let mut steps = 0u8;
+                    while steps < 24 {
+                        let Some(target_outer_mtu) = self
+                            .pmtud
+                            .as_mut()
+                            .and_then(|p| p.next_probe(Instant::now()))
+                        else {
+                            break;
+                        };
                         let payload_len = self
                             .pmtud
                             .as_ref()
@@ -558,6 +613,14 @@ impl PeerConnPinger {
                             } else {
                                 prober.record_failure(target_outer_mtu, Instant::now());
                             }
+                        }
+                        steps += 1;
+                        if self
+                            .pmtud
+                            .as_ref()
+                            .is_some_and(|p| !matches!(p.phase, SearchPhase::Complete { .. }))
+                        {
+                            sleep(PMTU_STEP_PACING).await;
                         }
                     }
                 }
@@ -842,35 +905,61 @@ mod tests {
     }
 
     #[test]
-    fn pmtud_discovers_ceiling_and_falls_back_on_blackhole() {
+    fn pmtud_binary_search_converges_to_exact_byte_and_falls_back_on_blackhole() {
+        // Ping 探测包不经加密/FEC，线缆总长应精确等于 outer_mtu，而有效数据 MTU 应扣除加密与 FEC 开销。
+        let v4_cfg = PmtudConfig::new(false, true, true);
+        assert_eq!(v4_cfg.ping_wire_overhead(), 52);
+        assert_eq!(v4_cfg.ping_payload_len(1400) + 52, 1400);
+        assert_eq!(v4_cfg.effective_data_mtu(1400), 1300);
+
+        let v6_cfg = PmtudConfig::new(true, true, true);
+        assert_eq!(v6_cfg.ping_wire_overhead(), 72);
+        assert_eq!(v6_cfg.ping_payload_len(1464) + 72, 1464);
+        assert_eq!(v6_cfg.effective_data_mtu(1464), 1344);
+
+        for true_ceiling in [1280u16, 1367, 1400, 1464, 1490, 1492, 1500] {
+            let published = Arc::new(AtomicU16::new(0));
+            let cfg = PmtudConfig::new(false, true, true);
+            let mut prober = PathMtuProber::new(cfg, published.clone(), None);
+            let now = Instant::now();
+            let mut probes = 0u32;
+
+            while let Some(candidate) = prober.next_probe(now) {
+                probes += 1;
+                assert!(probes <= 20, "binary search took too many probes");
+                if candidate <= true_ceiling {
+                    prober.record_success(candidate, now);
+                } else {
+                    prober.record_failure(candidate, now);
+                }
+            }
+            assert_eq!(
+                prober.effective_data_mtu(),
+                cfg.effective_data_mtu(true_ceiling),
+                "ceiling={true_ceiling}"
+            );
+        }
+
+        // 复探周期到期后，若连 1280 基线都连续 2 次失败，应立即回退至安全 MTU 1200。
         let published = Arc::new(AtomicU16::new(0));
         let cfg = PmtudConfig::new(true, true, true);
-        let mut prober = PathMtuProber::new(cfg, published.clone());
+        let mut prober = PathMtuProber::new(cfg, published.clone(), None);
         let now = Instant::now();
+        while let Some(candidate) = prober.next_probe(now) {
+            if candidate <= 1464 {
+                prober.record_success(candidate, now);
+            } else {
+                prober.record_failure(candidate, now);
+            }
+        }
+        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1464));
 
-        // Ladder ascends 1280 -> 1360 -> 1400, then hits ceiling at 1452.
-        assert_eq!(prober.next_probe(now), Some(1280));
-        prober.record_success(1280, now);
-        assert_eq!(prober.next_probe(now), Some(1360));
-        prober.record_success(1360, now);
-        assert_eq!(prober.next_probe(now), Some(1400));
-        prober.record_success(1400, now);
-        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1400));
-
-        assert_eq!(prober.next_probe(now), Some(1452));
-        prober.record_failure(1452, now);
-        assert_eq!(prober.next_probe(now), Some(1452));
-        prober.record_failure(1452, now);
-        // Search completes at 1400 ceiling without dropping below confirmed MTU.
-        assert_eq!(prober.next_probe(now), None);
-        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1400));
-
-        // After reprobe interval, if even 1280 blackholes, falls back to 1200.
         let later = now + PMTU_REPROBE_INTERVAL + Duration::from_secs(1);
         assert_eq!(prober.next_probe(later), Some(1280));
         prober.record_failure(1280, later);
         assert_eq!(prober.next_probe(later), Some(1280));
         prober.record_failure(1280, later);
+        assert_eq!(prober.next_probe(later), None);
         assert_eq!(
             prober.effective_data_mtu(),
             cfg.effective_data_mtu(PMTU_SAFE_FALLBACK)

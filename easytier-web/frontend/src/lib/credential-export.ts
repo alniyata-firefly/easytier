@@ -5,6 +5,7 @@ const booleanFlags = [
   'enable_udp_fec',
   'enable_udp_fec_kcp',
   'enable_udp_fec_quic',
+  'enable_mss_clamp',
   'enable_kcp_proxy',
   'disable_kcp_input',
   'enable_quic_proxy',

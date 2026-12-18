@@ -96,7 +96,7 @@
       const cold = await nativeStatus('cold_direct_js_status')
       check(cold.state === 'stopped' && !cold.running, 'cold_native_service_not_stopped')
       const version = await bounded('core_version', () => invoke('easytier_version'))
-      check(typeof version === 'string' && version.startsWith('2.7.2'), 'wrong_core_version')
+      check(typeof version === 'string' && version.startsWith('2.7.3'), 'wrong_core_version')
       report.coreVersion = version
       await bounded('local_rpc_init', () => invoke('init_rpc_connection', { isNormalMode: true }))
       const coldValidated = await bounded('cold_validated_getter', () => invoke('get_local_vpn_status'))

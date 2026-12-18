@@ -37,7 +37,8 @@ def main():
     config = json.loads((source / 'easytier-gui/src-tauri/tauri.conf.json').read_text())
     windows = json.loads((source / 'easytier-gui/src-tauri/tauri.windows.conf.json').read_text())
     cargo = tomllib.loads((source / 'easytier-gui/src-tauri/Cargo.toml').read_text())
-    if config['version'] != '2.7.2' or config['identifier'] != IDENTIFIER or config['productName'] != PRODUCT:
+    expected_version = tomllib.loads((source / 'easytier/Cargo.toml').read_text())['package']['version']
+    if config['version'] != expected_version or config['identifier'] != IDENTIFIER or config['productName'] != PRODUCT:
         raise RuntimeError('GUI version or existing application identity changed')
     if windows['bundle']['externalBin'] != [] or 'easytier-core' not in cargo['dependencies']:
         raise RuntimeError('The GUI must contain Core as a Rust dependency, without external Core executables')

@@ -949,3 +949,5 @@ enable_udp_fec_kcp: Include KCP Proxy in UDP FEC
 enable_udp_fec_kcp_help: Protect built-in KCP proxy packets with UDP FEC when UDP FEC is enabled.
 enable_udp_fec_quic: Include QUIC Proxy in UDP FEC
 enable_udp_fec_quic_help: Protect built-in QUIC proxy packets with UDP FEC when UDP FEC is enabled.
+enable_mss_clamp: Automatic TCP MSS Clamping
+enable_mss_clamp_help: Automatically clamp IPv4/IPv6 TCP SYN/SYN-ACK MSS to the effective path MTU and reply with ICMP Too Big for oversized outbound packets (enabled by default).

@@ -14,6 +14,7 @@ export const NODE_BOOLEAN_FLAGS = [
   'enable_udp_fec',
   'enable_udp_fec_kcp',
   'enable_udp_fec_quic',
+  'enable_mss_clamp',
   'dhcpv6',
   'latency_first',
   'use_smoltcp',

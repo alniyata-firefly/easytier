@@ -284,6 +284,15 @@ export function NetworkSettingsForm({
           />
           <span>{t('transport.enable_udp_fec')}</span>
         </label>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={transport.enable_mss_clamp !== false}
+            onChange={event => changeTransport('enable_mss_clamp', event.target.checked)}
+            disabled={busy}
+          />
+          <span>{t('transport.enable_mss_clamp')}</span>
+        </label>
       </div>
       {transport.enable_udp_fec === true && (
         <div className="settings-options fec-sub-options">

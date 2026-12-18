@@ -93,9 +93,16 @@ class PackagePlanning(unittest.TestCase):
             plan(self.env, VERSION)
 
     def test_release_tag_requires_matching_version(self):
-        self.env.update(GITHUB_REF="refs/tags/v2.7.3", GITHUB_REF_NAME="v2.7.3")
-        with self.assertRaises(ValueError):
-            plan(self.env, VERSION)
+        for bad_tag in ("v2.7.3", "v2.7.20-rc.1"):
+            self.env.update(GITHUB_REF=f"refs/tags/{bad_tag}", GITHUB_REF_NAME=bad_tag)
+            with self.assertRaises(ValueError):
+                plan(self.env, VERSION)
+        for name in ("ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"):
+            self.env['HAS_' + name] = "true"
+        self.env.update(GITHUB_REF="refs/tags/v2.7.2-prerelease-20261218", GITHUB_REF_NAME="v2.7.2-prerelease-20261218")
+        outputs, warning = plan(self.env, VERSION)
+        self.assertEqual(outputs["android"], "true")
+        self.assertIsNone(warning)
 
     def test_configured_signing_enables_android(self):
         for name in ("ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"):

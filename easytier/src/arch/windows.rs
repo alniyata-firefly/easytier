@@ -11,8 +11,9 @@ use windows::{
             NET_FW_RULE_DIR_OUT,
         },
         Networking::WinSock::{
-            IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SIO_UDP_CONNRESET, SOCKET,
-            SOCKET_ERROR, WSAGetLastError, WSAIoctl, htonl, setsockopt,
+            IP_DONTFRAGMENT, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG,
+            IPV6_UNICAST_IF, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
+            htonl, setsockopt,
         },
         System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -157,6 +158,34 @@ pub fn setup_socket_for_win<S: AsRawSocket>(
     }
 
     Ok(())
+}
+
+/// 为 Windows UDP 隧道套接字启用 DF（禁分片），确保 DPLPMTUD 探测包不被底层分片绕过。
+pub fn enable_udp_dont_fragment<S: AsRawSocket>(socket: &S, bind_addr: &SocketAddr, only_v6: bool) {
+    let handle = SOCKET(socket.as_raw_socket() as usize);
+    let enabled = 1_i32.to_ne_bytes();
+
+    if bind_addr.is_ipv4() || !only_v6 {
+        let ret = unsafe { setsockopt(handle, IPPROTO_IP.0, IP_DONTFRAGMENT, Some(&enabled)) };
+        if ret == SOCKET_ERROR {
+            tracing::debug!(
+                ?bind_addr,
+                error = ?io::Error::last_os_error(),
+                "failed to set IP_DONTFRAGMENT on Windows UDP socket"
+            );
+        }
+    }
+
+    if bind_addr.is_ipv6() {
+        let ret = unsafe { setsockopt(handle, IPPROTO_IPV6.0, IPV6_DONTFRAG, Some(&enabled)) };
+        if ret == SOCKET_ERROR {
+            tracing::debug!(
+                ?bind_addr,
+                error = ?io::Error::last_os_error(),
+                "failed to set IPV6_DONTFRAG on Windows UDP socket"
+            );
+        }
+    }
 }
 
 struct ComInitializer;

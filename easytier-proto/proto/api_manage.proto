@@ -136,6 +136,7 @@ message NetworkConfig {
   optional bool enable_udp_fec = 95;
   optional bool enable_udp_fec_kcp = 96;
   optional bool enable_udp_fec_quic = 97;
+  optional bool enable_mss_clamp = 98;
 }
 
 message ConfigStringList {

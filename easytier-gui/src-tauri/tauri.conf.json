@@ -8,7 +8,7 @@
   "bundle": {
     "active": true,
     "android": {
-      "versionCode": 2007003
+      "versionCode": 2007004
     },
     "windows": {
       "nsis": {
@@ -32,7 +32,7 @@
     }
   },
   "productName": "easytier-gui",
-  "version": "2.7.2",
+  "version": "2.7.3",
   "identifier": "com.kkrainbow.easytier",
   "plugins": {
     "shell": {

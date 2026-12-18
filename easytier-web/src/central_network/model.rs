@@ -17,6 +17,8 @@ pub struct NetworkTransportSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_udp_fec_quic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_mss_clamp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data_compress_algo: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_kcp_proxy: Option<bool>,
@@ -89,6 +91,9 @@ impl NetworkTransportSettings {
         if let Some(value) = self.enable_udp_fec_quic {
             config.enable_udp_fec_quic = Some(value);
         }
+        if let Some(value) = self.enable_mss_clamp {
+            config.enable_mss_clamp = Some(value);
+        }
 
         if let Some(value) = self.data_compress_algo {
             config.data_compress_algo = Some(value);
@@ -128,6 +133,9 @@ impl NetworkTransportSettings {
         }
         if let Some(value) = self.enable_udp_fec_quic {
             flags.enable_udp_fec_quic = value;
+        }
+        if let Some(value) = self.enable_mss_clamp {
+            flags.enable_mss_clamp = value;
         }
 
         if let Some(value) = self.data_compress_algo {
@@ -390,6 +398,7 @@ mod transport_tests {
             enable_udp_fec: None,
             enable_udp_fec_kcp: None,
             enable_udp_fec_quic: None,
+            enable_mss_clamp: Some(false),
             data_compress_algo: Some(2),
             enable_kcp_proxy: Some(false),
             disable_kcp_input: Some(false),
@@ -419,6 +428,7 @@ mod transport_tests {
         policy.apply_to_config(&mut config);
         policy.apply_to_flags(&mut flags);
         assert_eq!(config.data_compress_algo, Some(flags.data_compress_algo));
+        assert_eq!(config.enable_mss_clamp, Some(flags.enable_mss_clamp));
         assert_eq!(config.enable_kcp_proxy, Some(flags.enable_kcp_proxy));
         assert_eq!(config.disable_kcp_input, Some(flags.disable_kcp_input));
         assert_eq!(config.enable_quic_proxy, Some(flags.enable_quic_proxy));

@@ -851,6 +851,7 @@ mod tests {
             enable_udp_fec: None,
             enable_udp_fec_kcp: None,
             enable_udp_fec_quic: None,
+            enable_mss_clamp: None,
             data_compress_algo: Some(1),
             enable_kcp_proxy: Some(true),
             disable_kcp_input: Some(false),

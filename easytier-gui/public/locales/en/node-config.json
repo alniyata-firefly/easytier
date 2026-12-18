@@ -79,6 +79,7 @@
     "enable_udp_fec": "UDP FEC",
     "enable_udp_fec_kcp": "Include KCP proxy",
     "enable_udp_fec_quic": "Include QUIC proxy",
+    "enable_mss_clamp": "Automatic TCP MSS clamping",
     "dhcpv6": "Automatic IPv6",
     "dhcp_ipv4_cidr": "IPv4 allocation subnet",
     "dhcp_ipv6_cidr": "IPv6 allocation subnet",

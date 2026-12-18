@@ -119,7 +119,7 @@ await test('native central Gateway, grants, ACL, stats and named WireGuard clien
             for (const id of ids) {
                 const machine = machines.machines.find(machine => JSON.stringify(field(machine.info, 'machine_id')) === JSON.stringify(protoUuid(id)));
                 assert.ok(machine?.online, 'real enrolled member must be online');
-                assert.ok(String(field(machine.info, 'easytier_version')).startsWith('2.7.2'), 'heartbeat must replace offline fixture metadata');
+                assert.ok(String(field(machine.info, 'easytier_version')).startsWith('2.7.3'), 'heartbeat must replace offline fixture metadata');
             }
         });
         await step('native interface discovery reports current host prefix lengths', async () => {

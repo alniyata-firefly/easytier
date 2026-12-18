@@ -3,7 +3,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -261,6 +261,60 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
+/// 节点级外层出口 PMTU 探测状态：严格保证单节点同时最多只有一条配置的中继/服务器 UDP 连接执行二分探测。
+#[derive(Default)]
+pub(crate) struct LocalPmtuProbeState {
+    active_owner: Mutex<Option<crate::peers::PeerConnId>>,
+    probed_effective_mtu: AtomicU16,
+}
+
+/// 单连接探测租约，连接关闭或心跳任务结束时自动释放探测权。
+pub(crate) struct LocalPmtuProbeLease {
+    state: Arc<LocalPmtuProbeState>,
+    conn_id: crate::peers::PeerConnId,
+}
+
+impl LocalPmtuProbeState {
+    pub(crate) fn try_acquire_lease(
+        self: &Arc<Self>,
+        conn_id: crate::peers::PeerConnId,
+    ) -> Option<LocalPmtuProbeLease> {
+        let mut owner = self.active_owner.lock().unwrap();
+        if owner.is_some() {
+            return None;
+        }
+        *owner = Some(conn_id);
+        Some(LocalPmtuProbeLease {
+            state: Arc::clone(self),
+            conn_id,
+        })
+    }
+
+    pub(crate) fn publish_effective_mtu(&self, mtu: u16) {
+        self.probed_effective_mtu.store(mtu, Ordering::Relaxed);
+    }
+
+    pub(crate) fn probed_effective_mtu(&self) -> Option<u16> {
+        let mtu = self.probed_effective_mtu.load(Ordering::Relaxed);
+        (mtu > 0).then_some(mtu)
+    }
+}
+
+impl LocalPmtuProbeLease {
+    pub(crate) fn publish_effective_mtu(&self, mtu: u16) {
+        self.state.publish_effective_mtu(mtu);
+    }
+}
+
+impl Drop for LocalPmtuProbeLease {
+    fn drop(&mut self) {
+        let mut owner = self.state.active_owner.lock().unwrap();
+        if *owner == Some(self.conn_id) {
+            *owner = None;
+        }
+    }
+}
+
 /// Peer context backed by one core-owned submitted snapshot and its instance
 /// runtime resources.
 pub(crate) struct CorePeerContext {
@@ -273,6 +327,7 @@ pub(crate) struct CorePeerContext {
     credentials: Arc<CredentialManager>,
     trusted_keys: Arc<TrustedKeyMapManager>,
     send_queue_slots: Arc<Semaphore>,
+    local_pmtu_state: Arc<LocalPmtuProbeState>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
 }
@@ -325,6 +380,7 @@ impl CorePeerContext {
             credentials,
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+            local_pmtu_state: Arc::new(LocalPmtuProbeState::default()),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
         }
@@ -747,6 +803,40 @@ pub(crate) trait PeerContext: Send + Sync {
     fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
         None
     }
+
+    fn local_pmtu_state(&self) -> Option<Arc<LocalPmtuProbeState>> {
+        None
+    }
+
+    /// 返回本节点当前的有效最佳内层 MTU（由虚拟网卡配置上限与本地出口中继探测结果取小）。
+    fn local_effective_mtu(&self) -> u16 {
+        let flags = self.flags();
+        let configured = crate::packet::mtu::effective_tun_mtu(
+            flags.mtu,
+            flags.enable_encryption,
+            flags.enable_udp_fec,
+        );
+        let probed = self
+            .local_pmtu_state()
+            .and_then(|state| state.probed_effective_mtu());
+        crate::packet::mtu::effective_path_mtu(configured, probed)
+    }
+
+    /// 返回通过 OSPF 向全网通告的有效 MTU。
+    /// 纯中转节点（`no_tun=true` 且未手动指定 `flags.mtu`）无本地虚拟网卡上限，仅在实测到上游外层出口 MTU 时才上报，
+    /// 避免未探测的中转节点将自定义大 MTU 端点的人工配置拉低到默认 TUN MTU。
+    fn advertised_effective_mtu(&self) -> Option<u16> {
+        let flags = self.flags();
+        let probed = self
+            .local_pmtu_state()
+            .and_then(|state| state.probed_effective_mtu());
+        if flags.no_tun
+            && (flags.mtu == 0 || flags.mtu == u32::from(crate::packet::mtu::DEFAULT_TUN_MTU))
+        {
+            return probed;
+        }
+        Some(self.local_effective_mtu())
+    }
 }
 
 pub(crate) type ArcPeerContext = Arc<dyn PeerContext>;
@@ -769,6 +859,10 @@ impl PeerContext for CorePeerContext {
 
     fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
         Some(self.send_queue_slots.clone())
+    }
+
+    fn local_pmtu_state(&self) -> Option<Arc<LocalPmtuProbeState>> {
+        Some(self.local_pmtu_state.clone())
     }
 
     fn flags(&self) -> Flags {

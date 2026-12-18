@@ -58,13 +58,36 @@ impl<K: PartialOrd, T> Ord for MinScored<K, T> {
     }
 }
 
+#[cfg(test)]
 pub type DijkstraResult<K, NodeId> = (HashMap<NodeId, K>, HashMap<NodeId, (NodeId, usize)>);
+pub type DijkstraResultWithParents<K, NodeId> = (
+    HashMap<NodeId, K>,
+    HashMap<NodeId, (NodeId, usize)>,
+    HashMap<NodeId, NodeId>,
+);
 
+#[cfg(test)]
 pub fn dijkstra_with_first_hop<G, F, K>(
     graph: G,
     start: G::NodeId,
-    mut edge_cost: F,
+    edge_cost: F,
 ) -> DijkstraResult<K, G::NodeId>
+where
+    G: IntoEdges + Visitable,
+    G::NodeId: Eq + Hash + Clone,
+    F: FnMut(G::EdgeRef) -> K,
+    K: Measure + Copy,
+{
+    let (scores, first_hop, _) = dijkstra_with_first_hop_and_parents(graph, start, edge_cost);
+    (scores, first_hop)
+}
+
+/// 在最短路计算中同时记录每个节点的前驱节点，便于沿完整中转路径聚合最小有效 MTU。
+pub fn dijkstra_with_first_hop_and_parents<G, F, K>(
+    graph: G,
+    start: G::NodeId,
+    mut edge_cost: F,
+) -> DijkstraResultWithParents<K, G::NodeId>
 where
     G: IntoEdges + Visitable,
     G::NodeId: Eq + Hash + Clone,
@@ -74,6 +97,7 @@ where
     let mut visited = graph.visit_map();
     let mut scores = HashMap::new();
     let mut first_hop = HashMap::new();
+    let mut parents = HashMap::new();
     let mut visit_next = BinaryHeap::new();
     let zero_score = K::default();
     scores.insert(start, zero_score);
@@ -102,6 +126,7 @@ where
                             first_hop[&node]
                         };
                         first_hop.insert(next, (hop.0, hop.1 + 1));
+                        parents.insert(next, node);
                     }
                 }
                 Vacant(ent) => {
@@ -113,13 +138,14 @@ where
                         first_hop[&node]
                     };
                     first_hop.insert(next, (hop.0, hop.1 + 1));
+                    parents.insert(next, node);
                 }
             }
         }
         visited.visit(node);
     }
 
-    (scores, first_hop)
+    (scores, first_hop, parents)
 }
 
 #[cfg(test)]

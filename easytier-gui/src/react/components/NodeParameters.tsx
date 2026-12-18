@@ -73,6 +73,7 @@ const parseIntegerDraft = (text: string): unknown =>
   !text.trim() ? undefined : /^\d+$/.test(text.trim()) ? Number(text) : text;
 
 const NETWORK_TRANSPORT_FLAGS = new Set([
+  'enable_mss_clamp',
   'enable_kcp_proxy',
   'disable_kcp_input',
   'enable_quic_proxy',
@@ -324,7 +325,9 @@ export function NodeParameters({
               key !== 'enable_udp_fec' &&
               key !== 'enable_udp_fec_kcp' &&
               key !== 'enable_udp_fec_quic',
-          ).map(key => renderCheckbox(key, key === 'bind_device' || key === 'multi_thread'))}
+          ).map(key =>
+            renderCheckbox(key, key === 'bind_device' || key === 'multi_thread' || key === 'enable_mss_clamp'),
+          )}
         </div>
         {mode === 'instance' && (
           <>

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 from signing import SECRETS, VERSION_CODE, property_value, require_secrets, signing_inputs
 
@@ -123,9 +124,10 @@ def main():
         raise RuntimeError("tracked source must be clean before release build")
     gui = source / "easytier-gui"
     config = json.loads((gui / "src-tauri/tauri.conf.json").read_text())
+    expected_version = tomllib.loads((source / "easytier/Cargo.toml").read_text())["package"]["version"]
     version = config["version"]
-    if version != "2.7.2" or config["bundle"]["android"]["versionCode"] != VERSION_CODE:
-        raise RuntimeError("retain version 2.7.2 and versionCode 2007003 for this release")
+    if version != expected_version or config["bundle"]["android"]["versionCode"] != VERSION_CODE:
+        raise RuntimeError(f"retain version {expected_version} and versionCode {VERSION_CODE} for this release")
     if not checked(["rustc", "--version"]).startswith("rustc 1.95."):
         raise RuntimeError("Rust 1.95 is required")
     ndk = sdk / "ndk/26.0.10792818"

@@ -89,6 +89,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.enable_mss_clamp = flags.enable_mss_clamp;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -790,6 +791,7 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            enable_mss_clamp: self.enable_mss_clamp,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()

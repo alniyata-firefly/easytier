@@ -20,7 +20,7 @@ use easytier_core::socket::{
     udp::{
         MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpBindOptions, UdpSocketDatagram,
         UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
-        VirtualUdpSocketFactory,
+        VirtualUdpSocketFactory, is_udp_message_too_long,
     },
 };
 use tokio::net::UdpSocket;
@@ -367,7 +367,9 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
                 data,
             )
             .await;
-            if result.is_err() {
+            if let Err(ref err) = result
+                && !is_udp_message_too_long(err)
+            {
                 self.routes.lock().unwrap().clear();
             }
             return result;

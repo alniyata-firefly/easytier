@@ -1795,19 +1795,27 @@ impl PeerConn {
             self.liveness.clone(),
             self.max_ping_interval(),
         );
-        if self
-            .tunnel_info
-            .as_ref()
-            .is_some_and(|info| info.tunnel_type == "udp")
+        // 仅对手动配置的外连中继/公共服务器（PeerConnectionOrigin::Manual）UDP 链路执行单节点单次二分探测，
+        // 彻底关闭 P2P 对端间（Direct/HolePunch）和服务端入站（Listener）的互相探测。
+        if self.origin == PeerConnectionOrigin::Manual
+            && self
+                .tunnel_info
+                .as_ref()
+                .is_some_and(|info| info.tunnel_type == "udp")
+            && let Some(lease) = self
+                .context
+                .local_pmtu_state()
+                .and_then(|state| state.try_acquire_lease(self.conn_id))
         {
             let flags = self.context.flags();
             pingpong = pingpong.with_pmtud(
                 super::peer_conn_ping::PmtudConfig::new(
                     self.uses_ipv6_underlay(),
                     flags.enable_encryption,
-                    self.fec.is_some(),
+                    flags.enable_udp_fec,
                 ),
                 self.effective_pmtu.clone(),
+                Some(lease),
             );
         }
         pingpong.fast_ping = self.fast_ping.clone();

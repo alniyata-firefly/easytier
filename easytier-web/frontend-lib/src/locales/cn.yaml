@@ -949,3 +949,5 @@ enable_udp_fec_kcp: KCP 代理纳入 UDP FEC
 enable_udp_fec_kcp_help: 启用 UDP FEC 时将内置 KCP 代理流量也纳入 FEC 保护。
 enable_udp_fec_quic: QUIC 代理纳入 UDP FEC
 enable_udp_fec_quic_help: 启用 UDP FEC 时将内置 QUIC 代理流量也纳入 FEC 保护。
+enable_mss_clamp: TCP MSS 自动钳制
+enable_mss_clamp_help: 按当前有效路径 MTU 自动钳制 IPv4/IPv6 TCP SYN/SYN-ACK 的 MSS，并对超长出站报文回发 ICMP Too Big，避免内网转发触发 MTU 黑洞（默认开启）。

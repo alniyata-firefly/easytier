@@ -9,7 +9,8 @@ import tomllib
 def plan(env, version):
     event = env.get("GITHUB_EVENT_NAME", "push")
     tag = env.get("GITHUB_REF", "").startswith("refs/tags/")
-    if tag and env["GITHUB_REF_NAME"] != f"v{version}":
+    ref_name = env.get("GITHUB_REF_NAME", "")
+    if tag and ref_name != f"v{version}" and not ref_name.startswith(f"v{version}-"):
         raise ValueError("release tag must match the Cargo package version")
     linux = env.get("WANT_LINUX") == "true"
     gui = env.get("WANT_GUI") == "true"

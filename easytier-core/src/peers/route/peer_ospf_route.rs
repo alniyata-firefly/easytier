@@ -73,7 +73,7 @@ use crate::{
 use super::{
     DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, Route,
     RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox, RoutePeerIdentity,
-    graph_algo::dijkstra_with_first_hop,
+    graph_algo::dijkstra_with_first_hop_and_parents,
     route_peer_wire::{
         self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
         raw_credential_bytes, raw_route_peer_info,
@@ -209,6 +209,8 @@ pub struct OspfNextHopInfo {
     pub next_hop_peer_id: PeerId,
     pub path_latency: i32,
     pub path_len: usize, // path includes src and dst.
+    /// 沿当前最短路（含所有中间中转节点与目的节点）聚合得到的最小有效 MTU。
+    pub path_effective_mtu: Option<u16>,
     pub version: Version,
 }
 
@@ -386,6 +388,7 @@ impl OspfRouteTable {
         &self,
         graph: &PeerGraph,
         start_node: &NodeIndex,
+        lookup: &OspfRouteSnapshotLookup<'_>,
         version: Version,
     ) {
         if graph.node_weight(*start_node).is_none() {
@@ -430,13 +433,14 @@ impl OspfRouteTable {
         }
 
         // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
-        self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx.unwrap(), version);
+        self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx.unwrap(), lookup, version);
     }
 
     fn gen_next_hop_map_with_least_cost(
         &self,
         graph: &PeerGraph,
         start_node: &NodeIndex,
+        lookup: &OspfRouteSnapshotLookup<'_>,
         version: Version,
     ) {
         if graph.node_weight(*start_node).is_none() {
@@ -447,13 +451,35 @@ impl OspfRouteTable {
             );
             return;
         }
-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        let (costs, next_hops, parents) =
+            dijkstra_with_first_hop_and_parents(graph, *start_node, |e| *e.weight());
 
         for (dst, (next_hop, path_len)) in next_hops.iter() {
+            let mut path_effective_mtu: Option<u16> = None;
+            let mut cursor = *dst;
+            let mut guard = 0usize;
+            while cursor != *start_node && guard <= graph.node_count() {
+                if let Some(&hop_peer_id) = graph.node_weight(cursor)
+                    && let Some(mtu) = lookup
+                        .peer_info(hop_peer_id)
+                        .and_then(|info| info.effective_mtu)
+                        .and_then(|mtu| u16::try_from(mtu).ok())
+                        .filter(|&mtu| mtu > 0)
+                {
+                    path_effective_mtu =
+                        Some(path_effective_mtu.map_or(mtu, |current| current.min(mtu)));
+                }
+                let Some(&parent) = parents.get(&cursor) else {
+                    break;
+                };
+                cursor = parent;
+                guard += 1;
+            }
             let info = OspfNextHopInfo {
                 next_hop_peer_id: *graph.node_weight(*next_hop).unwrap(),
                 path_latency: (*costs.get(dst).unwrap() % AVOID_RELAY_COST) as i32,
                 path_len: *path_len,
+                path_effective_mtu,
                 version,
             };
             let dst_peer_id = *graph.node_weight(*dst).unwrap();
@@ -510,9 +536,9 @@ impl OspfRouteTable {
         }
 
         if matches!(policy, NextHopPolicy::LeastHop) {
-            self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
+            self.gen_next_hop_map_with_least_hop(&graph, &start_node, &lookup, version);
         } else {
-            self.gen_next_hop_map_with_least_cost(&graph, &start_node, version);
+            self.gen_next_hop_map_with_least_cost(&graph, &start_node, &lookup, version);
         };
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
@@ -773,6 +799,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         trusted_credential_pubkeys: Vec::new(),
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
+        effective_mtu: None,
     }
 }
 
@@ -837,6 +864,8 @@ pub fn new_updated_self_route_peer_info(
         } else {
             Vec::new()
         },
+
+        effective_mtu: context.advertised_effective_mtu().map(u32::from),
 
         ..Default::default()
     }
@@ -4675,6 +4704,28 @@ impl Route for PeerRoute {
 
     async fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
         self.public_ipv6_service.provider_peer_id_for_client()
+    }
+
+    async fn get_peer_effective_mtu(&self, peer_id: PeerId) -> Option<u16> {
+        let route_table = if self.service_impl.context.flags().latency_first {
+            &self.service_impl.route_table_with_cost
+        } else {
+            &self.service_impl.route_table
+        };
+        if let Some(mtu) = route_table
+            .get_next_hop(peer_id)
+            .and_then(|info| info.path_effective_mtu)
+        {
+            return Some(mtu);
+        }
+        self.service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&peer_id)
+            .and_then(|info| info.effective_mtu)
+            .and_then(|mtu| u16::try_from(mtu).ok())
+            .filter(|&mtu| mtu > 0)
     }
 
     async fn get_local_public_ipv6_info(&self) -> CoreListPublicIpv6InfoResponse {

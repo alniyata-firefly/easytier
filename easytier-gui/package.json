@@ -1,7 +1,7 @@
 {
   "name": "easytier-gui",
   "type": "module",
-  "version": "2.7.2",
+  "version": "2.7.3",
   "private": true,
   "packageManager": "pnpm@10.12.4",
   "scripts": {

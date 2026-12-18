@@ -3,6 +3,7 @@ pub(crate) mod flow;
 pub(crate) mod header_comp;
 mod hole_punch;
 pub(crate) mod ip;
+pub mod mtu;
 pub mod stun;
 
 pub(crate) use flow::FlowHash;
