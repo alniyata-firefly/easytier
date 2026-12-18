@@ -20,11 +20,16 @@ export function networkCredentialSnapshot(
   gatewayPeerUrl?: string | string[],
 ): { cli: string; toml: string } {
   const gatewayPeers = Array.isArray(gatewayPeerUrl) ? gatewayPeerUrl : gatewayPeerUrl ? [gatewayPeerUrl] : [];
+  const selectedGatewayPeers =
+    gatewayPeers.length > 0
+      ? (() => {
+          const matched = network.peer_urls.filter(url => gatewayPeers.includes(url));
+          return matched.length > 0 ? matched : gatewayPeers;
+        })()
+      : network.peer_urls;
   const peers =
     network.networking_method === 'Gateway'
-      ? network.peer_urls.length > 0
-        ? network.peer_urls
-        : gatewayPeers
+      ? selectedGatewayPeers
       : network.networking_method === 'PublicServer'
         ? [network.public_server_url].filter((value): value is string => !!value)
         : network.peer_urls;
