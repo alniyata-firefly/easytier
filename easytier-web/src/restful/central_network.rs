@@ -70,6 +70,8 @@ struct GatewayInfoJsonResp {
     peer_url: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     peer_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shared_listeners: Vec<String>,
     relay_data: bool,
 }
 
@@ -320,6 +322,9 @@ impl CentralNetworkApi {
             peer_urls: config
                 .map(|config| config.all_peer_urls())
                 .unwrap_or_default(),
+            shared_listeners: config
+                .map(|config| config.shared_listeners.clone())
+                .unwrap_or_default(),
             relay_data: config.is_some_and(|config| config.relay_data),
         })
     }
@@ -414,11 +419,15 @@ mod tests {
         let db = crate::db::Db::memory_db().await;
         let instances = Arc::new(
             crate::central_network::gateway::NetworkInstanceManager::new(
-                crate::central_network::gateway::GatewayConfig::new(
+                crate::central_network::gateway::GatewayConfig::with_shared_listeners(
                     vec![
                         "udp://gateway.example:22020".to_owned(),
                         "tcp://gateway.example:22020".to_owned(),
                         "wss://gateway.example/et-ws".to_owned(),
+                    ],
+                    vec![
+                        "udp://0.0.0.0:22020".to_owned(),
+                        "tcp://0.0.0.0:22020".to_owned(),
                     ],
                     true,
                 ),
@@ -452,6 +461,13 @@ mod tests {
                 "udp://gateway.example:22020".to_owned(),
                 "tcp://gateway.example:22020".to_owned(),
                 "wss://gateway.example/et-ws".to_owned(),
+            ]
+        );
+        assert_eq!(
+            info.shared_listeners,
+            vec![
+                "udp://0.0.0.0:22020".to_owned(),
+                "tcp://0.0.0.0:22020".to_owned(),
             ]
         );
         assert!(info.relay_data);

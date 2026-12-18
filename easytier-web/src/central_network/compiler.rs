@@ -267,10 +267,14 @@ fn compile_mode(
             Ok((NetworkingMethod::Manual, None, peer_urls))
         }
         NetworkMode::Standalone => Ok((NetworkingMethod::Standalone, None, Vec::new())),
-        NetworkMode::Gateway { peer_urls } => {
+        NetworkMode::Gateway {
+            peer_urls,
+            listeners,
+        } => {
             if peer_urls.is_empty() {
                 return Err(CompileError::EmptyPeerUrls);
             }
+            validate_gateway_listeners(listeners)?;
             let mut normalized = Vec::with_capacity(peer_urls.len());
             for peer_url in peer_urls {
                 validate_url(peer_url)?;
@@ -281,6 +285,51 @@ fn compile_mode(
             Ok((NetworkingMethod::Manual, None, normalized))
         }
     }
+}
+
+pub(crate) fn parse_gateway_listener_url(value: &str) -> Result<url::Url, String> {
+    let trimmed = value.trim();
+    let url = url::Url::parse(trimmed).map_err(|_| format!("invalid listener URL: {trimmed}"))?;
+    if !matches!(
+        url.scheme(),
+        "udp" | "tcp" | "quic" | "ws" | "wss" | "wg" | "faketcp"
+    ) {
+        return Err(format!(
+            "unsupported gateway listener protocol '{}': {trimmed}",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (!url.path().is_empty() && url.path() != "/")
+    {
+        return Err(format!(
+            "gateway listener URL must contain only scheme, literal IP and port: {trimmed}"
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("gateway listener URL missing bind IP: {trimmed}"))?
+        .trim_matches(|c| c == '[' || c == ']');
+    host.parse::<std::net::IpAddr>()
+        .map_err(|_| format!("gateway listener host must be a literal IP address: {trimmed}"))?;
+    let port = url
+        .port()
+        .ok_or_else(|| format!("gateway listener URL must specify an explicit port: {trimmed}"))?;
+    if port == 0 {
+        return Err(format!("gateway listener port must be non-zero: {trimmed}"));
+    }
+    Ok(url)
+}
+
+fn validate_gateway_listeners(listeners: &[String]) -> Result<(), CompileError> {
+    for listener in listeners {
+        parse_gateway_listener_url(listener)
+            .map_err(|_| CompileError::InvalidUrl(listener.to_owned()))?;
+    }
+    Ok(())
 }
 
 fn validate_url(value: &str) -> Result<(), CompileError> {

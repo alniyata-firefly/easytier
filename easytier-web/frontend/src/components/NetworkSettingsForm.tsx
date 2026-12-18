@@ -70,7 +70,8 @@ export function NetworkSettingsForm({
   const [cidr, setCidr] = useState(network?.virtual_cidr ?? '');
   const [method, setMethod] = useState(network?.networking_method ?? (gateway?.enabled ? 'Gateway' : 'Manual'));
   const [peers, setPeers] = useState((network?.peer_urls ?? []).join('\n'));
-  const [gatewaySelection, setGatewaySelection] = useState<string[] | null>(null);
+  const [gatewayListenersText, setGatewayListenersText] = useState((network?.gateway_listeners ?? []).join('\n'));
+  const [gatewayPeersText, setGatewayPeersText] = useState<string | null>(null);
   const [server, setServer] = useState(network?.public_server_url ?? '');
   const [secure, setSecure] = useState(network?.secure_mode ?? gateway?.enabled ?? false);
   const [preferIpv6, setPreferIpv6] = useState(network?.prefer_ipv6 ?? false);
@@ -78,31 +79,26 @@ export function NetworkSettingsForm({
   const [rotate, setRotate] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  const availableGatewayUrls = gateway?.peer_urls?.length
+  const defaultGatewayUrls = gateway?.peer_urls?.length
     ? gateway.peer_urls
     : gateway?.peer_url
       ? [gateway.peer_url]
       : [];
+  const sharedGatewayListeners = gateway?.shared_listeners ?? [];
 
-  // 未手动勾选时，已有网关网络保留已生效端点子集，新建或切换为网关模式默认全选可用端点。
-  const selectedGatewayUrls = (() => {
-    if (gatewaySelection !== null) {
-      return availableGatewayUrls.filter(url => gatewaySelection.includes(url));
-    }
-    if (network?.networking_method === 'Gateway') {
-      const matched = availableGatewayUrls.filter(url => network.peer_urls.includes(url));
-      if (matched.length > 0) {
-        return matched;
-      }
-    }
-    return availableGatewayUrls;
-  })();
+  // 未手动编辑时，已有网关网络保留已保存的对外端点，新建或切换为网关模式默认带入服务端参考端点。
+  const effectiveGatewayPeersText =
+    gatewayPeersText !== null
+      ? gatewayPeersText
+      : network?.networking_method === 'Gateway' && network.peer_urls.length > 0
+        ? network.peer_urls.join('\n')
+        : defaultGatewayUrls.join('\n');
 
-  const toggleGatewayUrl = (url: string, checked: boolean) => {
-    const next = checked
-      ? availableGatewayUrls.filter(item => item === url || selectedGatewayUrls.includes(item))
-      : selectedGatewayUrls.filter(item => item !== url);
-    setGatewaySelection(next);
+  const appendGatewayListener = (listener: string) => {
+    const existing = splitList(gatewayListenersText);
+    if (!existing.includes(listener)) {
+      setGatewayListenersText([...existing, listener].join('\n'));
+    }
   };
 
   const changeTransport = <K extends keyof CentralNetworkTransport>(key: K, value: CentralNetworkTransport[K]) => {
@@ -181,6 +177,8 @@ export function NetworkSettingsForm({
     event.preventDefault();
     setError(null);
     const urls = splitList(peers);
+    const gatewayListeners = splitList(gatewayListenersText);
+    const gatewayPeers = splitList(effectiveGatewayPeersText);
     if (!name.trim()) {
       setError(new NetworkValidationError('validation.nameRequired'));
       return;
@@ -189,7 +187,7 @@ export function NetworkSettingsForm({
       setError(new NetworkValidationError('validation.gatewayDisabled'));
       return;
     }
-    if (method === 'Gateway' && selectedGatewayUrls.length === 0) {
+    if (method === 'Gateway' && gatewayPeers.length === 0) {
       setError(new NetworkValidationError('validation.gatewayEndpointRequired'));
       return;
     }
@@ -200,24 +198,36 @@ export function NetworkSettingsForm({
     try {
       const issues = validateNodeParameters(transport as Record<string, unknown>);
       if (issues.length) throw new NodeParameterValidationError(issues[0]);
-      for (const url of method === 'Manual' ? urls : method === 'PublicServer' ? [server.trim()] : []) {
+      if (method === 'Gateway') {
+        for (const listener of gatewayListeners) {
+          new URL(listener);
+        }
+      }
+      for (const url of method === 'Gateway'
+        ? gatewayPeers
+        : method === 'Manual'
+          ? urls
+          : method === 'PublicServer'
+            ? [server.trim()]
+            : []) {
         if (!url) throw new NetworkValidationError('validation.serverRequired');
         new URL(url);
       }
-      await onSave(
-        {
-          display_name: name.trim(),
-          network_name: identity.trim() || null,
-          networking_method: method,
-          public_server_url: method === 'PublicServer' ? server.trim() : null,
-          peer_urls: method === 'Gateway' ? selectedGatewayUrls : method === 'Manual' ? urls : [],
-          virtual_cidr: cidr.trim() || null,
-          secure_mode: secure,
-          prefer_ipv6: preferIpv6,
-          transport: { ...transport },
-        },
-        rotate ? uuidv4() : undefined,
-      );
+      const nextSettings: CentralNetworkSettings = {
+        display_name: name.trim(),
+        network_name: identity.trim() || null,
+        networking_method: method,
+        public_server_url: method === 'PublicServer' ? server.trim() : null,
+        peer_urls: method === 'Gateway' ? gatewayPeers : method === 'Manual' ? urls : [],
+        virtual_cidr: cidr.trim() || null,
+        secure_mode: secure,
+        prefer_ipv6: preferIpv6,
+        transport: { ...transport },
+      };
+      if (method === 'Gateway') {
+        nextSettings.gateway_listeners = gatewayListeners;
+      }
+      await onSave(nextSettings, rotate ? uuidv4() : undefined);
       setRotate(false);
     } catch (failure) {
       setError(failure);
@@ -263,26 +273,60 @@ export function NetworkSettingsForm({
           <option value="Standalone">{t('methods.Standalone')}</option>
         </select>
       </Field>
-      {method === 'Gateway' &&
-        (availableGatewayUrls.length > 0 ? (
-          <Field label={t('settings.gatewayEndpoints')}>
-            <div className="gateway-endpoints">
-              {availableGatewayUrls.map(url => (
-                <label key={url} className="check-row">
-                  <input
-                    type="checkbox"
-                    checked={selectedGatewayUrls.includes(url)}
-                    onChange={event => toggleGatewayUrl(url, event.target.checked)}
+      {method === 'Gateway' && (
+        <>
+          <Field label={t('settings.gatewayListeners')}>
+            <textarea
+              aria-label={t('settings.gatewayListeners')}
+              rows={3}
+              value={gatewayListenersText}
+              onChange={event => setGatewayListenersText(event.target.value)}
+              placeholder="udp://0.0.0.0:22020&#10;tcp://[::]:22025"
+              className="mono"
+              disabled={busy}
+            />
+            {sharedGatewayListeners.length > 0 && (
+              <div className="gateway-chip-row">
+                <span className="helper">{t('settings.sharedListeners')}</span>
+                {sharedGatewayListeners.map(listener => (
+                  <button
+                    key={listener}
+                    type="button"
+                    className="button ghost gateway-chip mono"
                     disabled={busy}
-                  />
-                  <span className="mono">{url}</span>
-                </label>
-              ))}
-            </div>
+                    onClick={() => appendGatewayListener(listener)}
+                  >
+                    {listener}
+                  </button>
+                ))}
+              </div>
+            )}
           </Field>
-        ) : (
-          <p className="mono">{t('settings.gatewayLoading')}</p>
-        ))}
+          <Field label={t('settings.gatewayEndpoints')}>
+            <textarea
+              aria-label={t('settings.gatewayEndpoints')}
+              rows={4}
+              value={effectiveGatewayPeersText}
+              onChange={event => setGatewayPeersText(event.target.value)}
+              placeholder="udp://example.com:22020&#10;tcp://[2001:db8::1]:22025"
+              className="mono"
+              disabled={busy}
+            />
+            {defaultGatewayUrls.length > 0 && (
+              <div className="gateway-chip-row">
+                <button
+                  type="button"
+                  className="button ghost gateway-chip"
+                  disabled={busy}
+                  onClick={() => setGatewayPeersText(defaultGatewayUrls.join('\n'))}
+                >
+                  {t('settings.fillDefaultGatewayEndpoints')}
+                </button>
+              </div>
+            )}
+          </Field>
+        </>
+      )}
       {method === 'Manual' && (
         <Field label={t('settings.peers')}>
           <textarea

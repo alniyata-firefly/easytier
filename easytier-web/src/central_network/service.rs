@@ -80,6 +80,8 @@ pub struct NetworkSettings {
     pub public_server_url: Option<String>,
     #[serde(default)]
     pub peer_urls: Vec<String>,
+    #[serde(default)]
+    pub gateway_listeners: Vec<String>,
     pub virtual_cidr: Option<String>,
     #[serde(default)]
     pub secure_mode: bool,
@@ -190,6 +192,8 @@ pub struct NetworkDetail {
     pub transport: NetworkTransportSettings,
     pub public_server_url: Option<String>,
     pub peer_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_listeners: Vec<String>,
     pub member_count: usize,
     pub deployment: NetworkDeploymentStatus,
 }
@@ -535,7 +539,8 @@ impl CentralNetworkService {
         network_id: Uuid,
     ) -> Result<NetworkDetail, CentralNetworkServiceError> {
         let intent = self.load(user_id, network_id).await?;
-        let (networking_method, public_server_url, peer_urls) = mode_view(&intent.mode);
+        let (networking_method, public_server_url, peer_urls, gateway_listeners) =
+            mode_view(&intent.mode);
         let deployment = self.network_deployment_status(&intent).await?;
         Ok(NetworkDetail {
             network_id: network_id.to_string(),
@@ -549,6 +554,7 @@ impl CentralNetworkService {
             transport: intent.transport,
             public_server_url,
             peer_urls,
+            gateway_listeners,
             member_count: intent.members.len(),
             deployment,
         })
@@ -1741,38 +1747,68 @@ fn mode_from_settings(
             peer_urls: settings.peer_urls.clone(),
         }),
         "Standalone" | "standalone" => Ok(NetworkMode::Standalone),
-        "Gateway" | "gateway" => gateway_config
-            .map(|config| {
-                // 仅允许从服务端已配置的控制台网关端点白名单中选择子集；未选择或全部无效时回退为全部已配置端点。
-                let allowed = config.all_peer_urls();
-                let mut selected = Vec::new();
-                for url in &settings.peer_urls {
-                    if allowed.contains(url) && !selected.contains(url) {
-                        selected.push(url.clone());
-                    }
-                }
-                if selected.is_empty() {
-                    selected = allowed;
-                }
-                NetworkMode::Gateway {
-                    peer_urls: selected,
-                }
-            })
-            .ok_or_else(|| {
+        "Gateway" | "gateway" => {
+            let config = gateway_config.ok_or_else(|| {
                 CentralNetworkServiceError::Invalid("Gateway runtime is disabled".into())
-            }),
+            })?;
+            // 校验并去重网络自定义的网关监听地址（允许复用服务端共享监听或绑定独立端口）。
+            let mut normalized_listeners = Vec::with_capacity(settings.gateway_listeners.len());
+            for raw in &settings.gateway_listeners {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let canonical =
+                    crate::central_network::compiler::parse_gateway_listener_url(trimmed)
+                        .map_err(CentralNetworkServiceError::Invalid)?
+                        .to_string();
+                if !normalized_listeners.contains(&canonical) {
+                    normalized_listeners.push(canonical);
+                }
+            }
+            config
+                .resolve_dedicated_listeners(&normalized_listeners)
+                .map_err(CentralNetworkServiceError::Invalid)?;
+
+            // 允许按网络自由配置对外连接端点；未填写时回退为服务端默认配置的网关端点。
+            let mut normalized_peers = Vec::with_capacity(settings.peer_urls.len());
+            for raw in &settings.peer_urls {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !normalized_peers.iter().any(|existing| existing == trimmed) {
+                    normalized_peers.push(trimmed.to_owned());
+                }
+            }
+            if normalized_peers.is_empty() {
+                normalized_peers = config.all_peer_urls();
+            }
+            Ok(NetworkMode::Gateway {
+                peer_urls: normalized_peers,
+                listeners: normalized_listeners,
+            })
+        }
         method => Err(CentralNetworkServiceError::Invalid(format!(
             "unknown networking method: {method}"
         ))),
     }
 }
 
-fn mode_view(mode: &NetworkMode) -> (String, Option<String>, Vec<String>) {
+fn mode_view(mode: &NetworkMode) -> (String, Option<String>, Vec<String>, Vec<String>) {
     match mode {
-        NetworkMode::PublicServer { url } => ("PublicServer".into(), Some(url.clone()), Vec::new()),
-        NetworkMode::Manual { peer_urls } => ("Manual".into(), None, peer_urls.clone()),
-        NetworkMode::Standalone => ("Standalone".into(), None, Vec::new()),
-        NetworkMode::Gateway { peer_urls } => ("Gateway".into(), None, peer_urls.clone()),
+        NetworkMode::PublicServer { url } => (
+            "PublicServer".into(),
+            Some(url.clone()),
+            Vec::new(),
+            Vec::new(),
+        ),
+        NetworkMode::Manual { peer_urls } => ("Manual".into(), None, peer_urls.clone(), Vec::new()),
+        NetworkMode::Standalone => ("Standalone".into(), None, Vec::new(), Vec::new()),
+        NetworkMode::Gateway {
+            peer_urls,
+            listeners,
+        } => ("Gateway".into(), None, peer_urls.clone(), listeners.clone()),
     }
 }
 
@@ -2749,6 +2785,7 @@ mod tests {
             networking_method: "Standalone".to_owned(),
             public_server_url: None,
             peer_urls: Vec::new(),
+            gateway_listeners: Vec::new(),
             virtual_cidr: Some("10.88.0.0/24".to_owned()),
             secure_mode: true,
             prefer_ipv6: None,
@@ -3563,7 +3600,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_update_ignores_client_peer_urls() {
+    async fn gateway_update_accepts_custom_peer_urls_and_falls_back_when_empty() {
         let (service, user_id) = service_with_gateway().await;
         let network = service
             .create_network(user_id, standalone_settings(), None)
@@ -3571,29 +3608,65 @@ mod tests {
             .unwrap();
         let network_id = Uuid::parse_str(&network.network_id).unwrap();
 
+        // 未指定端点时自动回退为服务端默认端点。
         service
             .update_network(
                 user_id,
                 network_id,
                 UpdateNetworkReq {
-                    settings: gateway_settings(vec!["tcp://attacker.invalid:1".to_owned()]),
+                    settings: gateway_settings(Vec::new()),
                     network_secret: None,
                 },
             )
             .await
             .unwrap();
         let intent = service.load(user_id, network_id).await.unwrap();
-
         assert_eq!(
             intent.mode,
             NetworkMode::Gateway {
-                peer_urls: vec!["tcp://configured.example:22020".to_owned()]
+                peer_urls: vec!["tcp://configured.example:22020".to_owned()],
+                listeners: Vec::new(),
             }
+        );
+
+        // 自定义独立监听与对外连接端点可完整持久化并下发。
+        let mut custom = gateway_settings(vec![
+            "udp://198.51.100.10:22025".to_owned(),
+            "tcp://[2001:db8::10]:22025".to_owned(),
+        ]);
+        custom.gateway_listeners = vec![
+            "udp://0.0.0.0:22025".to_owned(),
+            "tcp://[::]:22025".to_owned(),
+        ];
+        let updated = service
+            .update_network(
+                user_id,
+                network_id,
+                UpdateNetworkReq {
+                    settings: custom,
+                    network_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.peer_urls,
+            vec![
+                "udp://198.51.100.10:22025".to_owned(),
+                "tcp://[2001:db8::10]:22025".to_owned(),
+            ]
+        );
+        assert_eq!(
+            updated.gateway_listeners,
+            vec![
+                "udp://0.0.0.0:22025".to_owned(),
+                "tcp://[::]:22025".to_owned(),
+            ]
         );
     }
 
     #[tokio::test]
-    async fn gateway_supports_selecting_configured_endpoint_subset_and_drops_unlisted_urls() {
+    async fn gateway_validates_custom_listeners_against_shared_listener_conflicts() {
         let db = crate::db::Db::memory_db().await;
         let user_id = db
             .auto_create_user("multi-gateway-tenant")
@@ -3603,11 +3676,18 @@ mod tests {
         let configured_urls = vec![
             "udp://198.51.100.10:22020".to_owned(),
             "tcp://198.51.100.10:22020".to_owned(),
-            "wss://gateway.example/et-ws".to_owned(),
+        ];
+        let shared_listeners = vec![
+            "udp://0.0.0.0:22020".to_owned(),
+            "tcp://0.0.0.0:22020".to_owned(),
         ];
         let instances = Arc::new(
             crate::central_network::gateway::NetworkInstanceManager::with_factory(
-                crate::central_network::gateway::GatewayConfig::new(configured_urls.clone(), true),
+                crate::central_network::gateway::GatewayConfig::with_shared_listeners(
+                    configured_urls,
+                    shared_listeners,
+                    true,
+                ),
                 Arc::new(NoopGatewayFactory),
             ),
         );
@@ -3622,35 +3702,44 @@ mod tests {
         ));
         let service = CentralNetworkService::with_gateway(db, client_manager, Some(instances));
 
+        // 复用共享端口 + 增加独立协议端口均允许保存。
+        let mut settings = gateway_settings(vec![
+            "udp://198.51.100.10:22020".to_owned(),
+            "quic://198.51.100.10:22026".to_owned(),
+        ]);
+        settings.gateway_listeners = vec![
+            "udp://0.0.0.0:22020".to_owned(),
+            "quic://0.0.0.0:22026".to_owned(),
+        ];
         let created = service
-            .create_network(user_id, gateway_settings(Vec::new()), None)
-            .await
-            .unwrap();
-        assert_eq!(created.peer_urls, configured_urls);
-
-        let network_id = Uuid::parse_str(&created.network_id).unwrap();
-        let updated = service
-            .update_network(
-                user_id,
-                network_id,
-                UpdateNetworkReq {
-                    settings: gateway_settings(vec![
-                        "udp://198.51.100.10:22020".to_owned(),
-                        "tcp://attacker.invalid:1".to_owned(),
-                        "wss://gateway.example/et-ws".to_owned(),
-                    ]),
-                    network_secret: None,
-                },
-            )
+            .create_network(user_id, settings, None)
             .await
             .unwrap();
         assert_eq!(
-            updated.peer_urls,
+            created.gateway_listeners,
             vec![
-                "udp://198.51.100.10:22020".to_owned(),
-                "wss://gateway.example/et-ws".to_owned(),
+                "udp://0.0.0.0:22020".to_owned(),
+                "quic://0.0.0.0:22026".to_owned(),
             ]
         );
+
+        // 与共享 TCP 22020 冲突的不同协议（ws:22020）应被立即拒绝。
+        let network_id = Uuid::parse_str(&created.network_id).unwrap();
+        let mut conflicting = gateway_settings(vec!["ws://198.51.100.10:22020".to_owned()]);
+        conflicting.gateway_listeners = vec!["ws://0.0.0.0:22020".to_owned()];
+        assert!(matches!(
+            service
+                .update_network(
+                    user_id,
+                    network_id,
+                    UpdateNetworkReq {
+                        settings: conflicting,
+                        network_secret: None,
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(message)) if message.contains("conflicts")
+        ));
     }
 
     #[tokio::test]

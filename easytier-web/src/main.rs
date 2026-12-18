@@ -673,13 +673,18 @@ async fn main() {
         }
     }
 
+    let shared_listener_urls: Vec<String> = listener_specs
+        .iter()
+        .map(|spec| spec.url.to_string())
+        .collect();
     let shared_udp_control = Arc::new(gateway::shared_udp::SharedUdpControlEndpoints::default());
     let network_instances = (!cli.gateway_peer_url.is_empty()).then(|| {
-        let config = gateway::GatewayConfig::new(
+        let config = gateway::GatewayConfig::with_shared_listeners(
             cli.gateway_peer_url
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            shared_listener_urls,
             cli.gateway_relay_data,
         );
         config

@@ -29,28 +29,176 @@ use crate::central_network::model::{CentralNetworkIntent, NetworkMode, NetworkTr
 pub struct GatewayConfig {
     pub peer_url: String,
     pub peer_urls: Vec<String>,
+    pub shared_listeners: Vec<String>,
     pub relay_data: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerTransportFamily {
+    Udp,
+    Tcp,
+}
+
+fn listener_transport_family(scheme: &str) -> Option<ListenerTransportFamily> {
+    match scheme {
+        "udp" | "quic" | "wg" => Some(ListenerTransportFamily::Udp),
+        "tcp" | "ws" | "wss" | "faketcp" => Some(ListenerTransportFamily::Tcp),
+        _ => None,
+    }
+}
+
+fn parse_listener_endpoint(raw: &str) -> Result<(String, std::net::SocketAddr), String> {
+    let url = crate::central_network::compiler::parse_gateway_listener_url(raw)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("gateway listener URL missing bind IP: {raw}"))?
+        .trim_matches(|c| c == '[' || c == ']');
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| format!("gateway listener host must be a literal IP address: {raw}"))?;
+    let port = url
+        .port()
+        .ok_or_else(|| format!("gateway listener URL must specify an explicit port: {raw}"))?;
+    Ok((url.scheme().to_owned(), std::net::SocketAddr::new(ip, port)))
+}
+
+fn listeners_overlap(
+    left_scheme: &str,
+    left_addr: std::net::SocketAddr,
+    right_scheme: &str,
+    right_addr: std::net::SocketAddr,
+) -> bool {
+    let Some(left_family) = listener_transport_family(left_scheme) else {
+        return false;
+    };
+    let Some(right_family) = listener_transport_family(right_scheme) else {
+        return false;
+    };
+    if left_family != right_family
+        || left_addr.port() != right_addr.port()
+        || left_addr.is_ipv4() != right_addr.is_ipv4()
+    {
+        return false;
+    }
+    left_addr.ip() == right_addr.ip()
+        || left_addr.ip().is_unspecified()
+        || right_addr.ip().is_unspecified()
+}
+
+pub(crate) fn dedicated_listener_lists_overlap(left: &[String], right: &[String]) -> bool {
+    let parsed_left: Vec<_> = left
+        .iter()
+        .filter_map(|raw| parse_listener_endpoint(raw).ok())
+        .collect();
+    let parsed_right: Vec<_> = right
+        .iter()
+        .filter_map(|raw| parse_listener_endpoint(raw).ok())
+        .collect();
+    parsed_left.iter().any(|(left_scheme, left_addr)| {
+        parsed_right.iter().any(|(right_scheme, right_addr)| {
+            listeners_overlap(left_scheme, *left_addr, right_scheme, *right_addr)
+        })
+    })
 }
 
 impl GatewayConfig {
     /// 构建支持多协议/双栈多端点的控制台网关配置，自动去重并保持配置顺序。
     pub fn new(peer_urls: Vec<String>, relay_data: bool) -> Self {
+        Self::with_shared_listeners(peer_urls, Vec::new(), relay_data)
+    }
+
+    pub fn with_shared_listeners(
+        peer_urls: Vec<String>,
+        shared_listeners: Vec<String>,
+        relay_data: bool,
+    ) -> Self {
         let mut normalized = Vec::with_capacity(peer_urls.len());
         for url in peer_urls {
             if !url.is_empty() && !normalized.contains(&url) {
                 normalized.push(url);
             }
         }
+        let mut normalized_shared = Vec::with_capacity(shared_listeners.len());
+        for listener in shared_listeners {
+            if !listener.is_empty() && !normalized_shared.contains(&listener) {
+                normalized_shared.push(listener);
+            }
+        }
         let peer_url = normalized.first().cloned().unwrap_or_default();
         Self {
             peer_url,
             peer_urls: normalized,
+            shared_listeners: normalized_shared,
             relay_data,
         }
     }
 
     pub fn single(peer_url: impl Into<String>, relay_data: bool) -> Self {
         Self::new(vec![peer_url.into()], relay_data)
+    }
+
+    /// 校验网络自定义网关监听列表，并分离出需由该网络网关实例独立绑定的监听地址。
+    /// 与服务端共享配置监听器同协议且同端口的地址将自动复用共享监听器，避免重复 bind 冲突。
+    pub fn resolve_dedicated_listeners(&self, requested: &[String]) -> Result<Vec<String>, String> {
+        let mut normalized_req: Vec<(String, String, std::net::SocketAddr)> =
+            Vec::with_capacity(requested.len());
+        for raw in requested {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let url = crate::central_network::compiler::parse_gateway_listener_url(trimmed)?;
+            let canonical = url.to_string();
+            let (scheme, addr) = parse_listener_endpoint(&canonical)?;
+            if normalized_req
+                .iter()
+                .any(|(existing, _, _)| existing == &canonical)
+            {
+                continue;
+            }
+            for (existing_url, existing_scheme, existing_addr) in &normalized_req {
+                if listeners_overlap(&scheme, addr, existing_scheme, *existing_addr) {
+                    return Err(format!(
+                        "listener conflict between {existing_url} and {canonical} on port {}",
+                        addr.port()
+                    ));
+                }
+            }
+            normalized_req.push((canonical, scheme, addr));
+        }
+
+        let shared_parsed: Vec<(String, String, std::net::SocketAddr)> = self
+            .shared_listeners
+            .iter()
+            .filter_map(|raw| {
+                parse_listener_endpoint(raw)
+                    .ok()
+                    .map(|(scheme, addr)| (raw.clone(), scheme, addr))
+            })
+            .collect();
+
+        let mut dedicated = Vec::new();
+        for (req_url, req_scheme, req_addr) in normalized_req {
+            let mut reused_shared = false;
+            for (shared_url, shared_scheme, shared_addr) in &shared_parsed {
+                if !listeners_overlap(&req_scheme, req_addr, shared_scheme, *shared_addr) {
+                    continue;
+                }
+                if req_scheme == *shared_scheme
+                    && (shared_addr.ip() == req_addr.ip() || shared_addr.ip().is_unspecified())
+                {
+                    reused_shared = true;
+                    break;
+                }
+                return Err(format!(
+                    "gateway listener {req_url} conflicts with shared config server listener {shared_url}"
+                ));
+            }
+            if !reused_shared {
+                dedicated.push(req_url);
+            }
+        }
+        Ok(dedicated)
     }
 
     pub fn all_peer_urls(&self) -> Vec<String> {
@@ -128,6 +276,7 @@ pub(crate) struct GatewayRuntimeSpec {
     prefer_ipv6: bool,
     transport: NetworkTransportSettings,
     mapped_peer_urls: Vec<String>,
+    dedicated_listeners: Vec<String>,
     credentials: Vec<ManagedCredentialConfig>,
 }
 
@@ -147,7 +296,11 @@ impl GatewayRuntimeKey {
 }
 
 impl GatewayRuntimeSpec {
-    fn from_intent(intent: &CentralNetworkIntent, relay_data: bool) -> Self {
+    fn from_intent(
+        intent: &CentralNetworkIntent,
+        relay_data: bool,
+        dedicated_listeners: Vec<String>,
+    ) -> Self {
         let mut credentials = intent
             .credentials
             .iter()
@@ -172,9 +325,10 @@ impl GatewayRuntimeSpec {
             prefer_ipv6: intent.prefer_ipv6,
             transport: intent.transport.clone(),
             mapped_peer_urls: match &intent.mode {
-                NetworkMode::Gateway { peer_urls } => peer_urls.clone(),
+                NetworkMode::Gateway { peer_urls, .. } => peer_urls.clone(),
                 _ => Vec::new(),
             },
+            dedicated_listeners,
             credentials,
         }
     }
@@ -274,9 +428,14 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
             spec.network_secret.clone(),
         ));
         config.set_dhcp(false);
-        config.set_listeners(vec![]);
-        // 监听器由 Web 持有并在各中心化网络间共享；此处仅通告其公网端点而不重复绑定套接字，
-        // 便于对端发现并通过 IPv6 升级既有 IPv4 连接。
+        let dedicated_listeners = spec
+            .dedicated_listeners
+            .iter()
+            .map(|url| url.parse())
+            .collect::<Result<Vec<url::Url>, _>>()?;
+        config.set_listeners(dedicated_listeners);
+        // 共享监听器由 Web 持有并在各中心化网络间共享；独立监听则由当前网关实例直接绑定，
+        // 同时通告对外连接端点便于对端发现并通过双栈升级连接。
         let mapped_listeners = if spec.mapped_peer_urls.is_empty() {
             None
         } else {
@@ -410,12 +569,24 @@ impl NetworkInstanceManager {
 
     async fn reconcile_locked(&self, intent: &CentralNetworkIntent) {
         let key = GatewayRuntimeKey::from_intent(intent);
-        if !matches!(intent.mode, NetworkMode::Gateway { .. }) {
-            self.remove_locked(key).await;
-            return;
-        }
+        let requested_listeners = match &intent.mode {
+            NetworkMode::Gateway { listeners, .. } => listeners.as_slice(),
+            _ => {
+                self.remove_locked(key).await;
+                return;
+            }
+        };
 
-        let spec = GatewayRuntimeSpec::from_intent(intent, self.config.relay_data);
+        let dedicated_listeners = match self.config.resolve_dedicated_listeners(requested_listeners)
+        {
+            Ok(listeners) => listeners,
+            Err(error) => {
+                self.record_error(key, &error).await;
+                return;
+            }
+        };
+        let spec =
+            GatewayRuntimeSpec::from_intent(intent, self.config.relay_data, dedicated_listeners);
         let existing = {
             let state = self.state.read().await;
             state
@@ -456,20 +627,36 @@ impl NetworkInstanceManager {
             }
         }
 
-        let mesh_owner = self
-            .state
-            .read()
-            .await
-            .mesh_name_to_key
-            .get(&spec.mesh_name)
-            .copied();
+        let (mesh_owner, conflicting_network) = {
+            let state = self.state.read().await;
+            let owner = state.mesh_name_to_key.get(&spec.mesh_name).copied();
+            let listener_conflict = if spec.dedicated_listeners.is_empty() {
+                false
+            } else {
+                state.by_key.iter().any(|(other_key, published)| {
+                    *other_key != key
+                        && dedicated_listener_lists_overlap(
+                            &published.spec.dedicated_listeners,
+                            &spec.dedicated_listeners,
+                        )
+                })
+            };
+            (owner, listener_conflict)
+        };
         if mesh_owner.is_some_and(|owner| owner != key) {
             self.record_error(key, "Gateway mesh name is already owned")
                 .await;
             return;
         }
-        // 该运行时不持有独立监听器或 TUN，先构建并启动候选实例再切换共享监听索引，
-        // 确保替换失败时旧网络继续可用。
+        if conflicting_network {
+            self.record_error(
+                key,
+                "Gateway dedicated listener port conflicts with another active Gateway network",
+            )
+            .await;
+            return;
+        }
+
         let candidate = match self.factory.build(&spec) {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -486,6 +673,75 @@ impl NetworkInstanceManager {
                 return;
             }
         };
+
+        // 若新旧实例持有重叠的独立监听端口，须先停旧释放套接字再启动新实例；失败时尝试恢复旧实例。
+        let overlaps_existing_listeners = existing.as_ref().is_some_and(|(current, _)| {
+            dedicated_listener_lists_overlap(
+                &current.dedicated_listeners,
+                &spec.dedicated_listeners,
+            )
+        });
+        if overlaps_existing_listeners {
+            let retired = {
+                let mut state = self.state.write().await;
+                let retired = state.by_key.remove(&key);
+                if let Some(retired) = &retired
+                    && state.mesh_name_to_key.get(&retired.spec.mesh_name) == Some(&key)
+                {
+                    state.mesh_name_to_key.remove(&retired.spec.mesh_name);
+                }
+                retired
+            };
+            if let Some(retired) = &retired {
+                retired.retiring.cancel();
+                let _admissions = retired.admissions.write().await;
+                retired.runtime.stop().await;
+            }
+            if let Err(error) = candidate.start().await {
+                candidate.stop().await;
+                tracing::error!(
+                    user_id = key.user_id,
+                    network_id = %key.network_id,
+                    "failed to start Gateway runtime with dedicated listeners: {error:#}"
+                );
+                if let Some(retired) = retired
+                    && let Ok(restored) = self.factory.build(&retired.spec)
+                    && restored.start().await.is_ok()
+                {
+                    let mut state = self.state.write().await;
+                    state
+                        .mesh_name_to_key
+                        .insert(retired.spec.mesh_name.clone(), key);
+                    state.by_key.insert(
+                        key,
+                        PublishedRuntime {
+                            spec: retired.spec,
+                            runtime: restored,
+                            retiring: CancellationToken::new(),
+                            admissions: Arc::new(RwLock::new(())),
+                        },
+                    );
+                }
+                self.record_error(key, &format!("Gateway runtime startup failed: {error}"))
+                    .await;
+                return;
+            }
+            let mut state = self.state.write().await;
+            state.mesh_name_to_key.insert(spec.mesh_name.clone(), key);
+            state.by_key.insert(
+                key,
+                PublishedRuntime {
+                    spec,
+                    runtime: candidate,
+                    retiring: CancellationToken::new(),
+                    admissions: Arc::new(RwLock::new(())),
+                },
+            );
+            state.last_errors.remove(&key);
+            return;
+        }
+
+        // 无独立端口重叠时先构建并启动候选实例再切换共享监听索引，确保替换失败时旧网络继续可用。
         if let Err(error) = candidate.start().await {
             candidate.stop().await;
             tracing::error!(
@@ -493,11 +749,8 @@ impl NetworkInstanceManager {
                 network_id = %key.network_id,
                 "failed to start Gateway runtime: {error:#}"
             );
-            self.record_error(
-                key,
-                "Gateway runtime startup failed; previous runtime retained",
-            )
-            .await;
+            self.record_error(key, &format!("Gateway runtime startup failed: {error}"))
+                .await;
             return;
         }
         let retired = {
@@ -551,7 +804,7 @@ impl NetworkInstanceManager {
         let peer_id = published
             .and_then(|published| published.runtime.peer_manager())
             .map(|manager| manager.my_peer_id());
-        let peer_urls: Vec<String> = self
+        let config_urls: Vec<String> = self
             .config
             .all_peer_urls()
             .into_iter()
@@ -561,7 +814,27 @@ impl NetworkInstanceManager {
                 easytier_core::connectivity::manual::redacted_endpoint_url(&url).to_string()
             })
             .collect();
-        let peer_url = peer_urls.first().cloned();
+        let network_urls: Vec<String> = published
+            .map(|published| published.spec.mapped_peer_urls.clone())
+            .filter(|urls| !urls.is_empty())
+            .map(|urls| {
+                urls.into_iter()
+                    .filter_map(|raw| raw.parse::<url::Url>().ok())
+                    .map(|url| {
+                        easytier_core::connectivity::manual::redacted_endpoint_url(&url).to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let peer_urls = if network_urls.is_empty() {
+            config_urls.clone()
+        } else {
+            network_urls
+        };
+        let peer_url = config_urls
+            .first()
+            .cloned()
+            .or_else(|| peer_urls.first().cloned());
         let last_error = state.last_errors.get(&key).cloned();
         GatewayDeploymentStatus {
             state: if last_error.is_some() {
@@ -814,6 +1087,7 @@ mod tests {
             network_secret: "secret".to_owned(),
             mode: NetworkMode::Gateway {
                 peer_urls: vec!["tcp://gateway.example:22020".to_owned()],
+                listeners: Vec::new(),
             },
             virtual_cidr: None,
             secure_mode: false,
@@ -840,6 +1114,7 @@ mod tests {
         intent.prefer_ipv6 = true;
         intent.mode = NetworkMode::Gateway {
             peer_urls: vec!["tcp://vpn.qa.invalid:22020".to_owned()],
+            listeners: Vec::new(),
         };
         manager.reconcile(&intent).await;
         let built = factory.built.lock().unwrap();
@@ -867,6 +1142,7 @@ mod tests {
         manager.reconcile(&intent).await;
         intent.mode = NetworkMode::Gateway {
             peer_urls: vec!["tcp://vpn.qa.invalid:22020".to_owned()],
+            listeners: Vec::new(),
         };
         manager.reconcile(&intent).await;
         let built = factory.built.lock().unwrap();
@@ -1202,6 +1478,7 @@ mod tests {
             let mut intent = gateway_intent(Uuid::new_v4(), "shared-udp-owner-test");
             intent.mode = NetworkMode::Gateway {
                 peer_urls: vec![alias.to_string()],
+                listeners: Vec::new(),
             };
             instances.reconcile(&intent).await;
             let gateway = instances
@@ -1498,5 +1775,88 @@ mod tests {
         );
         assert!(multi.validate("udp,tcp,ws").is_ok());
         assert!(multi.validate("udp,tcp").is_err());
+    }
+
+    #[test]
+    fn resolve_dedicated_listeners_reuses_shared_and_rejects_conflicts() {
+        let config = GatewayConfig::with_shared_listeners(
+            vec!["udp://198.51.100.1:22020".to_owned()],
+            vec![
+                "udp://0.0.0.0:22020".to_owned(),
+                "udp://[::]:22020".to_owned(),
+                "tcp://0.0.0.0:22020".to_owned(),
+            ],
+            true,
+        );
+
+        // 与共享监听器一致的协议/端口自动复用，其余独立端口保留给网络实例热绑定。
+        let dedicated = config
+            .resolve_dedicated_listeners(&[
+                "udp://0.0.0.0:22020".to_owned(),
+                "udp://[::]:22020".to_owned(),
+                "tcp://0.0.0.0:22025".to_owned(),
+                "quic://[::]:22025".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(
+            dedicated,
+            vec![
+                "tcp://0.0.0.0:22025".to_owned(),
+                "quic://[::]:22025".to_owned(),
+            ]
+        );
+
+        // 同四层端口但协议与共享监听冲突（tcp:22020 vs ws:22020）必须拒绝。
+        assert!(
+            config
+                .resolve_dedicated_listeners(&["ws://0.0.0.0:22020".to_owned()])
+                .is_err()
+        );
+        // 同一网络内两个监听器冲突（tcp:22025 vs ws:22025）必须拒绝。
+        assert!(
+            config
+                .resolve_dedicated_listeners(&[
+                    "tcp://0.0.0.0:22025".to_owned(),
+                    "ws://0.0.0.0:22025".to_owned(),
+                ])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_gateway_listener_binds_and_reloads_on_same_port() {
+        // 借用系统分配的空闲本地端口，随后立即释放交给原生网关实例热绑定。
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let manager =
+            NetworkInstanceManager::new(GatewayConfig::single("tcp://127.0.0.1:22020", true));
+        let mut intent = gateway_intent(Uuid::new_v4(), "dedicated-listener-hot-reload");
+        intent.mode = NetworkMode::Gateway {
+            peer_urls: vec![format!("tcp://127.0.0.1:{port}")],
+            listeners: vec![format!("tcp://127.0.0.1:{port}")],
+        };
+        manager.reconcile(&intent).await;
+        let status = manager.deployment_status(intent.user_id, intent.id).await;
+        assert!(status.running, "last_error={:?}", status.last_error);
+        assert!(status.last_error.is_none());
+
+        // 验证原生 TCP 监听器已真实打开并可接受连接。
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("dedicated gateway TCP listener should accept connections");
+
+        // 修改传输参数触发同端口热重建：先释放旧套接字再绑定新实例，不应出现 EADDRINUSE。
+        intent.prefer_ipv6 = true;
+        manager.reconcile(&intent).await;
+        let reloaded = manager.deployment_status(intent.user_id, intent.id).await;
+        assert!(reloaded.running, "last_error={:?}", reloaded.last_error);
+        assert!(reloaded.last_error.is_none());
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("reloaded gateway TCP listener should still accept connections");
+
+        manager.remove(intent.user_id, intent.id).await;
     }
 }

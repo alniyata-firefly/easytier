@@ -15,6 +15,7 @@ mod m20261014_000013_prefer_ipv6;
 mod m20261015_000014_network_transport;
 mod m20261016_000015_device_rebind_requests;
 mod m20261017_000016_management_connection_events;
+mod m20261218_000017_gateway_listeners;
 
 pub struct Migrator;
 
@@ -36,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261015_000014_network_transport::Migration),
             Box::new(m20261016_000015_device_rebind_requests::Migration),
             Box::new(m20261017_000016_management_connection_events::Migration),
+            Box::new(m20261218_000017_gateway_listeners::Migration),
         ]
     }
 }

@@ -59,6 +59,7 @@ struct PreparedIntent {
     networking_method: &'static str,
     public_server_url: Option<String>,
     peer_urls: String,
+    gateway_listeners: String,
     acl_policy: Option<String>,
     transport_config: String,
     members: Vec<PreparedMember>,
@@ -76,12 +77,18 @@ fn sqlx_context(context: &str, error: sqlx::Error) -> CentralIntentError {
 
 fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, CentralIntentError> {
     let compiled = compile(&intent)?;
-    let (networking_method, public_server_url, raw_peer_urls) = match &intent.mode {
-        NetworkMode::PublicServer { url } => ("PublicServer", Some(url.clone()), Vec::new()),
-        NetworkMode::Manual { peer_urls } => ("Manual", None, peer_urls.clone()),
-        NetworkMode::Standalone => ("Standalone", None, Vec::new()),
-        NetworkMode::Gateway { peer_urls } => ("Gateway", None, peer_urls.clone()),
-    };
+    let (networking_method, public_server_url, raw_peer_urls, raw_gateway_listeners) =
+        match &intent.mode {
+            NetworkMode::PublicServer { url } => {
+                ("PublicServer", Some(url.clone()), Vec::new(), Vec::new())
+            }
+            NetworkMode::Manual { peer_urls } => ("Manual", None, peer_urls.clone(), Vec::new()),
+            NetworkMode::Standalone => ("Standalone", None, Vec::new(), Vec::new()),
+            NetworkMode::Gateway {
+                peer_urls,
+                listeners,
+            } => ("Gateway", None, peer_urls.clone(), listeners.clone()),
+        };
     let compiled_by_member: HashMap<_, _> = compiled
         .members
         .iter()
@@ -127,6 +134,7 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
 
     Ok(PreparedIntent {
         peer_urls: json(&raw_peer_urls)?,
+        gateway_listeners: json(&raw_gateway_listeners)?,
         acl_policy: intent.acl_policy.as_ref().map(json).transpose()?,
         transport_config: json(&intent.transport)?,
         intent,
@@ -417,9 +425,9 @@ async fn persist_intent(
         r#"
         INSERT INTO networks (
             user_id, id, display_name, network_name, network_secret,
-            networking_method, public_server_url, peer_urls, virtual_cidr,
+            networking_method, public_server_url, peer_urls, gateway_listeners, virtual_cidr,
             secure_mode, prefer_ipv6, acl_policy, transport_config, create_time, update_time
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, id) DO UPDATE SET
             display_name = excluded.display_name,
             network_name = excluded.network_name,
@@ -427,6 +435,7 @@ async fn persist_intent(
             networking_method = excluded.networking_method,
             public_server_url = excluded.public_server_url,
             peer_urls = excluded.peer_urls,
+            gateway_listeners = excluded.gateway_listeners,
             virtual_cidr = excluded.virtual_cidr,
             secure_mode = excluded.secure_mode,
             prefer_ipv6 = excluded.prefer_ipv6,
@@ -443,6 +452,7 @@ async fn persist_intent(
     .bind(prepared.networking_method)
     .bind(&prepared.public_server_url)
     .bind(&prepared.peer_urls)
+    .bind(&prepared.gateway_listeners)
     .bind(&prepared.intent.virtual_cidr)
     .bind(prepared.intent.secure_mode)
     .bind(prepared.intent.prefer_ipv6)
@@ -548,6 +558,7 @@ async fn load_intent(
         String,
         Option<String>,
         String,
+        String,
         Option<String>,
         bool,
         bool,
@@ -557,7 +568,7 @@ async fn load_intent(
     let row: Option<NetworkRow> = sqlx::query_as(
         r#"
         SELECT display_name, network_name, network_secret, networking_method,
-            public_server_url, peer_urls, virtual_cidr, secure_mode, prefer_ipv6, acl_policy, transport_config
+            public_server_url, peer_urls, gateway_listeners, virtual_cidr, secure_mode, prefer_ipv6, acl_policy, transport_config
         FROM networks WHERE user_id = ? AND id = ?
         "#,
     )
@@ -573,6 +584,7 @@ async fn load_intent(
         networking_method,
         public_server_url,
         peer_urls,
+        gateway_listeners,
         virtual_cidr,
         secure_mode,
         prefer_ipv6,
@@ -585,6 +597,10 @@ async fn load_intent(
     let peer_urls: Vec<String> = serde_json::from_str(&peer_urls).map_err(|error| {
         CentralIntentError::InvalidStoredData(format!("invalid peer URLs: {error}"))
     })?;
+    let gateway_listeners: Vec<String> =
+        serde_json::from_str(&gateway_listeners).map_err(|error| {
+            CentralIntentError::InvalidStoredData(format!("invalid gateway listeners: {error}"))
+        })?;
     let transport = serde_json::from_str(&transport_config).map_err(|error| {
         CentralIntentError::InvalidStoredData(format!(
             "invalid network transport settings: {error}"
@@ -604,7 +620,10 @@ async fn load_intent(
                     "missing Gateway peer URL".to_owned(),
                 ));
             }
-            NetworkMode::Gateway { peer_urls }
+            NetworkMode::Gateway {
+                peer_urls,
+                listeners: gateway_listeners,
+            }
         }
         other => {
             return Err(CentralIntentError::InvalidStoredData(format!(

@@ -175,7 +175,11 @@ export function CredentialPanel({
     ? networkCredentialSnapshot(
         network,
         revealed.credential_secret,
-        gateway?.peer_urls?.length ? gateway.peer_urls : gateway?.peer_url,
+        network.peer_urls.length > 0
+          ? undefined
+          : gateway?.peer_urls?.length
+            ? gateway.peer_urls
+            : gateway?.peer_url,
       )
     : undefined;
   const joinText =

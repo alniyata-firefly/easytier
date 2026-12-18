@@ -254,10 +254,18 @@ impl CentralNetworkIntent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NetworkMode {
-    PublicServer { url: String },
-    Manual { peer_urls: Vec<String> },
+    PublicServer {
+        url: String,
+    },
+    Manual {
+        peer_urls: Vec<String>,
+    },
     Standalone,
-    Gateway { peer_urls: Vec<String> },
+    Gateway {
+        peer_urls: Vec<String>,
+        #[serde(default)]
+        listeners: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

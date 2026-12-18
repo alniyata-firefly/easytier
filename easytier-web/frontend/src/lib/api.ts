@@ -141,6 +141,7 @@ export interface CentralNetworkSettings {
   networking_method: string;
   public_server_url?: string | null;
   peer_urls: string[];
+  gateway_listeners?: string[];
   virtual_cidr?: string | null;
   secure_mode?: boolean;
   prefer_ipv6?: boolean;
@@ -184,6 +185,7 @@ export interface CentralNetworkDetail extends Omit<CentralNetworkSummary, 'onlin
   virtual_cidr?: string | null;
   public_server_url?: string | null;
   peer_urls: string[];
+  gateway_listeners?: string[];
   transport?: CentralNetworkTransport;
 }
 
@@ -213,6 +215,7 @@ export interface GatewayInfo {
   enabled: boolean;
   peer_url?: string;
   peer_urls?: string[];
+  shared_listeners?: string[];
   relay_data: boolean;
 }
 
