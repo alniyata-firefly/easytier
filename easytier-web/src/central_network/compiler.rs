@@ -267,9 +267,18 @@ fn compile_mode(
             Ok((NetworkingMethod::Manual, None, peer_urls))
         }
         NetworkMode::Standalone => Ok((NetworkingMethod::Standalone, None, Vec::new())),
-        NetworkMode::Gateway { peer_url } => {
-            validate_url(peer_url)?;
-            Ok((NetworkingMethod::Manual, None, vec![peer_url.clone()]))
+        NetworkMode::Gateway { peer_urls } => {
+            if peer_urls.is_empty() {
+                return Err(CompileError::EmptyPeerUrls);
+            }
+            let mut normalized = Vec::with_capacity(peer_urls.len());
+            for peer_url in peer_urls {
+                validate_url(peer_url)?;
+                if !normalized.contains(peer_url) {
+                    normalized.push(peer_url.clone());
+                }
+            }
+            Ok((NetworkingMethod::Manual, None, normalized))
         }
     }
 }

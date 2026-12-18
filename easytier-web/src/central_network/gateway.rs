@@ -28,10 +28,42 @@ use crate::central_network::model::{CentralNetworkIntent, NetworkMode, NetworkTr
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
     pub peer_url: String,
+    pub peer_urls: Vec<String>,
     pub relay_data: bool,
 }
 
 impl GatewayConfig {
+    /// 构建支持多协议/双栈多端点的控制台网关配置，自动去重并保持配置顺序。
+    pub fn new(peer_urls: Vec<String>, relay_data: bool) -> Self {
+        let mut normalized = Vec::with_capacity(peer_urls.len());
+        for url in peer_urls {
+            if !url.is_empty() && !normalized.contains(&url) {
+                normalized.push(url);
+            }
+        }
+        let peer_url = normalized.first().cloned().unwrap_or_default();
+        Self {
+            peer_url,
+            peer_urls: normalized,
+            relay_data,
+        }
+    }
+
+    pub fn single(peer_url: impl Into<String>, relay_data: bool) -> Self {
+        Self::new(vec![peer_url.into()], relay_data)
+    }
+
+    pub fn all_peer_urls(&self) -> Vec<String> {
+        if !self.peer_urls.is_empty() {
+            return self.peer_urls.clone();
+        }
+        if self.peer_url.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.peer_url.clone()]
+        }
+    }
+
     pub fn validate(&self, listener_protocol: &str) -> anyhow::Result<()> {
         let mut schemes = Vec::new();
         for raw in listener_protocol
@@ -58,23 +90,28 @@ impl GatewayConfig {
     }
 
     pub fn validate_against_schemes(&self, listener_schemes: &[IpScheme]) -> anyhow::Result<()> {
-        let peer_url: url::Url = self
-            .peer_url
-            .parse()
-            .map_err(|error| anyhow::anyhow!("invalid gateway peer URL: {error}"))?;
-        let scheme_matches = listener_schemes.iter().any(|scheme| match scheme {
-            IpScheme::Ws => matches!(peer_url.scheme(), "ws" | "wss"),
-            IpScheme::Wss => peer_url.scheme() == "wss",
-            IpScheme::Tcp => peer_url.scheme() == "tcp",
-            IpScheme::Udp => peer_url.scheme() == "udp",
-            _ => false,
-        });
-        if !scheme_matches {
-            anyhow::bail!(
-                "gateway peer URL scheme ({}) does not match any enabled config server listener protocol ({:?})",
-                peer_url.scheme(),
-                listener_schemes
-            );
+        let urls = self.all_peer_urls();
+        if urls.is_empty() {
+            anyhow::bail!("at least one gateway peer URL is required");
+        }
+        for raw in &urls {
+            let peer_url: url::Url = raw
+                .parse()
+                .map_err(|error| anyhow::anyhow!("invalid gateway peer URL: {error}"))?;
+            let scheme_matches = listener_schemes.iter().any(|scheme| match scheme {
+                IpScheme::Ws => matches!(peer_url.scheme(), "ws" | "wss"),
+                IpScheme::Wss => peer_url.scheme() == "wss",
+                IpScheme::Tcp => peer_url.scheme() == "tcp",
+                IpScheme::Udp => peer_url.scheme() == "udp",
+                _ => false,
+            });
+            if !scheme_matches {
+                anyhow::bail!(
+                    "gateway peer URL scheme ({}) does not match any enabled config server listener protocol ({:?})",
+                    peer_url.scheme(),
+                    listener_schemes
+                );
+            }
         }
         Ok(())
     }
@@ -90,7 +127,7 @@ pub(crate) struct GatewayRuntimeSpec {
     relay_data: bool,
     prefer_ipv6: bool,
     transport: NetworkTransportSettings,
-    mapped_peer_url: Option<String>,
+    mapped_peer_urls: Vec<String>,
     credentials: Vec<ManagedCredentialConfig>,
 }
 
@@ -134,9 +171,9 @@ impl GatewayRuntimeSpec {
             relay_data,
             prefer_ipv6: intent.prefer_ipv6,
             transport: intent.transport.clone(),
-            mapped_peer_url: match &intent.mode {
-                NetworkMode::Gateway { peer_url } => Some(peer_url.clone()),
-                _ => None,
+            mapped_peer_urls: match &intent.mode {
+                NetworkMode::Gateway { peer_urls } => peer_urls.clone(),
+                _ => Vec::new(),
             },
             credentials,
         }
@@ -240,12 +277,17 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
         config.set_listeners(vec![]);
         // 监听器由 Web 持有并在各中心化网络间共享；此处仅通告其公网端点而不重复绑定套接字，
         // 便于对端发现并通过 IPv6 升级既有 IPv4 连接。
-        config.set_mapped_listeners(
-            spec.mapped_peer_url
-                .as_deref()
-                .map(|url| url.parse().map(|url| vec![url]))
-                .transpose()?,
-        );
+        let mapped_listeners = if spec.mapped_peer_urls.is_empty() {
+            None
+        } else {
+            Some(
+                spec.mapped_peer_urls
+                    .iter()
+                    .map(|url| url.parse())
+                    .collect::<Result<Vec<url::Url>, _>>()?,
+            )
+        };
+        config.set_mapped_listeners(mapped_listeners);
 
         let mut flags = config.get_flags();
         flags.no_tun = true;
@@ -299,6 +341,8 @@ pub struct GatewayDeploymentStatus {
     pub peer_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peer_urls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -507,10 +551,17 @@ impl NetworkInstanceManager {
         let peer_id = published
             .and_then(|published| published.runtime.peer_manager())
             .map(|manager| manager.my_peer_id());
-        let peer_url = self.config.peer_url.parse::<url::Url>().ok().map(|url| {
-            // 运行时诊断不应暴露含凭据的路径或用户信息，实际连接器 URL 保持不变。
-            easytier_core::connectivity::manual::redacted_endpoint_url(&url).to_string()
-        });
+        let peer_urls: Vec<String> = self
+            .config
+            .all_peer_urls()
+            .into_iter()
+            .filter_map(|raw| raw.parse::<url::Url>().ok())
+            .map(|url| {
+                // 运行时诊断不应暴露含凭据的路径或用户信息，实际连接器 URL 保持不变。
+                easytier_core::connectivity::manual::redacted_endpoint_url(&url).to_string()
+            })
+            .collect();
+        let peer_url = peer_urls.first().cloned();
         let last_error = state.last_errors.get(&key).cloned();
         GatewayDeploymentStatus {
             state: if last_error.is_some() {
@@ -524,6 +575,7 @@ impl NetworkInstanceManager {
             running,
             peer_id,
             peer_url,
+            peer_urls,
             last_error,
         }
     }
@@ -761,7 +813,7 @@ mod tests {
             network_name: mesh_name.to_owned(),
             network_secret: "secret".to_owned(),
             mode: NetworkMode::Gateway {
-                peer_url: "tcp://gateway.example:22020".to_owned(),
+                peer_urls: vec!["tcp://gateway.example:22020".to_owned()],
             },
             virtual_cidr: None,
             secure_mode: false,
@@ -775,10 +827,7 @@ mod tests {
 
     fn manager(factory: Arc<FakeFactory>) -> NetworkInstanceManager {
         NetworkInstanceManager::with_factory(
-            GatewayConfig {
-                peer_url: "tcp://gateway.example:22020".to_owned(),
-                relay_data: false,
-            },
+            GatewayConfig::single("tcp://gateway.example:22020", false),
             factory,
         )
     }
@@ -790,15 +839,15 @@ mod tests {
         let mut intent = gateway_intent(Uuid::new_v4(), "dual-stack-mapping");
         intent.prefer_ipv6 = true;
         intent.mode = NetworkMode::Gateway {
-            peer_url: "tcp://vpn.qa.invalid:22020".to_owned(),
+            peer_urls: vec!["tcp://vpn.qa.invalid:22020".to_owned()],
         };
         manager.reconcile(&intent).await;
         let built = factory.built.lock().unwrap();
         assert_eq!(built.len(), 1);
         assert!(built[0].prefer_ipv6);
         assert_eq!(
-            built[0].mapped_peer_url.as_deref(),
-            Some("tcp://vpn.qa.invalid:22020")
+            built[0].mapped_peer_urls,
+            vec!["tcp://vpn.qa.invalid:22020".to_owned()]
         );
         drop(built);
         assert!(
@@ -817,18 +866,18 @@ mod tests {
         let mut intent = gateway_intent(Uuid::new_v4(), "mapping-replacement");
         manager.reconcile(&intent).await;
         intent.mode = NetworkMode::Gateway {
-            peer_url: "tcp://vpn.qa.invalid:22020".to_owned(),
+            peer_urls: vec!["tcp://vpn.qa.invalid:22020".to_owned()],
         };
         manager.reconcile(&intent).await;
         let built = factory.built.lock().unwrap();
         assert_eq!(built.len(), 2);
         assert_eq!(
-            built[0].mapped_peer_url.as_deref(),
-            Some("tcp://gateway.example:22020")
+            built[0].mapped_peer_urls,
+            vec!["tcp://gateway.example:22020".to_owned()]
         );
         assert_eq!(
-            built[1].mapped_peer_url.as_deref(),
-            Some("tcp://vpn.qa.invalid:22020")
+            built[1].mapped_peer_urls,
+            vec!["tcp://vpn.qa.invalid:22020".to_owned()]
         );
         drop(built);
         assert_eq!(*factory.stopped.lock().unwrap(), vec![intent.id]);
@@ -897,10 +946,10 @@ mod tests {
     async fn stalled_admission_does_not_block_reconcile_and_is_cancelled_on_removal() {
         use easytier_core::tunnel::ring::create_ring_tunnel_pair;
         use std::time::Duration;
-        let manager = Arc::new(NetworkInstanceManager::new(GatewayConfig {
-            peer_url: "tcp://localhost:22020".into(),
-            relay_data: true,
-        }));
+        let manager = Arc::new(NetworkInstanceManager::new(GatewayConfig::single(
+            "tcp://localhost:22020",
+            true,
+        )));
         let intent = gateway_intent(Uuid::new_v4(), "stalled-admission");
         manager.reconcile(&intent).await;
         let (server, _client) = create_ring_tunnel_pair();
@@ -1147,15 +1196,12 @@ mod tests {
             let shared = Arc::new(shared_udp::SharedUdpControlEndpoints::default());
             let alias: url::Url = format!("udp://{alias_host}:2862").parse().unwrap();
             let instances = Arc::new(NetworkInstanceManager::with_shared_udp_control(
-                GatewayConfig {
-                    peer_url: alias.to_string(),
-                    relay_data: true,
-                },
+                GatewayConfig::single(alias.to_string(), true),
                 shared.clone(),
             ));
             let mut intent = gateway_intent(Uuid::new_v4(), "shared-udp-owner-test");
             intent.mode = NetworkMode::Gateway {
-                peer_url: alias.to_string(),
+                peer_urls: vec![alias.to_string()],
             };
             instances.reconcile(&intent).await;
             let gateway = instances
@@ -1389,10 +1435,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_native_replacement_keeps_actual_gateway_topology_identity() {
-        let manager = NetworkInstanceManager::new(GatewayConfig {
-            peer_url: "tcp://localhost:22020".into(),
-            relay_data: false,
-        });
+        let manager =
+            NetworkInstanceManager::new(GatewayConfig::single("tcp://localhost:22020", false));
         let mut intent = gateway_intent(Uuid::new_v4(), "native-topology");
         assert!(
             manager
@@ -1434,18 +1478,25 @@ mod tests {
 
     #[test]
     fn gateway_peer_url_scheme_must_match_listener_protocol() {
-        let tcp = GatewayConfig {
-            peer_url: "tcp://gateway.example:22020".to_owned(),
-            relay_data: false,
-        };
+        let tcp = GatewayConfig::single("tcp://gateway.example:22020", false);
         assert!(tcp.validate("tcp").is_ok());
         assert!(tcp.validate("udp").is_err());
         assert!(tcp.validate("unknown").is_err());
 
-        let secure_websocket = GatewayConfig {
-            peer_url: "wss://gateway.example/mesh".to_owned(),
-            relay_data: false,
-        };
+        let secure_websocket = GatewayConfig::single("wss://gateway.example/mesh", false);
         assert!(secure_websocket.validate("ws").is_ok());
+
+        let multi = GatewayConfig::new(
+            vec![
+                "udp://198.51.100.1:22020".to_owned(),
+                "udp://[2001:db8::1]:22020".to_owned(),
+                "tcp://198.51.100.1:22020".to_owned(),
+                "tcp://[2001:db8::1]:22020".to_owned(),
+                "wss://gateway.example:443/et-ws".to_owned(),
+            ],
+            true,
+        );
+        assert!(multi.validate("udp,tcp,ws").is_ok());
+        assert!(multi.validate("udp,tcp").is_err());
     }
 }

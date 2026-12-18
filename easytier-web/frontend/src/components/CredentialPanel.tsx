@@ -172,7 +172,11 @@ export function CredentialPanel({
   };
 
   const snapshot = revealed
-    ? networkCredentialSnapshot(network, revealed.credential_secret, gateway?.peer_url)
+    ? networkCredentialSnapshot(
+        network,
+        revealed.credential_secret,
+        gateway?.peer_urls?.length ? gateway.peer_urls : gateway?.peer_url,
+      )
     : undefined;
   const joinText =
     format === 'toml'

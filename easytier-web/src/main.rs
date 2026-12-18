@@ -172,8 +172,9 @@ struct Cli {
     )]
     heartbeat_timeout_ms: u64,
 
-    #[arg(long, env = "ET_GATEWAY_PEER_URL")]
-    gateway_peer_url: Option<url::Url>,
+    /// 控制台网关对外通告的节点连接端点列表（支持重复或逗号分隔），如 udp://...,tcp://...,wss://...。
+    #[arg(long, env = "ET_GATEWAY_PEER_URL", value_delimiter = ',')]
+    gateway_peer_url: Vec<url::Url>,
 
     #[arg(long, env = "ET_GATEWAY_RELAY_DATA", default_value = "false")]
     gateway_relay_data: bool,
@@ -636,7 +637,7 @@ async fn main() {
                 db.clone(),
                 feature_flags.allow_auto_create_user,
             )));
-    } else if cli.gateway_peer_url.is_some() {
+    } else if !cli.gateway_peer_url.is_empty() {
         eprintln!("Gateway requires central network mode; remove --webhook-url");
         std::process::exit(2);
     }
@@ -673,11 +674,14 @@ async fn main() {
     }
 
     let shared_udp_control = Arc::new(gateway::shared_udp::SharedUdpControlEndpoints::default());
-    let network_instances = cli.gateway_peer_url.as_ref().map(|peer_url| {
-        let config = gateway::GatewayConfig {
-            peer_url: peer_url.to_string(),
-            relay_data: cli.gateway_relay_data,
-        };
+    let network_instances = (!cli.gateway_peer_url.is_empty()).then(|| {
+        let config = gateway::GatewayConfig::new(
+            cli.gateway_peer_url
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            cli.gateway_relay_data,
+        );
         config
             .validate_against_schemes(&enabled_schemes)
             .unwrap_or_else(|error| {

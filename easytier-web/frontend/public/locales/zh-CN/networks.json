@@ -40,6 +40,7 @@
     "invalidFormat": "输入格式不正确，请检查后重试。",
     "nameRequired": "请输入网络名称。",
     "gatewayDisabled": "控制台网关未启用，请选择其他组网方式。",
+    "gatewayEndpointRequired": "请至少选择一个控制台网关端点。",
     "peerRequired": "指定节点模式至少需要一个节点地址，或选择独立网络。",
     "serverRequired": "请输入公共服务器地址。"
   },
@@ -103,6 +104,7 @@
     "cidr": "虚拟 IPv4 网段",
     "cidrHint": "留空自动分配；设置网段后，成员地址由网络统一分配。",
     "method": "组网方式",
+    "gatewayEndpoints": "控制台网关端点",
     "gatewayLoading": "正在读取网关地址…",
     "peers": "初始节点",
     "peersHint": "每行一个完整地址，例如 tcp://example.com:11010；保存后下发给所有成员。",

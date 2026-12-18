@@ -40,6 +40,7 @@
     "invalidFormat": "The input format is invalid. Check it and try again.",
     "nameRequired": "Enter a network name.",
     "gatewayDisabled": "The console gateway is disabled. Choose another networking method.",
+    "gatewayEndpointRequired": "Select at least one console gateway endpoint.",
     "peerRequired": "Specify at least one peer address, or choose a standalone network.",
     "serverRequired": "Enter a public server address."
   },
@@ -103,6 +104,7 @@
     "cidr": "Virtual IPv4 subnet",
     "cidrHint": "Leave blank for automatic allocation. If a subnet is set, the network allocates member addresses.",
     "method": "Networking method",
+    "gatewayEndpoints": "Console gateway endpoints",
     "gatewayLoading": "Loading gateway address…",
     "peers": "Initial peers",
     "peersHint": "One complete address per line, such as tcp://example.com:11010. Saved addresses are sent to all members.",

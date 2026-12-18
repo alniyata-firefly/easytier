@@ -441,10 +441,9 @@ mod tests {
 
     #[tokio::test]
     async fn pending_completion_and_web_return_preserve_inflight_transport_upgrade() {
-        let instances = Arc::new(NetworkInstanceManager::new(super::super::GatewayConfig {
-            peer_url: "tcp://localhost:22020".into(),
-            relay_data: true,
-        }));
+        let instances = Arc::new(NetworkInstanceManager::new(
+            super::super::GatewayConfig::single("tcp://localhost:22020", true),
+        ));
         let (sender, connections) = tokio::sync::mpsc::unbounded_channel();
         let upgrades = Arc::new(tokio::sync::Semaphore::new(0));
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -485,10 +484,9 @@ mod tests {
 
     #[tokio::test]
     async fn pending_connections_are_bounded_and_dropped_with_listener() {
-        let instances = Arc::new(NetworkInstanceManager::new(super::super::GatewayConfig {
-            peer_url: "tcp://localhost:22020".into(),
-            relay_data: true,
-        }));
+        let instances = Arc::new(NetworkInstanceManager::new(
+            super::super::GatewayConfig::single("tcp://localhost:22020", true),
+        ));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut listener = GatewayListener::new(TestListener(receiver), instances);
         let mut clients = Vec::new();
@@ -516,10 +514,9 @@ mod tests {
 
     #[tokio::test]
     async fn idle_connection_does_not_block_active_web_client() {
-        let instances = Arc::new(NetworkInstanceManager::new(super::super::GatewayConfig {
-            peer_url: "tcp://localhost:22020".into(),
-            relay_data: true,
-        }));
+        let instances = Arc::new(NetworkInstanceManager::new(
+            super::super::GatewayConfig::single("tcp://localhost:22020", true),
+        ));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut listener = GatewayListener::new(TestListener(receiver), instances);
         let (idle, _idle_client) = create_ring_tunnel_pair();

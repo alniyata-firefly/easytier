@@ -1600,6 +1600,22 @@ legend {
   margin-top: -6px;
 }
 
+.gateway-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gateway-endpoints .check-row {
+  min-height: 30px;
+  min-width: 0;
+}
+
+.gateway-endpoints .mono {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .node-parameters, .node-row-list {
   min-width: 0;
 }

@@ -257,7 +257,7 @@ pub enum NetworkMode {
     PublicServer { url: String },
     Manual { peer_urls: Vec<String> },
     Standalone,
-    Gateway { peer_url: String },
+    Gateway { peer_urls: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

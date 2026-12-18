@@ -17,11 +17,14 @@ const stringFlags = ['encryption_algorithm', 'default_protocol', 'tld_dns_zone']
 export function networkCredentialSnapshot(
   network: CentralNetworkDetail,
   secret: string,
-  gatewayPeerUrl?: string,
+  gatewayPeerUrl?: string | string[],
 ): { cli: string; toml: string } {
+  const gatewayPeers = Array.isArray(gatewayPeerUrl) ? gatewayPeerUrl : gatewayPeerUrl ? [gatewayPeerUrl] : [];
   const peers =
-    network.networking_method === 'Gateway' && gatewayPeerUrl
-      ? [gatewayPeerUrl]
+    network.networking_method === 'Gateway'
+      ? network.peer_urls.length > 0
+        ? network.peer_urls
+        : gatewayPeers
       : network.networking_method === 'PublicServer'
         ? [network.public_server_url].filter((value): value is string => !!value)
         : network.peer_urls;

@@ -1414,6 +1414,7 @@ impl CentralNetworkService {
                     running: false,
                     peer_id: None,
                     peer_url: None,
+                    peer_urls: Vec::new(),
                     last_error: Some("Gateway runtime is disabled".into()),
                 }),
             }
@@ -1741,8 +1742,21 @@ fn mode_from_settings(
         }),
         "Standalone" | "standalone" => Ok(NetworkMode::Standalone),
         "Gateway" | "gateway" => gateway_config
-            .map(|config| NetworkMode::Gateway {
-                peer_url: config.peer_url.clone(),
+            .map(|config| {
+                // 仅允许从服务端已配置的控制台网关端点白名单中选择子集；未选择或全部无效时回退为全部已配置端点。
+                let allowed = config.all_peer_urls();
+                let mut selected = Vec::new();
+                for url in &settings.peer_urls {
+                    if allowed.contains(url) && !selected.contains(url) {
+                        selected.push(url.clone());
+                    }
+                }
+                if selected.is_empty() {
+                    selected = allowed;
+                }
+                NetworkMode::Gateway {
+                    peer_urls: selected,
+                }
             })
             .ok_or_else(|| {
                 CentralNetworkServiceError::Invalid("Gateway runtime is disabled".into())
@@ -1758,7 +1772,7 @@ fn mode_view(mode: &NetworkMode) -> (String, Option<String>, Vec<String>) {
         NetworkMode::PublicServer { url } => ("PublicServer".into(), Some(url.clone()), Vec::new()),
         NetworkMode::Manual { peer_urls } => ("Manual".into(), None, peer_urls.clone()),
         NetworkMode::Standalone => ("Standalone".into(), None, Vec::new()),
-        NetworkMode::Gateway { peer_url } => ("Gateway".into(), None, vec![peer_url.clone()]),
+        NetworkMode::Gateway { peer_urls } => ("Gateway".into(), None, peer_urls.clone()),
     }
 }
 
@@ -2650,10 +2664,10 @@ mod tests {
         let user_id = db.auto_create_user("gateway-tenant").await.unwrap().id;
         let instances = Arc::new(
             crate::central_network::gateway::NetworkInstanceManager::with_factory(
-                crate::central_network::gateway::GatewayConfig {
-                    peer_url: "tcp://configured.example:22020".to_owned(),
-                    relay_data: false,
-                },
+                crate::central_network::gateway::GatewayConfig::single(
+                    "tcp://configured.example:22020",
+                    false,
+                ),
                 factory,
             ),
         );
@@ -2688,10 +2702,10 @@ mod tests {
         ));
         let instances = Arc::new(
             crate::central_network::gateway::NetworkInstanceManager::with_factory(
-                crate::central_network::gateway::GatewayConfig {
-                    peer_url: "tcp://configured.example:22020".to_owned(),
-                    relay_data: false,
-                },
+                crate::central_network::gateway::GatewayConfig::single(
+                    "tcp://configured.example:22020",
+                    false,
+                ),
                 Arc::new(ObservingGatewayFactory {
                     observation: observation.clone(),
                 }),
@@ -2898,7 +2912,7 @@ mod tests {
         assert_eq!(after.credentials, before.credentials);
         for invalid in [
             NetworkTransportSettings {
-                data_compress_algo: Some(4),
+                data_compress_algo: Some(99),
                 ..Default::default()
             },
             NetworkTransportSettings {
@@ -3573,8 +3587,69 @@ mod tests {
         assert_eq!(
             intent.mode,
             NetworkMode::Gateway {
-                peer_url: "tcp://configured.example:22020".to_owned()
+                peer_urls: vec!["tcp://configured.example:22020".to_owned()]
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_supports_selecting_configured_endpoint_subset_and_drops_unlisted_urls() {
+        let db = crate::db::Db::memory_db().await;
+        let user_id = db
+            .auto_create_user("multi-gateway-tenant")
+            .await
+            .unwrap()
+            .id;
+        let configured_urls = vec![
+            "udp://198.51.100.10:22020".to_owned(),
+            "tcp://198.51.100.10:22020".to_owned(),
+            "wss://gateway.example/et-ws".to_owned(),
+        ];
+        let instances = Arc::new(
+            crate::central_network::gateway::NetworkInstanceManager::with_factory(
+                crate::central_network::gateway::GatewayConfig::new(configured_urls.clone(), true),
+                Arc::new(NoopGatewayFactory),
+            ),
+        );
+        let client_manager = Arc::new(crate::client_manager::ClientManager::new(
+            db.clone(),
+            None,
+            HeartbeatPolicy::default(),
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        ));
+        let service = CentralNetworkService::with_gateway(db, client_manager, Some(instances));
+
+        let created = service
+            .create_network(user_id, gateway_settings(Vec::new()), None)
+            .await
+            .unwrap();
+        assert_eq!(created.peer_urls, configured_urls);
+
+        let network_id = Uuid::parse_str(&created.network_id).unwrap();
+        let updated = service
+            .update_network(
+                user_id,
+                network_id,
+                UpdateNetworkReq {
+                    settings: gateway_settings(vec![
+                        "udp://198.51.100.10:22020".to_owned(),
+                        "tcp://attacker.invalid:1".to_owned(),
+                        "wss://gateway.example/et-ws".to_owned(),
+                    ]),
+                    network_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.peer_urls,
+            vec![
+                "udp://198.51.100.10:22020".to_owned(),
+                "wss://gateway.example/et-ws".to_owned(),
+            ]
         );
     }
 

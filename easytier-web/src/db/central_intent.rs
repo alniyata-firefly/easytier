@@ -80,7 +80,7 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
         NetworkMode::PublicServer { url } => ("PublicServer", Some(url.clone()), Vec::new()),
         NetworkMode::Manual { peer_urls } => ("Manual", None, peer_urls.clone()),
         NetworkMode::Standalone => ("Standalone", None, Vec::new()),
-        NetworkMode::Gateway { peer_url } => ("Gateway", None, vec![peer_url.clone()]),
+        NetworkMode::Gateway { peer_urls } => ("Gateway", None, peer_urls.clone()),
     };
     let compiled_by_member: HashMap<_, _> = compiled
         .members
@@ -598,11 +598,14 @@ async fn load_intent(
         },
         "Manual" => NetworkMode::Manual { peer_urls },
         "Standalone" => NetworkMode::Standalone,
-        "Gateway" => NetworkMode::Gateway {
-            peer_url: peer_urls.into_iter().next().ok_or_else(|| {
-                CentralIntentError::InvalidStoredData("missing Gateway peer URL".to_owned())
-            })?,
-        },
+        "Gateway" => {
+            if peer_urls.is_empty() {
+                return Err(CentralIntentError::InvalidStoredData(
+                    "missing Gateway peer URL".to_owned(),
+                ));
+            }
+            NetworkMode::Gateway { peer_urls }
+        }
         other => {
             return Err(CentralIntentError::InvalidStoredData(format!(
                 "unknown networking method {other}"

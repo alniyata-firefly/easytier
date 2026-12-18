@@ -168,7 +168,14 @@ export interface DeploymentStatus {
 
 export interface NetworkDeployment extends DeploymentStatus {
   devices: Array<DeploymentStatus & { device_id: string }>;
-  gateway?: (DeploymentStatus & { running: boolean; peer_id?: number | null; peer_url?: string | null }) | null;
+  gateway?:
+    | (DeploymentStatus & {
+        running: boolean;
+        peer_id?: number | null;
+        peer_url?: string | null;
+        peer_urls?: string[];
+      })
+    | null;
 }
 
 export interface CentralNetworkDetail extends Omit<CentralNetworkSummary, 'online_member_count'> {
@@ -205,6 +212,7 @@ export interface CentralNetworkMember {
 export interface GatewayInfo {
   enabled: boolean;
   peer_url?: string;
+  peer_urls?: string[];
   relay_data: boolean;
 }
 

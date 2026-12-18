@@ -68,6 +68,8 @@ struct GatewayInfoJsonResp {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peer_urls: Vec<String>,
     relay_data: bool,
 }
 
@@ -315,6 +317,9 @@ impl CentralNetworkApi {
         Json(GatewayInfoJsonResp {
             enabled: config.is_some(),
             peer_url: config.map(|config| config.peer_url.clone()),
+            peer_urls: config
+                .map(|config| config.all_peer_urls())
+                .unwrap_or_default(),
             relay_data: config.is_some_and(|config| config.relay_data),
         })
     }
@@ -409,10 +414,14 @@ mod tests {
         let db = crate::db::Db::memory_db().await;
         let instances = Arc::new(
             crate::central_network::gateway::NetworkInstanceManager::new(
-                crate::central_network::gateway::GatewayConfig {
-                    peer_url: "tcp://gateway.example:22020".to_owned(),
-                    relay_data: true,
-                },
+                crate::central_network::gateway::GatewayConfig::new(
+                    vec![
+                        "udp://gateway.example:22020".to_owned(),
+                        "tcp://gateway.example:22020".to_owned(),
+                        "wss://gateway.example/et-ws".to_owned(),
+                    ],
+                    true,
+                ),
             ),
         );
         let manager = Arc::new(crate::client_manager::ClientManager::new(
@@ -435,7 +444,15 @@ mod tests {
         assert!(info.enabled);
         assert_eq!(
             info.peer_url.as_deref(),
-            Some("tcp://gateway.example:22020")
+            Some("udp://gateway.example:22020")
+        );
+        assert_eq!(
+            info.peer_urls,
+            vec![
+                "udp://gateway.example:22020".to_owned(),
+                "tcp://gateway.example:22020".to_owned(),
+                "wss://gateway.example/et-ws".to_owned(),
+            ]
         );
         assert!(info.relay_data);
     }

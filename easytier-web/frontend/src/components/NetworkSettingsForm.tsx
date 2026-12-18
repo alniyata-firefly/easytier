@@ -70,12 +70,40 @@ export function NetworkSettingsForm({
   const [cidr, setCidr] = useState(network?.virtual_cidr ?? '');
   const [method, setMethod] = useState(network?.networking_method ?? (gateway?.enabled ? 'Gateway' : 'Manual'));
   const [peers, setPeers] = useState((network?.peer_urls ?? []).join('\n'));
+  const [gatewaySelection, setGatewaySelection] = useState<string[] | null>(null);
   const [server, setServer] = useState(network?.public_server_url ?? '');
   const [secure, setSecure] = useState(network?.secure_mode ?? gateway?.enabled ?? false);
   const [preferIpv6, setPreferIpv6] = useState(network?.prefer_ipv6 ?? false);
   const [transport, setTransport] = useState<CentralNetworkTransport>(() => ({ ...network?.transport }));
   const [rotate, setRotate] = useState(false);
   const [error, setError] = useState<unknown>(null);
+
+  const availableGatewayUrls = gateway?.peer_urls?.length
+    ? gateway.peer_urls
+    : gateway?.peer_url
+      ? [gateway.peer_url]
+      : [];
+
+  // 未手动勾选时，已有网关网络保留已生效端点子集，新建或切换为网关模式默认全选可用端点。
+  const selectedGatewayUrls = (() => {
+    if (gatewaySelection !== null) {
+      return availableGatewayUrls.filter(url => gatewaySelection.includes(url));
+    }
+    if (network?.networking_method === 'Gateway') {
+      const matched = availableGatewayUrls.filter(url => network.peer_urls.includes(url));
+      if (matched.length > 0) {
+        return matched;
+      }
+    }
+    return availableGatewayUrls;
+  })();
+
+  const toggleGatewayUrl = (url: string, checked: boolean) => {
+    const next = checked
+      ? availableGatewayUrls.filter(item => item === url || selectedGatewayUrls.includes(item))
+      : selectedGatewayUrls.filter(item => item !== url);
+    setGatewaySelection(next);
+  };
 
   const changeTransport = <K extends keyof CentralNetworkTransport>(key: K, value: CentralNetworkTransport[K]) => {
     setTransport(current => {
@@ -161,6 +189,10 @@ export function NetworkSettingsForm({
       setError(new NetworkValidationError('validation.gatewayDisabled'));
       return;
     }
+    if (method === 'Gateway' && selectedGatewayUrls.length === 0) {
+      setError(new NetworkValidationError('validation.gatewayEndpointRequired'));
+      return;
+    }
     if (method === 'Manual' && urls.length === 0) {
       setError(new NetworkValidationError('validation.peerRequired'));
       return;
@@ -178,7 +210,7 @@ export function NetworkSettingsForm({
           network_name: identity.trim() || null,
           networking_method: method,
           public_server_url: method === 'PublicServer' ? server.trim() : null,
-          peer_urls: method === 'Manual' ? urls : [],
+          peer_urls: method === 'Gateway' ? selectedGatewayUrls : method === 'Manual' ? urls : [],
           virtual_cidr: cidr.trim() || null,
           secure_mode: secure,
           prefer_ipv6: preferIpv6,
@@ -231,7 +263,26 @@ export function NetworkSettingsForm({
           <option value="Standalone">{t('methods.Standalone')}</option>
         </select>
       </Field>
-      {method === 'Gateway' && <p className="mono">{gateway?.peer_url ?? t('settings.gatewayLoading')}</p>}
+      {method === 'Gateway' &&
+        (availableGatewayUrls.length > 0 ? (
+          <Field label={t('settings.gatewayEndpoints')}>
+            <div className="gateway-endpoints">
+              {availableGatewayUrls.map(url => (
+                <label key={url} className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={selectedGatewayUrls.includes(url)}
+                    onChange={event => toggleGatewayUrl(url, event.target.checked)}
+                    disabled={busy}
+                  />
+                  <span className="mono">{url}</span>
+                </label>
+              ))}
+            </div>
+          </Field>
+        ) : (
+          <p className="mono">{t('settings.gatewayLoading')}</p>
+        ))}
       {method === 'Manual' && (
         <Field label={t('settings.peers')}>
           <textarea
