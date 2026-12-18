@@ -16,11 +16,11 @@ test('Node parameter contracts use synthetic configuration only', async context 
     const outfile = join(temporary, 'node-config.cjs');
     await esbuild.build({ entryPoints: [join(frontend, 'src/lib/node-config.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
     const { NODE_BOOLEAN_FLAGS, MAX_VPN_PORTAL_CLIENTS, applyNodePatch, patchNodeRecord, patchNodeRow, prepareNodeParametersForBackend, nodeList, parseUint64Input, validateNodeParameters } = require(outfile);
-    await context.test('all 32 non-preference boolean flags are available', () => {
-        assert.equal(NODE_BOOLEAN_FLAGS.length, 36);
-        assert.equal(new Set(NODE_BOOLEAN_FLAGS).size, 36);
+    await context.test('all non-preference boolean flags are available', () => {
+        assert.equal(NODE_BOOLEAN_FLAGS.length, 37);
+        assert.equal(new Set(NODE_BOOLEAN_FLAGS).size, 37);
         assert.equal(NODE_BOOLEAN_FLAGS.includes('prefer_ipv6'), false);
-        for (const key of ['use_smoltcp', 'enable_quic_proxy', 'disable_tcp_hole_punching', 'enable_private_mode']) assert.equal(NODE_BOOLEAN_FLAGS.includes(key), true);
+        for (const key of ['use_smoltcp', 'enable_quic_proxy', 'disable_tcp_hole_punching', 'enable_private_mode', 'enable_mss_clamp']) assert.equal(NODE_BOOLEAN_FLAGS.includes(key), true);
     });
     await context.test('compression accepts only the supported numeric enum without filling node defaults', () => {
         for (const value of [undefined, null, 1, 2, 3, 4]) assert.deepEqual(validateNodeParameters({ data_compress_algo: value }), []);
