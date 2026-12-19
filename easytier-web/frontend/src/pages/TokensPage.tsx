@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { CustomLifetimeFields } from '../components/CustomLifetimeFields';
 import { Alert, Button, Dialog, Empty, Field, Panel, Status, useNotice } from '../components/ui';
 import type ApiClient from '../lib/api';
-import type { ConsoleInfo, DeviceAccessToken } from '../lib/api';
+import type { ConsoleInfo, DeviceAccessToken, ManagementChannelStatus } from '../lib/api';
 import { getApiBase } from '../lib/api-host';
 import { errorDescriptor, useResource, type ErrorDescriptor } from '../lib/hooks';
 import { currentLocale, formatDate } from '../lib/i18n';
@@ -44,7 +44,151 @@ function buildConnectionCommand(info: ConsoleInfo, token: string) {
   };
 }
 
-export function TokensPage({ api, consoleInfo }: { api: ApiClient; consoleInfo: ConsoleInfo }) {
+const splitUrlLines = (text: string) =>
+  Array.from(
+    new Set(
+      text
+        .split(/[\s,]+/)
+        .map(value => value.trim())
+        .filter(Boolean),
+    ),
+  );
+
+function ManagementChannelPanel({
+  api,
+  onUpdated,
+}: {
+  api: ApiClient;
+  onUpdated?: () => void;
+}) {
+  const { t } = useTranslation('tokens');
+  const notice = useNotice();
+  const [status, setStatus] = useState<ManagementChannelStatus>();
+  const [listenersText, setListenersText] = useState('');
+  const [advertisedText, setAdvertisedText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ErrorDescriptor>();
+
+  useEffect(() => {
+    let active = true;
+    api
+      .get_management_channel()
+      .then(data => {
+        if (!active) return;
+        setStatus(data);
+        setListenersText(data.listeners.join('\n'));
+        setAdvertisedText(data.advertised_urls.join('\n'));
+      })
+      .catch(err => {
+        if (!active) return;
+        const code = err?.response?.status;
+        if (code !== 403 && code !== 404) {
+          setError(errorDescriptor(err));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  if (!status && !error) return null;
+
+  const syncFromStatus = (next: ManagementChannelStatus) => {
+    setStatus(next);
+    setListenersText(next.listeners.join('\n'));
+    setAdvertisedText(next.advertised_urls.join('\n'));
+    onUpdated?.();
+  };
+
+  const handleSave = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setError(undefined);
+    const listeners = splitUrlLines(listenersText);
+    const advertised_urls = splitUrlLines(advertisedText);
+    if (listeners.length === 0) {
+      setError({ ns: 'tokens', key: 'channel.listenerRequired' });
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = await api.update_management_channel({ listeners, advertised_urls });
+      syncFromStatus(next);
+      notice({ ns: 'tokens', key: 'channel.saved' });
+    } catch (err) {
+      setError(errorDescriptor(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (busy) return;
+    setError(undefined);
+    setBusy(true);
+    try {
+      const next = await api.reset_management_channel();
+      syncFromStatus(next);
+      notice({ ns: 'tokens', key: 'channel.resetDone' });
+    } catch (err) {
+      setError(errorDescriptor(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Panel title={t('channel.title')}>
+      <form className="form-stack" onSubmit={handleSave}>
+        {error ? <Alert tone="error">{t(error.key, { ns: error.ns, ...error.values })}</Alert> : null}
+        <div className="form-grid">
+          <Field label={t('channel.listeners')}>
+            <textarea
+              aria-label={t('channel.listeners')}
+              rows={4}
+              value={listenersText}
+              onChange={event => setListenersText(event.target.value)}
+              placeholder="udp://[::]:22020&#10;udp://0.0.0.0:22020&#10;tcp://[::]:22020&#10;tcp://0.0.0.0:22020"
+              className="mono"
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t('channel.advertisedUrls')}>
+            <textarea
+              aria-label={t('channel.advertisedUrls')}
+              rows={4}
+              value={advertisedText}
+              onChange={event => setAdvertisedText(event.target.value)}
+              placeholder="udp://example.com:22020&#10;tcp://example.com:22020"
+              className="mono"
+              disabled={busy}
+            />
+          </Field>
+        </div>
+        <div className="form-actions">
+          {status?.customized ? (
+            <Button tone="ghost" type="button" disabled={busy} onClick={handleReset}>
+              {t('channel.reset')}
+            </Button>
+          ) : null}
+          <Button type="submit" busy={busy}>
+            {t('channel.save')}
+          </Button>
+        </div>
+      </form>
+    </Panel>
+  );
+}
+
+export function TokensPage({
+  api,
+  consoleInfo,
+  onConsoleInfoUpdated,
+}: {
+  api: ApiClient;
+  consoleInfo: ConsoleInfo;
+  onConsoleInfoUpdated?: () => void;
+}) {
   const { t } = useTranslation('tokens');
   const [search, setSearch] = useState(
     () => new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('q') ?? '',
@@ -164,6 +308,9 @@ export function TokensPage({ api, consoleInfo }: { api: ApiClient; consoleInfo: 
   return (
     <div className="page stack">
       {tokens.error ? <Alert tone="error">{tokens.error}</Alert> : null}
+      {consoleInfo.server_logs_access ? (
+        <ManagementChannelPanel api={api} onUpdated={onConsoleInfoUpdated} />
+      ) : null}
       <Panel
         className="list-panel"
         title={t('page.credentials')}

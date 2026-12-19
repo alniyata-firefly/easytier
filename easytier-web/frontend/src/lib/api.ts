@@ -403,6 +403,15 @@ export interface ConsoleInfo {
   server_logs_access?: boolean;
 }
 
+export interface ManagementChannelStatus {
+  listeners: string[];
+  advertised_urls: string[];
+  active_listeners: string[];
+  default_listeners: string[];
+  default_advertised_urls: string[];
+  customized: boolean;
+}
+
 export type AclSelector =
   | { type: 'address'; cidrs: string[] }
   | { type: 'all' }
@@ -1004,6 +1013,21 @@ export class ApiClient {
       `/machines/${encodeURIComponent(machine_id)}/networks/${encodeURIComponent(inst_id)}/metrics`,
       { responseType: 'text' },
     );
+  }
+
+  public async get_management_channel(): Promise<ManagementChannelStatus> {
+    return this.client.get<any, ManagementChannelStatus>('/server/management-channel');
+  }
+
+  public async update_management_channel(payload: {
+    listeners: string[];
+    advertised_urls: string[];
+  }): Promise<ManagementChannelStatus> {
+    return this.client.put<any, ManagementChannelStatus>('/server/management-channel', payload);
+  }
+
+  public async reset_management_channel(): Promise<ManagementChannelStatus> {
+    return this.client.delete<any, ManagementChannelStatus>('/server/management-channel');
   }
 
   public async update_credential(

@@ -369,7 +369,18 @@ function Console() {
         );
     }
     if (active === 'tokens' && !info.webhook_auth) {
-      page = <TokensPage api={api} consoleInfo={info} />;
+      page = (
+        <TokensPage
+          api={api}
+          consoleInfo={info}
+          onConsoleInfoUpdated={() => {
+            api
+              .get_console_info()
+              .then(setInfo)
+              .catch(() => {});
+          }}
+        />
+      );
     }
     if (active === 'logs') {
       page = <ServerLogsPage api={api} consoleInfo={info} section={parts[2]} />;

@@ -25,13 +25,24 @@ use uuid::Uuid;
 
 use crate::central_network::model::{CentralNetworkIntent, NetworkMode, NetworkTransportSettings};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub peer_url: String,
     pub peer_urls: Vec<String>,
-    pub shared_listeners: Vec<String>,
+    shared_listeners: Arc<std::sync::RwLock<Vec<String>>>,
     pub relay_data: bool,
 }
+
+impl PartialEq for GatewayConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.peer_url == other.peer_url
+            && self.peer_urls == other.peer_urls
+            && self.shared_listeners() == other.shared_listeners()
+            && self.relay_data == other.relay_data
+    }
+}
+
+impl Eq for GatewayConfig {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListenerTransportFamily {
@@ -128,8 +139,27 @@ impl GatewayConfig {
         Self {
             peer_url,
             peer_urls: normalized,
-            shared_listeners: normalized_shared,
+            shared_listeners: Arc::new(std::sync::RwLock::new(normalized_shared)),
             relay_data,
+        }
+    }
+
+    pub fn shared_listeners(&self) -> Vec<String> {
+        self.shared_listeners
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_shared_listeners(&self, listeners: Vec<String>) {
+        let mut normalized = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            if !listener.is_empty() && !normalized.contains(&listener) {
+                normalized.push(listener);
+            }
+        }
+        if let Ok(mut guard) = self.shared_listeners.write() {
+            *guard = normalized;
         }
     }
 
@@ -168,12 +198,12 @@ impl GatewayConfig {
         }
 
         let shared_parsed: Vec<(String, String, std::net::SocketAddr)> = self
-            .shared_listeners
-            .iter()
+            .shared_listeners()
+            .into_iter()
             .filter_map(|raw| {
-                parse_listener_endpoint(raw)
+                parse_listener_endpoint(&raw)
                     .ok()
-                    .map(|(scheme, addr)| (raw.clone(), scheme, addr))
+                    .map(|(scheme, addr)| (raw, scheme, addr))
             })
             .collect();
 

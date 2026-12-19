@@ -353,6 +353,105 @@ impl Db {
         WebServerStaticKeypair::from_private_key(key)
     }
 
+    pub async fn load_management_channel_config(
+        &self,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>, DbErr> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS management_channel_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                listeners_json TEXT NOT NULL,
+                advertised_urls_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT listeners_json, advertised_urls_json FROM management_channel_config WHERE id = 1",
+        )
+        .fetch_optional(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+
+        let Some((listeners_json, advertised_json)) = row else {
+            return Ok(None);
+        };
+        let listeners: Vec<String> =
+            serde_json::from_str(&listeners_json).map_err(|e| DbErr::Json(e.to_string()))?;
+        let advertised: Vec<String> =
+            serde_json::from_str(&advertised_json).map_err(|e| DbErr::Json(e.to_string()))?;
+        Ok(Some((listeners, advertised)))
+    }
+
+    pub async fn save_management_channel_config(
+        &self,
+        listeners: &[String],
+        advertised_urls: &[String],
+    ) -> Result<(), DbErr> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS management_channel_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                listeners_json TEXT NOT NULL,
+                advertised_urls_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+
+        let listeners_json =
+            serde_json::to_string(listeners).map_err(|e| DbErr::Json(e.to_string()))?;
+        let advertised_json =
+            serde_json::to_string(advertised_urls).map_err(|e| DbErr::Json(e.to_string()))?;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO management_channel_config (id, listeners_json, advertised_urls_json, updated_at)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                listeners_json = excluded.listeners_json,
+                advertised_urls_json = excluded.advertised_urls_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(listeners_json)
+        .bind(advertised_json)
+        .bind(now)
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+        Ok(())
+    }
+
+    pub async fn clear_management_channel_config(&self) -> Result<(), DbErr> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS management_channel_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                listeners_json TEXT NOT NULL,
+                advertised_urls_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+
+        sqlx::query("DELETE FROM management_channel_config WHERE id = 1")
+            .execute(&self.db)
+            .await
+            .map_err(sqlx_db_error)?;
+        Ok(())
+    }
+
     pub async fn get_user_id<T: ToString>(
         &self,
         user_name: T,

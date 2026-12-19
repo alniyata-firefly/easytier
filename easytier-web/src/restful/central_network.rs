@@ -323,7 +323,7 @@ impl CentralNetworkApi {
                 .map(|config| config.all_peer_urls())
                 .unwrap_or_default(),
             shared_listeners: config
-                .map(|config| config.shared_listeners.clone())
+                .map(|config| config.shared_listeners())
                 .unwrap_or_default(),
             relay_data: config.is_some_and(|config| config.relay_data),
         })

@@ -3,6 +3,7 @@ pub(crate) mod captcha;
 mod central_network;
 mod device_access_tokens;
 mod device_rebind_requests;
+mod management_channel;
 mod management_connection_events;
 mod network;
 pub(crate) mod observability;
@@ -41,6 +42,7 @@ use crate::central_network::service::CentralNetworkService;
 use crate::client_manager::ClientManager;
 use crate::client_manager::storage::StorageToken;
 use crate::db::{Db, UserIdInDb};
+use crate::management_channel::ManagementChannelController;
 use crate::webhook::SharedWebhookConfig;
 
 /// 内嵌 Web 控制台静态资源（构建前需先编译前端）。
@@ -63,6 +65,7 @@ pub struct RestfulServer {
     config_server_public_key: Option<String>,
     observability: Arc<observability::Observability>,
     server_logs: Arc<crate::server_logs::ServerLogs>,
+    management_channel: Arc<ManagementChannelController>,
     db: Db,
     oidc_config: oidc::OidcConfig,
     web_router: Option<Router>,
@@ -200,6 +203,7 @@ impl RestfulServer {
         config_server_public_key: Option<String>,
         observability: Arc<observability::Observability>,
         server_logs: Arc<crate::server_logs::ServerLogs>,
+        management_channel: Arc<ManagementChannelController>,
     ) -> anyhow::Result<Self> {
         assert!(client_mgr.is_running());
 
@@ -217,6 +221,7 @@ impl RestfulServer {
             config_server_public_key,
             observability,
             server_logs,
+            management_channel,
             db,
             oidc_config,
             web_router,
@@ -265,22 +270,30 @@ impl RestfulServer {
         auth_session: AuthSession,
         Extension(config): Extension<ConsoleInfoConfig>,
         Extension(service): Extension<Arc<CentralNetworkService>>,
+        Extension(management_channel): Extension<Arc<ManagementChannelController>>,
     ) -> Result<Json<GetConsoleInfoJsonResp>, HttpHandleError> {
         let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
         let server_logs_access = server_resources::is_admin(&service.db, user.id()).await?;
+        let live = management_channel.console_snapshot().await;
+        let advertised_urls = live.advertised_urls;
+        let config_server_host = advertised_urls
+            .first()
+            .and_then(|value| url::Url::parse(value).ok())
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .or(config.config_server_host);
         Ok(GetConsoleInfoJsonResp {
             server_logs_access,
             username: user.db_user.username,
-            config_server_protocol: config.config_server_protocol,
-            config_server_protocols: config.config_server_protocols,
-            config_server_port: config.config_server_port,
-            config_server_host: config.config_server_host,
+            config_server_protocol: live.primary_protocol,
+            config_server_protocols: live.protocols,
+            config_server_port: live.port,
+            config_server_host,
             webhook_auth: config.webhook_auth,
-            advertised_config_server_url: config.advertised_config_server_url,
-            advertised_config_server_urls: config.advertised_config_server_urls,
+            advertised_config_server_url: advertised_urls.first().cloned(),
+            advertised_config_server_urls: advertised_urls,
             config_server_public_key: config.config_server_public_key,
             registration_enabled: config.registration_enabled,
         }
@@ -413,6 +426,7 @@ impl RestfulServer {
             .merge(observability::router())
             .merge(server_resources::router())
             .merge(server_logs::router())
+            .merge(management_channel::router())
             .route_layer(login_required!(Backend))
             .merge(auth::router().layer(Extension(self.feature_flags.clone())))
             .merge(oidc::router())
@@ -426,6 +440,7 @@ impl RestfulServer {
             .layer(Extension(self.central_service.clone()))
             .layer(Extension(self.observability.clone()))
             .layer(Extension(self.server_logs.clone()))
+            .layer(Extension(self.management_channel.clone()))
             .layer(Extension(self.oidc_config.clone()))
             .layer(Extension(ConsoleInfoConfig {
                 config_server_protocol: self.config_server_protocol.clone(),

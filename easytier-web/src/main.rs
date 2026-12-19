@@ -35,6 +35,7 @@ mod client_manager;
 #[cfg(test)]
 mod config_server_listener_tests;
 mod db;
+mod management_channel;
 mod migrator;
 mod restful;
 mod server_logs;
@@ -713,43 +714,41 @@ async fn main() {
         "controller Noise_NK identity ready"
     );
 
-    let mut client_manager = client_manager::ClientManager::new(
-        db.clone(),
-        cli.geoip_db,
-        heartbeat_policy,
-        feature_flags.clone(),
-        webhook_config.clone(),
-    )
-    .with_static_keypair(controller_keypair);
-    for spec in &listener_specs {
-        let Some(listener) = get_listener_by_url(spec.scheme, &spec.url) else {
-            tracing::warn!(url = %spec.url, "unsupported configuration listener skipped");
-            continue;
-        };
-        // add_listener 内部负责调用 listen()；单个地址族不可用时不得阻断其他地址族为客户端提供服务。
-        let result = if let Some(instances) = network_instances.as_ref() {
-            let endpoints = shared_udp_control.clone();
-            client_manager
-                .add_listener_with_lifetime(
-                    gateway::listener::GatewayListener::new(listener, instances.clone()),
-                    move |actual_url| endpoints.register(actual_url),
-                )
-                .await
-        } else {
-            client_manager.add_listener(listener).await
-        };
-        if let Err(error) = result {
-            tracing::warn!(%error, url = %spec.url, "configuration listener address family unavailable");
+    let client_manager = Arc::new(
+        client_manager::ClientManager::new(
+            db.clone(),
+            cli.geoip_db,
+            heartbeat_policy,
+            feature_flags.clone(),
+            webhook_config.clone(),
+        )
+        .with_static_keypair(controller_keypair),
+    );
+    let default_listeners: Vec<String> = listener_specs
+        .iter()
+        .map(|spec| spec.url.to_string())
+        .collect();
+    let mut advertised_urls = Vec::new();
+    for url in cli.advertised_config_server_url {
+        if !advertised_urls.contains(&url) {
+            advertised_urls.push(url);
         }
     }
-    if !client_manager.is_running() {
+    let management_channel = Arc::new(management_channel::ManagementChannelController::new(
+        db.clone(),
+        client_manager.clone(),
+        network_instances.clone(),
+        shared_udp_control,
+        default_listeners,
+        advertised_urls.clone(),
+        cli.config_server_port,
+    ));
+    if let Err(error) = management_channel.start_initial().await {
         eprintln!(
-            "Cannot bind a configuration-server listener; check protocol, port and address-family support"
+            "Cannot bind a configuration-server listener ({error}); check protocol, port and address-family support"
         );
         std::process::exit(2);
     }
-
-    let client_manager = Arc::new(client_manager);
     let central_service = Arc::new(
         central_network::service::CentralNetworkService::with_gateway(
             db.clone(),
@@ -791,12 +790,6 @@ async fn main() {
         restful::oidc::OidcConfig::disabled()
     };
 
-    let mut advertised_urls = Vec::new();
-    for url in cli.advertised_config_server_url {
-        if !advertised_urls.contains(&url) {
-            advertised_urls.push(url);
-        }
-    }
     let primary_protocol = scheme_name(config_protocols[0]).to_owned();
     let advertised_protocols: Vec<String> = config_protocols
         .iter()
@@ -820,6 +813,7 @@ async fn main() {
         Some(controller_public_key_b64),
         Arc::new(metrics),
         server_logs,
+        management_channel,
     )
     .await
     .unwrap()

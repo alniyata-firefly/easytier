@@ -145,6 +145,8 @@ impl Drop for ListenerCountGuard {
 #[derive(Debug)]
 pub struct ClientManager {
     tasks: JoinSet<()>,
+    managed_listeners:
+        tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
 
     listeners_cnt: Arc<AtomicU32>,
     next_session_epoch: Arc<AtomicU64>,
@@ -158,6 +160,16 @@ pub struct ClientManager {
     geoip_db: Arc<Option<maxminddb::Reader<Vec<u8>>>>,
     heartbeat_policy: HeartbeatPolicy,
     static_keypair: Option<Arc<web_security::WebServerStaticKeypair>>,
+}
+
+impl Drop for ClientManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.managed_listeners.try_lock() {
+            for (_, handle) in guard.drain() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl ClientManager {
@@ -179,6 +191,7 @@ impl ClientManager {
         });
         ClientManager {
             tasks,
+            managed_listeners: tokio::sync::Mutex::new(std::collections::HashMap::new()),
 
             listeners_cnt: Arc::new(AtomicU32::new(0)),
             next_session_epoch: Arc::new(AtomicU64::new(0)),
@@ -218,6 +231,39 @@ impl ClientManager {
         }
     }
 
+    /// 运行期按唯一键动态绑定并托管管理通道监听器；可随时通过 `stop_managed_listener` 热关闭而不中断既有客户端会话。
+    pub async fn spawn_managed_listener<L, F, G>(
+        &self,
+        key: String,
+        mut listener: L,
+        on_bound: F,
+    ) -> Result<url::Url, anyhow::Error>
+    where
+        L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
+        F: FnOnce(&url::Url) -> G,
+        G: Send + 'static,
+    {
+        listener.listen().await?;
+        let local_url = listener.local_url();
+        let listener_lifetime = on_bound(&local_url);
+        let handle = tokio::spawn(self.listener_accept_loop(listener, listener_lifetime));
+        let previous = self.managed_listeners.lock().await.insert(key, handle);
+        if let Some(previous) = previous {
+            previous.abort();
+            let _ = previous.await;
+        }
+        Ok(local_url)
+    }
+
+    /// 热停止指定键对应的受管监听器，等待任务退出以释放底层套接字及共享 UDP 控制端点租约。
+    pub async fn stop_managed_listener(&self, key: &str) {
+        let handle = self.managed_listeners.lock().await.remove(key);
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     pub async fn add_listener<L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static>(
         &mut self,
         listener: L,
@@ -238,6 +284,20 @@ impl ClientManager {
         listener.listen().await?;
         let local_url = listener.local_url();
         let listener_lifetime = on_bound(&local_url);
+        self.tasks
+            .spawn(self.listener_accept_loop(listener, listener_lifetime));
+        Ok(local_url)
+    }
+
+    fn listener_accept_loop<L, G>(
+        &self,
+        mut listener: L,
+        listener_lifetime: G,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
+        G: Send + 'static,
+    {
         self.listeners_cnt.fetch_add(1, Ordering::Relaxed);
         let listener_count_guard = ListenerCountGuard(self.listeners_cnt.clone());
         let sessions = self.client_sessions.clone();
@@ -251,7 +311,7 @@ impl ClientManager {
             .static_keypair
             .as_ref()
             .map(|keypair| *keypair.private_key());
-        self.tasks.spawn(async move {
+        async move {
             let _listener_lifetime = listener_lifetime;
             let _listener_count_guard = listener_count_guard;
             let mut handshakes = JoinSet::new();
@@ -315,9 +375,7 @@ impl ClientManager {
                     session.mark_route_ready();
                 }
             }
-        });
-
-        Ok(local_url)
+        }
     }
 
     pub fn is_running(&self) -> bool {
