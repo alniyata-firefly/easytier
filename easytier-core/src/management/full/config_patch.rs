@@ -449,6 +449,8 @@ fn patch_acl(config: &TomlConfig, patch: Option<AclPatch>) -> anyhow::Result<()>
     let Some(patch) = patch else {
         return Ok(());
     };
+    let update_tcp_whitelist = !patch.tcp_whitelist.is_empty();
+    let update_udp_whitelist = !patch.udp_whitelist.is_empty();
     let mut acl = AclRuleConfig {
         acl: config.get_acl(),
         tcp_whitelist: config.get_tcp_whitelist(),
@@ -458,7 +460,7 @@ fn patch_acl(config: &TomlConfig, patch: Option<AclPatch>) -> anyhow::Result<()>
     if let Some(next) = patch.acl {
         acl.acl = Some(next);
     }
-    if !patch.tcp_whitelist.is_empty() {
+    if update_tcp_whitelist {
         let patches = patch
             .tcp_whitelist
             .into_iter()
@@ -467,7 +469,7 @@ fn patch_acl(config: &TomlConfig, patch: Option<AclPatch>) -> anyhow::Result<()>
         trace_patchables(&patches);
         config::patch_vec(&mut acl.tcp_whitelist, patches);
     }
-    if !patch.udp_whitelist.is_empty() {
+    if update_udp_whitelist {
         let patches = patch
             .udp_whitelist
             .into_iter()
@@ -478,8 +480,13 @@ fn patch_acl(config: &TomlConfig, patch: Option<AclPatch>) -> anyhow::Result<()>
     }
     acl.build()?;
     config.set_acl(acl.acl);
-    config.set_tcp_whitelist(acl.tcp_whitelist);
-    config.set_udp_whitelist(acl.udp_whitelist);
+    // 仅在补丁显式变更端口白名单时才写回，避免纯 ACL 热更新把未配置 (None) 污染为 Some([])。
+    if update_tcp_whitelist {
+        config.set_tcp_whitelist(acl.tcp_whitelist);
+    }
+    if update_udp_whitelist {
+        config.set_udp_whitelist(acl.udp_whitelist);
+    }
     Ok(())
 }
 
@@ -910,5 +917,41 @@ mod dns_tests {
             .is_err()
         );
         assert_eq!(config.get_dns(), Some(cleared));
+    }
+
+    #[test]
+    fn patch_acl_without_whitelists_keeps_port_whitelist_unset() {
+        let config = TomlConfig::default();
+        assert_eq!(config.get_tcp_whitelist_config(), None);
+        assert_eq!(config.get_udp_whitelist_config(), None);
+
+        patch_acl(
+            &config,
+            Some(AclPatch {
+                acl: Some(easytier_proto::acl::Acl::default()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(config.get_tcp_whitelist_config(), None);
+        assert_eq!(config.get_udp_whitelist_config(), None);
+
+        patch_acl(
+            &config,
+            Some(AclPatch {
+                tcp_whitelist: vec![easytier_proto::api::config::StringPatch {
+                    action: ConfigPatchAction::Add as i32,
+                    value: "443".to_owned(),
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            config.get_tcp_whitelist_config(),
+            Some(vec!["443".to_owned()])
+        );
+        assert_eq!(config.get_udp_whitelist_config(), None);
     }
 }

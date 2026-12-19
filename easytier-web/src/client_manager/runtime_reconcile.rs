@@ -266,6 +266,22 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
     }
     config.data_compress_algo = data_compress_algo;
     config.encryption_algorithm = encryption_algorithm;
+    // 兼容 2.7.2/2.7.3 客户端：其 patch_acl 会无条件写入空的 tcp_whitelist/udp_whitelist (Some([]))，
+    // 在核心 ACL 语义中空列表与未配置 (None) 完全等价，归一化以避免回读校验误触发全量重建。
+    if config
+        .tcp_whitelist
+        .as_ref()
+        .is_some_and(|list| list.values.is_empty())
+    {
+        config.tcp_whitelist = None;
+    }
+    if config
+        .udp_whitelist
+        .as_ref()
+        .is_some_and(|list| list.values.is_empty())
+    {
+        config.udp_whitelist = None;
+    }
     Ok(config)
 }
 
@@ -2817,6 +2833,34 @@ mod tests {
                 .expect("build patch")
                 .is_none(),
             "custom non-default tld_dns_zone on legacy client must still trigger overwrite"
+        );
+    }
+
+    #[test]
+    fn empty_port_whitelists_from_patch_acl_converge_without_overwrite() {
+        let mut current = config_with_port_forwards(Vec::new());
+        current.tcp_whitelist =
+            Some(easytier::proto::api::manage::ConfigStringList { values: Vec::new() });
+        current.udp_whitelist =
+            Some(easytier::proto::api::manage::ConfigStringList { values: Vec::new() });
+
+        let desired = config_with_port_forwards(Vec::new());
+
+        let patch = web_source_runtime_patch(&current, &desired, true, true)
+            .expect("build patch")
+            .expect("empty tcp/udp whitelist must not trigger full overwrite");
+        assert_eq!(patch, InstanceConfigPatch::default());
+        ensure_runtime_config_converged(&current, &desired, false, true)
+            .expect("empty tcp/udp whitelist must converge against None");
+
+        current.tcp_whitelist = Some(easytier::proto::api::manage::ConfigStringList {
+            values: vec!["443".to_owned()],
+        });
+        assert!(
+            web_source_runtime_patch(&current, &desired, true, true)
+                .expect("build patch")
+                .is_none(),
+            "non-empty tcp_whitelist must still trigger overwrite"
         );
     }
 }

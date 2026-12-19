@@ -21,24 +21,24 @@ from verify_apk import check_package_identity
 class AndroidCiTests(unittest.TestCase):
     def test_apk_identity_accepts_the_exact_adapted_release(self):
         check_package_identity(
-            "package: name='com.kkrainbow.easytier.adapted' versionCode='2007004' versionName='2.7.3' platformBuildVersionCode='36'\n",
-            "2.7.3",
+            "package: name='com.kkrainbow.easytier.adapted' versionCode='2007005' versionName='2.7.4' platformBuildVersionCode='36'\n",
+            "2.7.4",
         )
 
     def test_apk_identity_rejects_each_changed_field_and_reports_observed_values(self):
-        expected = ("com.kkrainbow.easytier.adapted", "2007004", "2.7.3")
+        expected = ("com.kkrainbow.easytier.adapted", "2007005", "2.7.4")
         for index, replacement in enumerate(["com.kkrainbow.easytier", "2007003", "2.7.2"]):
             observed = list(expected)
             observed[index] = replacement
             badging = "package: name='%s' versionCode='%s' versionName='%s'\n" % tuple(observed)
             with self.subTest(field=index), self.assertRaises(RuntimeError) as failure:
-                check_package_identity(badging, "2.7.3")
+                check_package_identity(badging, "2.7.4")
             diagnostic = json.loads(str(failure.exception).split(": ", 1)[1])
             self.assertEqual(diagnostic, {"expected": list(expected), "observed": observed})
 
     def test_apk_identity_rejects_missing_package_metadata_explicitly(self):
         with self.assertRaises(RuntimeError) as failure:
-            check_package_identity("sdkVersion:'24'\n", "2.7.3")
+            check_package_identity("sdkVersion:'24'\n", "2.7.4")
         diagnostic = json.loads(str(failure.exception).split(": ", 1)[1])
         self.assertIsNone(diagnostic["observed"])
 

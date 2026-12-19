@@ -866,17 +866,41 @@ fn compile_acl(
             } else {
                 Vec::new()
             };
+            // 按需裁剪分组声明：仅下发本节点自身身份以及本节点规则/Portal 实际引用到的永久成员分组，
+            // 避免增删无关成员时触发全网所有节点配置哈希变更与无谓刷新。
+            let declares = if member.credential_id.is_none() {
+                let mut needed_groups: HashSet<&str> =
+                    own_groups.iter().map(String::as_str).collect();
+                for chain in &chains {
+                    for rule in &chain.rules {
+                        needed_groups.extend(rule.source_groups.iter().map(String::as_str));
+                        needed_groups.extend(rule.destination_groups.iter().map(String::as_str));
+                    }
+                }
+                if let Some(portal) = member
+                    .config_override
+                    .as_ref()
+                    .and_then(|config| config.vpn_portal_config.as_ref())
+                {
+                    for client in &portal.clients {
+                        needed_groups.extend(client.groups.iter().map(String::as_str));
+                    }
+                }
+                permanent_groups
+                    .iter()
+                    .filter(|identity| needed_groups.contains(identity.group_name.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 member.id,
                 Some(Acl {
                     acl_v1: Some(AclV1 {
                         chains,
                         group: Some(GroupInfo {
-                            declares: if member.credential_id.is_none() {
-                                permanent_groups.clone()
-                            } else {
-                                Vec::new()
-                            },
+                            declares,
                             members: own_groups,
                         }),
                     }),
@@ -1760,5 +1784,82 @@ mod tests {
         assert_eq!(permanent.network_config.dhcpv6, None);
         assert_eq!(permanent.network_config.dhcp_ipv6_cidr, None);
         assert!(permanent.network_config.acl.is_some());
+    }
+
+    #[test]
+    fn adding_unreferenced_permanent_member_leaves_other_member_acl_unchanged() {
+        let base_intent = intent();
+        let before = compile(&base_intent).unwrap();
+        let member_a_before = before
+            .members
+            .iter()
+            .find(|member| member.device_id == "device-a")
+            .unwrap()
+            .network_config
+            .clone();
+
+        let new_member_id = Uuid::from_u128(3);
+        let mut with_extra = base_intent.clone();
+        with_extra.members.push(member(3, "device-c", None));
+
+        let after_unreferenced = compile(&with_extra).unwrap();
+        let member_a_after = after_unreferenced
+            .members
+            .iter()
+            .find(|member| member.device_id == "device-a")
+            .unwrap();
+        assert_eq!(
+            member_a_after.network_config, member_a_before,
+            "adding an unreferenced permanent member must not alter other members' compiled config"
+        );
+
+        let mut with_reference = with_extra;
+        with_reference
+            .acl_policy
+            .as_mut()
+            .unwrap()
+            .rules
+            .push(AclRule {
+                id: "allow-c-to-a".to_owned(),
+                name: "Allow C to A".to_owned(),
+                enabled: true,
+                action: AclAction::Allow,
+                sources: vec![AclSource::Member {
+                    member_id: new_member_id,
+                }],
+                destinations: vec![AclDestination::Member {
+                    member_id: Uuid::from_u128(1),
+                }],
+                protocols: vec![AclProtocolTarget {
+                    protocol: AclProtocol::Tcp,
+                    ports: vec!["443".to_owned()],
+                    stateful: true,
+                }],
+            });
+
+        let after_referenced = compile(&with_reference).unwrap();
+        let member_a_referenced = after_referenced
+            .members
+            .iter()
+            .find(|member| member.device_id == "device-a")
+            .unwrap();
+        let declares = &member_a_referenced
+            .network_config
+            .acl
+            .as_ref()
+            .unwrap()
+            .acl_v1
+            .as_ref()
+            .unwrap()
+            .group
+            .as_ref()
+            .unwrap()
+            .declares;
+        let declared_names: HashSet<&str> = declares
+            .iter()
+            .map(|identity| identity.group_name.as_str())
+            .collect();
+        assert!(declared_names.contains(member_group_name(Uuid::from_u128(1)).as_str()));
+        assert!(declared_names.contains(member_group_name(new_member_id).as_str()));
     }
 }

@@ -174,7 +174,7 @@ const invoke = async (command, args = {}) => {
         else if (stopQueries++ > 0) state = 'stopped'
       }
       return snapshot()
-    case 'easytier_version': return '2.7.3-test-fixture'
+    case 'easytier_version': return '2.7.4-test-fixture'
     case 'generate_network_config': return { instance_id: args.tomlConfig.match(/instance_id = "([^"]+)"/)[1] }
     case 'plugin:vpnservice|prepare_vpn': return { granted: true }
     case 'plugin:vpnservice|start_vpn':
