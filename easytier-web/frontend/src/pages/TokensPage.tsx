@@ -67,7 +67,7 @@ function ManagementChannelPanel({
   const [listenersText, setListenersText] = useState('');
   const [advertisedText, setAdvertisedText] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<ErrorDescriptor>();
+  const [error, setError] = useState<ErrorDescriptor | { ns: 'tokens'; key: string; values?: Record<string, unknown> }>();
 
   useEffect(() => {
     let active = true;
